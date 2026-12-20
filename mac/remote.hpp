@@ -17,6 +17,7 @@ inline std::string device_label(const char *text) {
 struct Remote {
     using Clock = std::chrono::steady_clock;
     uint64_t session = 0;
+    bool selection_only = false;
     Report current{};
     Request pending{};
     uint32_t serial = 0;
@@ -27,6 +28,7 @@ struct Remote {
         if (pending.op=='A') result = "Save unconfirmed. Reading Windows settings on reconnect.";
         pending = {};
         current = {};
+        selection_only = false;
         devices.clear();
         serial = 0;
         ++session;
@@ -38,9 +40,12 @@ struct Remote {
             if (r.id!=pending.id || (pending.op=='R')!=(r.result==Snapshot)) return false;
             if (r.result==Saved) {
                 if (r.mbps!=pending.mbps || r.fps!=pending.fps) return false;
-                restart = r.mbps!=current.mbps || r.fps!=current.fps;
-                result = restart ? "Saved on Windows. Check live reception above." :
-                                   "Saved on Windows. Settings unchanged.";
+                const bool changed = r.mbps!=current.mbps || r.fps!=current.fps;
+                restart = changed && (!selection_only || r.width!=current.width || r.height!=current.height ||
+                    restart_capture(r.width,r.height,current.fps,current.mbps,r.fps,r.mbps));
+                result = !changed ? "Saved on Windows. Settings unchanged." :
+                         restart ? "Saved on Windows. Check live reception above." :
+                                   "Saved on Windows. Capture continues without restarting.";
             } else if (r.result==Rejected) {
                 result = "Rejected by Windows. Review current settings and try again.";
             } else {

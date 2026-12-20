@@ -132,15 +132,24 @@ int main() {
     // AC-007 Control frames never carry media.
     CHECK(fr::valid({fr::signature,fr::Speed,0,0,0,0,0,0}));
     CHECK(!fr::valid({fr::signature,fr::Speed,1,0,0,0,0,0}));
-    fr::Budget budget(8000);
-    for (unsigned t=0;t<180*60;++t) {
-        auto now=uint64_t(t)*1'000'000'000/60;
-        CHECK(budget.accept(now,9184*1440+48));
-        CHECK(budget.accept(now,800*32+48));
+    // AC-018. Replay 62 v210 packets in a one-second burst through the
+    // sender writer with a counting sink, without allocating 820 MB.
+    CHECK(!fr::restart_capture(3440,1440,60,8000,60,6469));
+    CHECK(!fr::restart_capture(3440,1440,60,6468,60,4547));
+    CHECK(fr::restart_capture(3440,1440,60,6469,60,6468));
+    CHECK(fr::restart_capture(3440,1440,60,4546,60,4547));
+    CHECK(fr::restart_capture(3440,1440,60,8000,59,8000));
+    uint64_t total=0;
+    auto sink=[&](const void*,int size){ total+=size; };
+    auto mode=fr::choose(3440,1440,60,6469);
+    fr::Header burst{fr::signature,mode,fr::bytes(mode,3440,1440),3440,1440,1,1,0,60,fr::profile(true,2)};
+    for (unsigned i=0;i<62;++i) {
+        burst.sequence=i;
+        burst.timestamp=1+i*1'000'000'000ULL/60;
+        CHECK(fr::write_media(burst,&burst,sink));
     }
-    fr::Budget peak(8000);
-    CHECK(peak.accept(0,1'000'000'000));
-    CHECK(!peak.accept(999'999'999,1));
-    CHECK(peak.accept(1'000'000'000,1));
+    CHECK(total==62ULL*(sizeof burst+burst.size) && total*8>6469'000'000ULL);
+    --burst.size;
+    CHECK(!fr::write_media(burst,&burst,sink));
     std::cout << "wire checks passed\n";
 }

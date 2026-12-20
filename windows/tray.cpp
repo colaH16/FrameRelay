@@ -7,6 +7,7 @@
 #include "../common/handshake.hpp"
 #include "devices.hpp"
 #include "rates.hpp"
+#include "startup.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -34,12 +35,14 @@ constexpr UINT rates_changed = WM_APP + 4;
 constexpr int save_id = 101;
 constexpr int edit_id = 102;
 constexpr int quit_id = 103;
+constexpr int startup_id = 104;
 
 std::atomic<HWND> window;
 std::mutex status_lock;
 std::wstring current = L"Configure both endpoints to enable capture.";
 std::jthread worker;
 HWND local_edit, peer_edit, mbps_edit, fps_edit, details, monitor_text, playback_text;
+HWND startup_check;
 std::wstring monitor_result, playback_result;
 std::jthread inspector;
 bool inspecting = false;
@@ -206,6 +209,35 @@ void show_rates(uint32_t mbps, uint32_t fps, uint32_t rev)
 
 void settings(HWND hwnd);
 
+// AC-019. Local only: the checkbox reflects the Startup folder, and a click
+// applies at once without touching the edit fields or the running sender.
+void show_startup()
+{
+    startup::Place at;
+    const auto state = startup::real_place(at) ? startup::scan(at) : startup::Scan{};
+    const bool on = state.on();
+    SetWindowTextW(startup_check, state.disabled ?
+        L"Start at sign-in shortcut (disabled in Windows Startup apps)" :
+        L"Start at sign-in (this Windows user)");
+    SendMessageW(startup_check, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+void toggle_startup(HWND hwnd)
+{
+    const bool was = SendMessageW(startup_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    startup::Place at;
+    const auto result = startup::real_place(at)
+        ? startup::set(at, !was)
+        : startup::Result{false, L"Could not find the Startup folder or this app's location."};
+    const bool now = result.ok ? !was : was; // A failure restores the prior check.
+    SendMessageW(startup_check, BM_SETCHECK, now ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (!result.ok)
+        MessageBoxW(hwnd, (L"Start at sign-in was not changed. " + result.text).c_str(), title,
+                    MB_ICONWARNING);
+    else if (!result.text.empty())
+        MessageBoxW(hwnd, result.text.c_str(), title, MB_ICONINFORMATION);
+}
+
 void refresh(HWND hwnd, DWORD action)
 {
     const auto text = message();
@@ -258,6 +290,7 @@ void settings(HWND hwnd)
     SetWindowTextW(local_edit, saved.local.c_str());
     SetWindowTextW(peer_edit, saved.peer.c_str());
     show_rates(saved.mbps, saved.fps, seen);
+    show_startup();
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd);
     SetFocus(local_edit);
@@ -380,18 +413,21 @@ bool controls(HWND hwnd)
     add(L"STATIC", L"Allowed Mac (IPv4)", 272, 282, 236, 20);
     local_edit = add(L"EDIT", L"", 16, 302, 236, 24, 201, WS_BORDER | WS_TABSTOP);
     peer_edit = add(L"EDIT", L"", 272, 302, 236, 24, 202, WS_BORDER | WS_TABSTOP);
-    add(L"STATIC", L"Media limit (Mbps)", 16, 336, 236, 20);
+    add(L"STATIC", L"Format selection (Mbps)", 16, 336, 236, 20);
     add(L"STATIC", L"Target FPS", 272, 336, 236, 20);
     mbps_edit = add(L"EDIT", L"", 16, 356, 236, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
     fps_edit = add(L"EDIT", L"", 272, 356, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
+    auto exceed = add(L"STATIC", L"Actual traffic can exceed this value.", 16, 384, 492, 18);
     add(L"STATIC", L"Trusted LAN only. Unencrypted screen and audio.\r\n"
                    L"Allowed Mac can view device names and change Mbps and FPS.",
-        16, 395, 492, 32);
-    auto apply = add(L"BUTTON", L"Save and listen", 370, 431, 138, 30, save_id,
+        16, 408, 492, 32);
+    startup_check = add(L"BUTTON", L"Start at sign-in (this Windows user)", 16, 444, 492, 20,
+                        startup_id, WS_TABSTOP | BS_CHECKBOX);
+    auto apply = add(L"BUTTON", L"Save and listen", 370, 470, 138, 30, save_id,
                      WS_TABSTOP | BS_DEFPUSHBUTTON);
-    add(L"BUTTON", L"Exit", 16, 431, 82, 30, quit_id, WS_TABSTOP);
+    add(L"BUTTON", L"Exit", 16, 470, 82, 30, quit_id, WS_TABSTOP);
     return local_edit && peer_edit && mbps_edit && fps_edit && details && apply &&
-           monitor_text && playback_text;
+           monitor_text && playback_text && exceed && startup_check;
 }
 
 LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -410,6 +446,10 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case save_id: save(hwnd); break;
         case IDCANCEL: ShowWindow(hwnd, SW_HIDE); break;
         case quit_id: DestroyWindow(hwnd); break;
+        case startup_id:
+            if (HIWORD(wp) == BN_CLICKED)
+                toggle_startup(hwnd);
+            break;
         }
         return 0;
     case tray_event:
@@ -635,6 +675,143 @@ bool rates_self_test()
     }
     return ok;
 }
+
+// AC-019 self-test. Uses real .lnk files, but only under a fresh directory in
+// %TEMP%; the real Startup folder and HKCU are never read or written.
+bool fake_startup_off = false;
+bool fake_startup_disabled() { return fake_startup_off; }
+
+bool touch(const std::wstring& path)
+{
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    CloseHandle(file);
+    return true;
+}
+
+int file_count(const std::wstring& dir)
+{
+    int count = 0;
+    WIN32_FIND_DATAW found{};
+    HANDLE search = FindFirstFileW((dir + L"\\*").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE)
+        return -1;
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            ++count;
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+    return count;
+}
+
+// Removes only what the test created under its own root.
+void remove_tree(const std::wstring& dir)
+{
+    WIN32_FIND_DATAW found{};
+    HANDLE search = FindFirstFileW((dir + L"\\*").c_str(), &found);
+    if (search != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring name = found.cFileName;
+            if (name == L"." || name == L"..")
+                continue;
+            const auto path = dir + L"\\" + name;
+            if (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(path.c_str())
+                                                                    : DeleteFileW(path.c_str());
+            else if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                remove_tree(path);
+            else
+                DeleteFileW(path.c_str());
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+bool startup_self_test()
+{
+    using startup::Own;
+    wchar_t temp[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH + 1, temp);
+    if (!length || length > MAX_PATH)
+        return false;
+    const auto root = startup::long_path(temp) + L"FrameRelay-AC019-" +
+                      std::to_wstring(GetCurrentProcessId()) + L"-" +
+                      std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(root.c_str(), nullptr))
+        return false;
+    const auto folder = root + L"\\Startup";
+    const auto moved = root + L"\\Moved";
+    startup::Place at{folder, root + L"\\App\\FrameRelay.exe", fake_startup_disabled};
+    const auto ours = folder + L"\\" + startup::link_name;
+    bool ok = CreateDirectoryW(folder.c_str(), nullptr) &&
+              CreateDirectoryW((root + L"\\App").c_str(), nullptr) &&
+              CreateDirectoryW(moved.c_str(), nullptr) && touch(at.exe);
+    {
+        startup::Com com;
+        // Default off; enabling creates one owned link; repeating adds nothing.
+        ok = ok && startup::scan(at).own == Own::none && !startup::scan(at).on();
+        ok = ok && startup::set(at, true).ok && startup::scan(at).on() && file_count(folder) == 1;
+        ok = ok && startup::set(at, true).ok && file_count(folder) == 1;
+        const auto made = startup::read_link(ours);
+        ok = ok && made.ok && made.description == startup::marker &&
+             startup::same_file(made.target, at.exe);
+        ok = ok && startup::set(at, false).ok && !startup::exists(ours);
+
+        // Same name, not ours: never overwritten or deleted.
+        ok = ok && SUCCEEDED(startup::save_link(ours, at.exe, L"By hand", L"", false)) &&
+             startup::scan(at).own == Own::foreign && startup::scan(at).manual;
+        ok = ok && !startup::set(at, true).ok && startup::read_link(ours).description == L"By hand";
+        ok = ok && startup::set(at, false).ok && startup::exists(ours) && DeleteFileW(ours.c_str());
+
+        // Manual startup items prevent a second registration.
+        const auto manual_link = folder + L"\\My FrameRelay.lnk";
+        const auto manual_exe = folder + L"\\FrameRelay.exe";
+        ok = ok && SUCCEEDED(startup::save_link(manual_link, at.exe, L"Mine", L"--mine", false)) &&
+             touch(manual_exe);
+        auto result = startup::set(at, true);
+        ok = ok && !result.ok && !result.text.empty() && file_count(folder) == 2;
+        result = startup::set(at, false);
+        ok = ok && result.ok && !result.text.empty() && !startup::exists(ours) &&
+             startup::exists(manual_exe) && startup::read_link(manual_link).args == L"--mine";
+        ok = ok && DeleteFileW(manual_link.c_str()) && DeleteFileW(manual_exe.c_str());
+
+        // An owned link changed outside the app is never deleted.
+        ok = ok && startup::set(at, true).ok &&
+             SUCCEEDED(startup::save_link(ours, at.exe, nullptr, L"--changed", true)) &&
+             startup::scan(at).own == Own::changed;
+        ok = ok && !startup::set(at, false).ok && startup::read_link(ours).args == L"--changed";
+        ok = ok && DeleteFileW(ours.c_str());
+
+        // Moved EXE: the owned link follows the new location.
+        ok = ok && startup::set(at, true).ok;
+        const auto new_exe = moved + L"\\FrameRelay.exe";
+        ok = ok && MoveFileW(at.exe.c_str(), new_exe.c_str());
+        at.exe = new_exe;
+        ok = ok && startup::scan(at).own == Own::moved && !startup::scan(at).on();
+        ok = ok && startup::set(at, true).ok && startup::scan(at).own == Own::ours &&
+             startup::same_file(startup::read_link(ours).target, new_exe);
+        ok = ok && startup::set(at, false).ok && !startup::exists(ours);
+
+        // A stale OS disable record must not block registration. The OS
+        // retains the disable and the user can find the link in Settings.
+        fake_startup_off = true;
+        result = startup::set(at, true);
+        ok = ok && result.ok && !result.text.empty() && startup::scan(at).on() &&
+             startup::scan(at).disabled && startup::set(at, false).ok && !startup::exists(ours);
+        fake_startup_off = false;
+
+        // Failure: a missing Startup folder reports an error and creates nothing.
+        auto missing = at;
+        missing.folder = root + L"\\Missing";
+        result = startup::set(missing, true);
+        ok = ok && !result.ok && !result.text.empty() && !startup::exists(missing.folder);
+    }
+    remove_tree(root);
+    return ok && !startup::exists(root);
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
@@ -662,6 +839,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         WSACleanup();
         if (!rates_ok)
             return 4;
+        if (!startup_self_test())
+            return 5;
         return self_test();
     }
 
@@ -686,7 +865,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (!RegisterClassW(&wc))
         return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_SYSMENU | WS_CAPTION;
-    RECT box{0, 0, 524, 478};
+    RECT box{0, 0, 524, 516};
     AdjustWindowRect(&box, style, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT,
                                 CW_USEDEFAULT, box.right-box.left, box.bottom-box.top,

@@ -3,7 +3,7 @@
 #pragma once
 #include <bit>
 #include <cstdint>
-#include <deque>
+#include <initializer_list>
 #include <utility>
 
 namespace fr {
@@ -79,21 +79,13 @@ constexpr bool valid(const Header &p) {
     }
 }
 
-class Budget {
-    std::deque<std::pair<uint64_t,uint32_t>> window;
-    uint64_t total=0;
-    const uint64_t max_bytes;
-public:
-    explicit Budget(uint32_t mbps) : max_bytes(mbps*125000ULL) {}
-    bool accept(uint64_t now_ns,uint32_t size) {
-        while (!window.empty() && now_ns-window.front().first>=1'000'000'000ULL) {
-            total-=window.front().second;
-            window.pop_front();
-        }
-        if (total+size>max_bytes) return false;
-        total+=size;
-        window.emplace_back(now_ns,size);
-        return true;
-    }
-};
+// AC-018. Once the format is selected, packet delivery is independent of
+// the selection threshold. A short burst must not tear down the session.
+template<class Write>
+bool write_media(const Header& h, const void* payload, Write write) {
+    if (!valid(h) || (h.type!=Audio && h.type!=Video && h.type!=Packed)) return false;
+    write(&h,int(sizeof h));
+    write(payload,int(h.size));
+    return true;
+}
 }

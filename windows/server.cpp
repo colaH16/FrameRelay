@@ -87,11 +87,9 @@ void send_all(SOCKET s, const void *data,int size) {
         size-=n; p+=n;
     }
 }
-void send_packet(SOCKET s, fr::Budget& budget, const fr::Header& h, const void* ptr) {
-    if (!fr::valid(h)) throw std::runtime_error("Unsupported media packet.");
-    if (!budget.accept(now(),uint32_t(sizeof(h))+h.size))
-        throw std::runtime_error("Configured media limit exceeded. Stopped without reducing FPS.");
-    send_all(s,&h,sizeof(h)); send_all(s,ptr,int(h.size));
+void send_packet(SOCKET s, const fr::Header& h, const void* ptr) {
+    if (!fr::write_media(h,ptr,[s](const void* p,int n){ send_all(s,p,n); }))
+        throw std::runtime_error("Unsupported media packet.");
 }
 struct SpeedRequested {};
 bool same_display(uint32_t w,uint32_t h) {
@@ -183,20 +181,20 @@ struct Session {
         }
         const auto expected=current_rates();
         check_route(local,peer);
-        const bool changed=q.mbps!=expected.mbps || q.fps!=expected.fps;
+        const bool restart=fr::restart_capture(width,height,expected.fps,expected.mbps,q.fps,q.mbps);
         const bool saved=q.revision==expected.revision &&
             fr::choose(width,height,q.fps,q.mbps)!=fr::None &&
             same_display(width,height) && !stop.stop_requested() &&
             save_remote_rates(stop,expected,q.mbps,q.fps);
         report(saved ? fr::Saved : fr::Rejected,q.id);
-        return saved && changed;
+        return saved && restart;
     }
 };
 
 // AC-007. No camera or sound resources are held during a test. Only the
 // whitelisted peer can request one. It closes the connection after 180 s.
 void speed_test(std::stop_token stop, SOCKET fd,const sockaddr_in& local,const sockaddr_in& peer) {
-    status("LAN speed test: media paused, media limit suspended");
+    status("LAN speed test: media paused, testing full throughput");
     const fr::Header start{fr::signature,fr::Speed,0,0,0,0,0,0};
     send_all(fd,&start,sizeof(start));
     static const char block[256*1024]{};
@@ -229,11 +227,11 @@ bool capture_loop(Session& session) {
     auto mode=std::to_string(w)+"x"+std::to_string(h)+" target "+std::to_string(fps)+" fps";
     auto kind=fr::choose(w,h,fps,mbps);
     if (kind==fr::None) {
-        std::string reason=mode+" does not fit "+std::to_string(mbps)+" Mbps or supported dimensions. Media stopped.";
+        std::string reason=mode+" does not fit the format selection of "+std::to_string(mbps)+" Mbps or supported dimensions. Media stopped.";
         status(reason);
         fr::Header msg{fr::signature,fr::Blocked,uint32_t(reason.size()),0,0,0,0,0};
         // No capture resources have been started. Allow a measurement even
-        // when the configured limit is too low for normal video.
+        // when the format selection threshold is too low for normal video.
         while (!stop.stop_requested()) {
             check_route(local,peer);
             send_all(s,&msg,sizeof(msg));
@@ -248,7 +246,7 @@ bool capture_loop(Session& session) {
     display.set_packed420(kind==fr::Packed);
     mode+=kind==fr::Packed?" 4:2:0":" 4:2:2";
     mode+=display.hdr()?" HDR PQ":" SDR Rec.709";
-    // AC-009. Audio failure is local to the endpoint. Network and budget
+    // AC-009. Audio failure is local to the endpoint. Network and packet
     // errors must still interrupt the entire stream.
     std::unique_ptr<Audio> audio;
     auto channels=[&]() -> uint32_t { return audio ? audio->channels() : 0; };
@@ -262,7 +260,6 @@ bool capture_loop(Session& session) {
         status("Capturing "+mode+" / "+(channels()==8?"7.1":channels()==6?"5.1":"Stereo")+" 48 kHz");
     } catch (const std::runtime_error& e) { mute(e); }
     Timer timer;
-    fr::Budget budget(mbps);
     std::vector<float> pcm;
     std::vector<uint8_t> image;
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
@@ -272,19 +269,12 @@ bool capture_loop(Session& session) {
             try {
                 if (!audio->next(pcm,stamp)) break;
             } catch (const std::runtime_error& e) { mute(e); break; }
-            send_packet(s,budget,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
+            send_packet(s,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
                         uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data());
         }
     };
     while (!stop.stop_requested()) {
-        if (session.poll()) {
-            // Let the previous rolling budget age out before resetting it.
-            // The TCP session remains live and accepts further control traffic.
-            const auto resume=now()+1'000'000'000;
-            audio.reset();
-            while (!stop.stop_requested() && now()<resume) session.poll(20);
-            return true;
-        }
+        if (session.poll()) return true;
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
         uint64_t t=now();
         // Even at low user-selected video rates, service WASAPI frequently.
@@ -305,7 +295,7 @@ bool capture_loop(Session& session) {
         drain_audio();
         // Desktop duplication is event driven. Repeat the last pixels on a static desktop.
         if (!image.empty()) {
-            send_packet(s,budget,{fr::signature,kind,uint32_t(image.size()),w,h,1,
+            send_packet(s,{fr::signature,kind,uint32_t(image.size()),w,h,1,
                         origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, image.data());
         }
         ++tick;

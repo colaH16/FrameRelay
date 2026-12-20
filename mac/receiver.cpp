@@ -109,7 +109,7 @@ const char *dial(int fd, Endpoint ep, unsigned index)
 // AC-013. A v3 sender closes the socket on an unfamiliar greeting. Never
 // interpret a partial identity, malformed response or timeout as legacy.
 enum class Reply { Complete, Legacy, Invalid, Timeout };
-Reply identify(int fd, int protocol, std::string &label)
+Reply identify(int fd, int protocol, std::string &label, bool &selection_only)
 {
     fr::Identity msg{};
     size_t used = 0;
@@ -130,6 +130,9 @@ Reply identify(int fd, int protocol, std::string &label)
     }
     std::string_view version, build;
     if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
+    // Protocol 5 is unchanged. Build 7 still enforces a rolling limit.
+    selection_only = protocol == 5 && (build == "local" ? version != "0.1.2" :
+                                        build.size() > 1 || build[0] >= '8');
     label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol " + std::to_string(protocol);
     return Reply::Complete;
 }
@@ -284,7 +287,7 @@ struct EditGuard {
         auto kind = predict();
         const char *preview = kind == fr::Video ? "Expected 4:2:2 (v210)" :
                               kind == fr::Packed ? "Expected 4:2:0 (P010)" :
-                              "Does not fit. Increase the limit or lower the target FPS.";
+                              "Does not fit. Increase Mbps or lower the target FPS.";
         obs_property_set_description(obs_properties_get(props, "remote_preview"),
             e.address_edit ? "Finish editing addresses first." : preview);
         return before != e.address_edit || old != kind;
@@ -479,7 +482,7 @@ class Receiver {
                 for (char &c : code)
                     if (c < 32 || c > 126 || c == '<' || c == '>' || c == '&') c = '?';
                 if (header.type == fr::Error) return "Sender error: " + code;
-                // Budget failures pause media but keep the control channel
+                // Unsupported formats pause media but keep the control channel
                 // open. Repeated notices can cross a pending test request.
                 if (fps) {
                     obs_source_output_video(source, nullptr);
@@ -579,8 +582,9 @@ class Receiver {
             return "Could not send the protocol greeting.";
 
         std::string label = "Windows Sender version unavailable · Protocol 3";
+        bool selection_only = false;
         if (protocol >= 4) {
-            switch (identify(fd, protocol, label)) {
+            switch (identify(fd, protocol, label, selection_only)) {
             case Reply::Legacy:
                 fallback = true;
                 return {};
@@ -592,6 +596,7 @@ class Receiver {
         {
             std::lock_guard guard(lock);
             if (session != generation) return {};
+            remote.selection_only = selection_only;
             sender_label = std::move(label);
             status.clear();
             refresh = true;
@@ -810,6 +815,7 @@ public:
         bool warning = false;
         fr::Report saved{};
         uint64_t session = 0;
+        bool selection_only = false;
         std::string devices = "Reading Windows devices…";
         std::string result{};
         std::string sender = "Windows Sender not connected";
@@ -822,6 +828,7 @@ public:
         std::lock_guard guard(lock);
         Display out{status, speed_result, phase == Phase::Receiving, testing_locked(), speed_available_locked()};
         if (!sender_label.empty()) out.sender = sender_label;
+        out.selection_only = remote.selection_only;
         out.saved = remote.current;
         out.session = remote.session;
         if (!remote.devices.empty()) out.devices = remote.devices;
@@ -885,7 +892,7 @@ obs_properties_t *properties(void *context)
         edit.saved = state.saved;
         edit.session = state.session;
         edit.enabled = state.can_start;
-        const auto rates = "Windows settings · " + std::to_string(edit.saved.mbps) +
+        const auto rates = (state.selection_only ? "Format selection only · " : "Windows media limit · ") + std::to_string(edit.saved.mbps) +
                            " Mbps · " + std::to_string(edit.saved.fps) + " fps";
         auto *devices = obs_properties_add_text(props, "remote_devices", state.devices.c_str(), OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(devices, true);
@@ -901,7 +908,8 @@ obs_properties_t *properties(void *context)
             return static_cast<Receiver *>(data)->toggle_editor(p);
         };
         obs_properties_add_button2(props, "remote_edit", "Edit Windows settings", toggle, context);
-        auto *limit = obs_properties_add_int(props, "remote_mbps", "Media limit (Mbps)", 1, 100000, 1);
+        auto *limit = obs_properties_add_int(props, "remote_mbps",
+            state.selection_only ? "Format selection (Mbps)" : "Media limit (Mbps)", 1, 100000, 1);
         auto *fps = obs_properties_add_int(props, "remote_fps", "Target FPS", 1, 240, 1);
         for (auto *field : {limit, fps}) {
             obs_property_set_enabled(field, edit.enabled);
@@ -909,7 +917,11 @@ obs_properties_t *properties(void *context)
         }
         obs_properties_add_text(props, "remote_preview", "Expected format", OBS_TEXT_INFO);
         auto *gap = obs_properties_add_text(props, "remote_warning",
-            "Changing rates may interrupt recorded video and audio. Cancel in OBS cannot undo a Windows save.",
+            state.selection_only ?
+            "Actual traffic can exceed this value. Changing format or FPS can interrupt recording. "
+            "Cancel in OBS cannot undo a Windows save." :
+            "This sender enforces a media limit. Changing rates may interrupt recording. "
+            "Cancel in OBS cannot undo a Windows save.",
             OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(gap, true);
         obs_property_text_set_info_type(gap, OBS_TEXT_INFO_WARNING);
@@ -919,7 +931,7 @@ obs_properties_t *properties(void *context)
         obs_properties_add_text(props, "remote_result", state.result.c_str(), OBS_TEXT_INFO);
     auto *warning = obs_properties_add_text(props, "speed_warning",
         "The 180-second speed test interrupts video and audio, including in recordings. "
-        "Test traffic may exceed the configured bandwidth limit.", OBS_TEXT_INFO);
+        "The test uses all available bandwidth.", OBS_TEXT_INFO);
     obs_property_text_set_info_type(warning, OBS_TEXT_INFO_WARNING);
     obs_property_text_set_info_word_wrap(warning, true);
     auto start = [](obs_properties_t *, obs_property_t *, void *data) {

@@ -16,6 +16,12 @@ struct Report {
 };
 static_assert(sizeof(Request)==20 && sizeof(Report)==1052);
 
+// AC-018. Both peers use the same rule after a committed rate change.
+constexpr bool restart_capture(uint32_t w,uint32_t h,uint32_t old_fps,uint32_t old_mbps,
+                               uint32_t fps,uint32_t mbps) {
+    return fps!=old_fps || choose(w,h,old_fps,old_mbps)!=choose(w,h,fps,mbps);
+}
+
 constexpr Header control_header() {
     return {signature,Control,sizeof(Report),0,0,0,0,0};
 }

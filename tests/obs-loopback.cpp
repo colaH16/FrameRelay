@@ -23,6 +23,7 @@ namespace {
 constexpr unsigned width=3440, height=1440;
 const bool hdr=!getenv("FR_SDR");
 const bool mismatch=getenv("FR_MISMATCH")!=nullptr;
+const bool build7=getenv("FR_BUILD7")!=nullptr;
 const bool control=getenv("FR_CONTROL")!=nullptr;
 const bool sdr_output=!hdr || mismatch;
 const unsigned channels=getenv("FR_CHANNELS")?std::atoi(getenv("FR_CHANNELS")):8;
@@ -208,7 +209,7 @@ static int connect_client(int srv) {
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=control ? fr::identity("0.1.2","7") : fr::identity("0.1.1","5");
+    auto id=control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.3","8")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -330,12 +331,24 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     report(fd,r);
     expect_label(src,"remote_result","Settings unchanged");
     expect_label(src,"status","Receiving");
+    // AC-018. Same-format changes restart only on the previous sender.
+    expect_label(src,"remote_mbps",build7 ? "Media limit" : "Format selection");
+    apply(src,6469,60,"4:2:2");
+    expect_request(fd,{'A',5,25,6469,60});
+    r.id=5; r.revision=26; r.mbps=6469;
+    report(fd,r);
+    expect_label(src,"remote_result",build7 ? "Check live reception" : "Capture continues");
+    if(build7) {
+        expect_label(src,"status","Waiting for media");
+        inject(fd,false,8,true);
+    }
+    expect_label(src,"status","Receiving");
     auto *writing=obs_source_properties(src);
     auto *stale=obs_source_properties(src);
     obs_property_button_clicked(obs_properties_get(stale,"remote_edit"),src);
     require(enabled(stale,"remote_apply"),"old session had active controls");
     apply(src,9000,60,"4:2:2",true,writing);
-    expect_request(fd,{'A',5,25,9000,60});
+    expect_request(fd,{'A',6,26,9000,60});
     close(fd); // Saved on Windows, but the ACK never arrived.
     expect_label(src,"remote_result","unconfirmed");
     props=obs_source_properties(src);
@@ -344,7 +357,7 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     obs_properties_destroy(props);
     fd=connect_client(srv);
     require(fd>=0,"reconnect after lost acknowledgement");
-    report(fd,{fr::Snapshot,0,26,9000,60,width,height,{},{}});
+    report(fd,{fr::Snapshot,0,27,9000,60,width,height,{},{}});
     inject(fd,false,8,true);
     expect_label(src,"remote_rates","9000 Mbps · 60 fps");
     obs_property_button_clicked(obs_properties_get(stale,"remote_apply"),src);
@@ -434,7 +447,7 @@ int main(int argc,char **argv) {
         if(poll(&waiting,1,4000)<=0)return 13;
         fd=connect_client(srv);
         if(fd<0)return 14;
-        if(control)report(fd,{fr::Snapshot,0,26,9000,60,width,height,{},{}});
+        if(control)report(fd,{fr::Snapshot,0,27,9000,60,width,height,{},{}});
     }
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
@@ -462,7 +475,8 @@ int main(int argc,char **argv) {
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(control ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
+    controls &= sender==(control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
+                                     "Windows Sender 0.1.3 · Build 8 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");
     if(control)controls &= prop(props,"remote_rates").find("9000 Mbps · 60 fps")!=std::string::npos;
