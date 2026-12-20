@@ -7,27 +7,49 @@
 
 #include "capture.hpp"
 
+// Win32 and classic COM first: unknwn.h must precede winrt/base.h so C++/WinRT
+// enables classic COM interop (com_ptr::as<> to IDirect3DDxgiInterfaceAccess).
 #include <windows.h>
+#include <unknwn.h>
+#include <inspectable.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+// WGC interop headers need windows.h, inspectable.h and dxgi.h above.
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "windowsapp.lib")
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
+
+namespace wgc = winrt::Windows::Graphics::Capture;
+namespace wdx = winrt::Windows::Graphics::DirectX;
 
 constexpr char kShader[] = R"hlsl(
 Texture2D<float4> Source : register(t0);
@@ -184,6 +206,40 @@ void check(HRESULT hr, const char* what)
         fail(what, hr);
 }
 
+// Runs a WinRT call, turning winrt::hresult_error (not a std::exception) into a
+// std::runtime_error with a fixed message plus the code; the WinRT message text
+// is deliberately dropped.
+template <class F>
+decltype(auto) winrt_call(const char* what, F&& f)
+{
+    try {
+        return std::forward<F>(f)();
+    } catch (const winrt::hresult_error& e) {
+        fail(what, static_cast<HRESULT>(static_cast<int32_t>(e.code())));
+    }
+}
+
+// Returns a captured frame's buffer to the pool on every path.
+class FrameGuard {
+public:
+    explicit FrameGuard(wgc::Direct3D11CaptureFrame frame) : frame_(std::move(frame)) {}
+    ~FrameGuard()
+    {
+        if (frame_) {
+            try {
+                frame_.Close();
+            } catch (...) {
+            }
+        }
+    }
+    FrameGuard(const FrameGuard&) = delete;
+    FrameGuard& operator=(const FrameGuard&) = delete;
+    const wgc::Direct3D11CaptureFrame& get() const { return frame_; }
+
+private:
+    wgc::Direct3D11CaptureFrame frame_;
+};
+
 ComPtr<ID3DBlob> compile_shader(bool hdr, bool packed420)
 {
     const D3D_SHADER_MACRO macros[] = {{"HDR", hdr ? "1" : "0"}, {nullptr, nullptr}};
@@ -286,7 +342,7 @@ struct Capture::Impl {
     uint32_t bytes = 0;
     uint32_t rows = 0; // rows of blocks or tiles
     bool hdr = false;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // desktop image format
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // source image format (desktop or window pool)
     HMONITOR monitor = nullptr;
 
     ComPtr<IDXGIOutput5> output;
@@ -305,6 +361,17 @@ struct Capture::Impl {
     std::size_t pending = 0;
     bool ready = false;
     bool submittedAny = false;
+
+    // Window capture (Windows.Graphics.Capture); window is null for the desktop.
+    HWND window = nullptr;
+    wdx::Direct3D11::IDirect3DDevice winrtDevice{nullptr};
+    wgc::GraphicsCaptureItem item{nullptr};
+    wgc::Direct3D11CaptureFramePool pool{nullptr};
+    wgc::GraphicsCaptureSession session{nullptr};
+    winrt::event_token closedToken{};
+    // Shared with the Closed handler, which may run on any thread.
+    std::shared_ptr<std::atomic<bool>> closed = std::make_shared<std::atomic<bool>>(false);
+    bool dirty = false; // source holds a window image not yet submitted
 
     Impl()
     {
@@ -335,8 +402,148 @@ struct Capture::Impl {
         check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
                   D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, context.GetAddressOf()),
             "D3D11 device creation failed on the primary display adapter");
+    }
 
+    explicit Impl(HWND target) : window(target)
+    {
+        const DpiScope dpi;
+        if (!window)
+            throw std::runtime_error("Window handle is null");
+        if (!winrt_call("Window capture support query failed",
+                [] { return wgc::GraphicsCaptureSession::IsSupported(); }))
+            throw std::runtime_error("Window capture is not supported on this system");
 
+        // Color space of the window's monitor decides HDR; no desktop fallback.
+        monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+        if (!monitor || monitor != MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY))
+            throw std::runtime_error("Window is not on the primary display");
+        ComPtr<IDXGIAdapter1> adapter;
+        ComPtr<IDXGIOutput5> unused;
+        const DXGI_OUTPUT_DESC1 desc =
+            find_output(monitor, adapter, unused, "No DXGI output found for the window's display");
+        if (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            hdr = true;
+        else if (desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+            throw std::runtime_error("Window display color space is neither HDR10 nor standard SDR");
+        format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        // WGC requires BGRA support on the device.
+        const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+        check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                  D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION,
+                  device.GetAddressOf(), nullptr, context.GetAddressOf()),
+            "D3D11 device creation failed on the window display adapter");
+
+        ComPtr<IDXGIDevice> dxgiDevice;
+        check(device.As(&dxgiDevice), "D3D11 device has no DXGI interface");
+        winrt::com_ptr<::IInspectable> inspectable;
+        check(CreateDirect3D11DeviceFromDXGIDevice(dxgiDevice.Get(), inspectable.put()),
+            "Wrapping the D3D11 device for window capture failed");
+        winrtDevice = winrt_call("Wrapping the D3D11 device for window capture failed",
+            [&] { return inspectable.as<wdx::Direct3D11::IDirect3DDevice>(); });
+
+        const auto interop = winrt_call("Window capture interop is unavailable", [] {
+            return winrt::get_activation_factory<wgc::GraphicsCaptureItem,
+                IGraphicsCaptureItemInterop>();
+        });
+        const winrt::guid iid = winrt::guid_of<wgc::IGraphicsCaptureItem>();
+        static_assert(sizeof(winrt::guid) == sizeof(IID));
+        check(interop->CreateForWindow(window, reinterpret_cast<const IID&>(iid),
+                  winrt::put_abi(item)),
+            "Creating the window capture item failed");
+        if (!item)
+            throw std::runtime_error("Creating the window capture item failed");
+
+        const winrt::Windows::Graphics::SizeInt32 size =
+            winrt_call("Querying the window capture size failed", [&] { return item.Size(); });
+        if (size.Width <= 0 || size.Height <= 0 ||
+            size.Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            size.Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            throw std::runtime_error("Window has unsupported dimensions");
+        width = static_cast<uint32_t>(size.Width);
+        height = static_cast<uint32_t>(size.Height);
+
+        // Last step, so a throw above never leaves a registered handler.
+        const std::shared_ptr<std::atomic<bool>> flag = closed;
+        closedToken = winrt_call("Watching the window capture item failed", [&] {
+            return item.Closed([flag](const wgc::GraphicsCaptureItem&,
+                                   const winrt::Windows::Foundation::IInspectable&) {
+                flag->store(true, std::memory_order_release);
+            });
+        });
+    }
+
+    ~Impl()
+    {
+        if (item && closedToken.value != 0) {
+            try {
+                item.Closed(closedToken);
+            } catch (...) {
+            }
+        }
+        if (session) {
+            try {
+                session.Close();
+            } catch (...) {
+            }
+        }
+        if (pool) {
+            try {
+                pool.Close();
+            } catch (...) {
+            }
+        }
+    }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    DXGI_COLOR_SPACE_TYPE expected_color_space() const
+    {
+        return hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+
+    // Throws on query failure; source_current() turns that into false.
+    bool window_current() const
+    {
+        const DpiScope dpi;
+        if (monitor != MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY)) return false;
+        if (closed->load(std::memory_order_acquire) || !IsWindow(window))
+            return false;
+        const winrt::Windows::Graphics::SizeInt32 size = item.Size();
+        if (size.Width != static_cast<int32_t>(width) || size.Height != static_cast<int32_t>(height))
+            return false;
+        if (MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor)
+            return false;
+        ComPtr<IDXGIAdapter1> adapter;
+        ComPtr<IDXGIOutput5> output5;
+        const DXGI_OUTPUT_DESC1 desc =
+            find_output(monitor, adapter, output5, "No DXGI output found for the window's display");
+        return desc.ColorSpace == expected_color_space();
+    }
+
+    bool desktop_current() const
+    {
+        const DpiScope dpi;
+        ComPtr<IDXGIAdapter1> adapter;
+        ComPtr<IDXGIOutput5> output5;
+        const DXGI_OUTPUT_DESC1 desc = find_primary(adapter, output5);
+        const LONG w = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+        const LONG h = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+        return desc.Monitor == monitor && desc.ColorSpace == expected_color_space() &&
+            (desc.Rotation == DXGI_MODE_ROTATION_IDENTITY ||
+                desc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED) &&
+            w == static_cast<LONG>(width) && h == static_cast<LONG>(height);
+    }
+
+    bool source_current() const noexcept
+    {
+        try {
+            return window ? window_current() : desktop_current();
+        } catch (...) {
+            return false;
+        }
     }
 
     void select_mode(bool packed420)
@@ -369,7 +576,15 @@ struct Capture::Impl {
     static DXGI_OUTPUT_DESC1 find_primary(
         ComPtr<IDXGIAdapter1>& foundAdapter, ComPtr<IDXGIOutput5>& foundOutput)
     {
-        const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        return find_output(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), foundAdapter,
+            foundOutput, "No DXGI output found for the primary display");
+    }
+
+    static DXGI_OUTPUT_DESC1 find_output(HMONITOR target, ComPtr<IDXGIAdapter1>& foundAdapter,
+        ComPtr<IDXGIOutput5>& foundOutput, const char* notFound)
+    {
+        if (!target)
+            throw std::runtime_error(notFound);
         ComPtr<IDXGIFactory1> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())),
             "CreateDXGIFactory1 failed");
@@ -388,7 +603,7 @@ struct Capture::Impl {
                 check(hr, "EnumOutputs failed");
                 DXGI_OUTPUT_DESC desc{};
                 check(candidate->GetDesc(&desc), "IDXGIOutput::GetDesc failed");
-                if (desc.AttachedToDesktop && desc.Monitor == primary) {
+                if (desc.AttachedToDesktop && desc.Monitor == target) {
                     check(candidate.As(&foundOutput), "DXGI 1.5 output interface is unavailable");
                     ComPtr<IDXGIOutput6> output6;
                     check(candidate.As(&output6), "DXGI 1.6 output interface is unavailable");
@@ -399,7 +614,7 @@ struct Capture::Impl {
                 }
             }
         }
-        throw std::runtime_error("No DXGI output found for the primary display");
+        throw std::runtime_error(notFound);
     }
 
     void check_gpu(HRESULT hr, const char* what) const
@@ -415,6 +630,36 @@ struct Capture::Impl {
     }
 
     void initialize()
+    {
+        if (window)
+            start_window();
+        else
+            start_duplication();
+        create_resources();
+        ready = true;
+    }
+
+    void start_window()
+    {
+        const wdx::DirectXPixelFormat pixel = hdr ? wdx::DirectXPixelFormat::R16G16B16A16Float
+                                                  : wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        const winrt::Windows::Graphics::SizeInt32 size{
+            static_cast<int32_t>(width), static_cast<int32_t>(height)};
+        pool = winrt_call("Creating the window frame pool failed", [&] {
+            return wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice, pixel, 2, size);
+        });
+        session = winrt_call("Creating the window capture session failed",
+            [&] { return pool.CreateCaptureSession(item); });
+        winrt_call("Starting the window capture session failed", [&] { session.StartCapture(); });
+
+        // Pool format and size are fixed now; a change since construction
+        // would otherwise go unnoticed.
+        if (!source_current())
+            throw std::runtime_error(
+                "Window closed, resized, moved display or HDR mode changed before capture started; recreate the capture");
+    }
+
+    void start_duplication()
     {
         const DpiScope dpi;
         check_gpu(output->DuplicateOutput1(device.Get(), 0, 1, &format,
@@ -440,7 +685,11 @@ struct Capture::Impl {
         if (dupl.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
             dupl.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)
             throw std::runtime_error("Primary display was rotated before capture started");
+    }
 
+    // Per-frame GPU resources shared by both sources; sized from width/height.
+    void create_resources()
+    {
         D3D11_TEXTURE2D_DESC texture{};
         texture.Width = width;
         texture.Height = height;
@@ -490,7 +739,6 @@ struct Capture::Impl {
         initial.pSysMem = &values;
         check_gpu(device->CreateBuffer(&constants, &initial, params.ReleaseAndGetAddressOf()),
             "Creating the shader constants failed");
-        ready = true;
     }
 
     // Copies a new desktop image, if any, so the frame can be released at once.
@@ -523,6 +771,57 @@ struct Capture::Impl {
         resource.Reset();
         check_gpu(frame.release(), "ReleaseFrame failed");
         return fresh;
+    }
+
+    // Drains the free-threaded pool without waiting and copies only the newest
+    // frame into source. Returns false if no frame was available.
+    bool acquire_window()
+    {
+        if (closed->load(std::memory_order_acquire))
+            throw std::runtime_error("Captured window was closed; recreate the capture");
+
+        wgc::Direct3D11CaptureFrame newest{nullptr};
+        // The pool holds 2 buffers; the bound only guards against a stream of
+        // frames arriving faster than this loop.
+        for (int i = 0; i < 8; ++i) {
+            wgc::Direct3D11CaptureFrame frame = winrt_call(
+                "Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
+            if (!frame)
+                break;
+            const FrameGuard older(std::move(newest)); // returns the superseded buffer
+            newest = std::move(frame);
+        }
+        if (!newest)
+            return false;
+        const FrameGuard guard(std::move(newest));
+
+        const winrt::Windows::Graphics::SizeInt32 content = winrt_call(
+            "Reading the window frame failed", [&] { return guard.get().ContentSize(); });
+        if (content.Width != static_cast<int32_t>(width) ||
+            content.Height != static_cast<int32_t>(height))
+            throw std::runtime_error("Captured window size changed; recreate the capture");
+
+        const auto access = winrt_call("Reading the window frame failed", [&] {
+            return guard.get()
+                .Surface()
+                .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        });
+        ComPtr<ID3D11Texture2D> texture;
+        check_gpu(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf())),
+            "Captured window surface is not a D3D11 texture");
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Format != format)
+            throw std::runtime_error(hdr
+                    ? "Captured window frame is not FP16; recreate the capture"
+                    : "Captured window frame is not BGRA8; recreate the capture");
+        if (desc.SampleDesc.Count != 1 || desc.Width < width || desc.Height < height)
+            throw std::runtime_error("Captured window frame dimensions changed; recreate the capture");
+
+        // Only the content rectangle is defined; never copy beyond it.
+        const D3D11_BOX box{0, 0, 0, width, height, 1};
+        context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+        return true;
     }
 
     void submit()
@@ -574,15 +873,32 @@ struct Capture::Impl {
             if (!shader) select_mode(false);
             initialize();
         }
-        // With the ring full, leave the desktop frame queued; DXGI coalesces
-        // updates, so a later call still gets the latest image.
-        if (pending < kRingSize && acquire())
+        if (window) {
+            // WGC does not coalesce: a full pool stalls on stale frames, so
+            // always drain and keep the newest image until the ring has room.
+            // source is only submitted after a full content-sized copy.
+            if (acquire_window())
+                dirty = true;
+            if (dirty && pending < kRingSize) {
+                submit();
+                dirty = false;
+            }
+        } else if (pending < kRingSize && acquire()) {
+            // With the ring full, leave the desktop frame queued; DXGI coalesces
+            // updates, so a later call still gets the latest image.
             submit();
+        }
         return collect(out);
     }
 };
 
 Capture::Capture() : impl_(std::make_unique<Impl>()) {}
+Capture::Capture(void* window)
+{
+    if (!window)
+        throw std::runtime_error("Window handle is null");
+    impl_ = std::make_unique<Impl>(static_cast<HWND>(window));
+}
 Capture::~Capture() = default;
 
 uint32_t Capture::width() const { return impl_->width; }
@@ -590,6 +906,7 @@ uint32_t Capture::height() const { return impl_->height; }
 bool Capture::hdr() const { return impl_->hdr; }
 void Capture::set_packed420(bool enabled) { impl_->set_packed420(enabled); }
 bool Capture::next(std::vector<uint8_t>& out) { return impl_->next(out); }
+bool Capture::source_current() const { return impl_->source_current(); }
 
 void check_shader()
 {

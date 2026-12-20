@@ -2,7 +2,9 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
-#include <objbase.h>
+#include <roapi.h>
+#include "automatic.hpp"
+#include "foreground.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -29,10 +31,10 @@ struct Socket {
 };
 struct Com {
     Com() {
-        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+        if (FAILED(RoInitialize(RO_INIT_MULTITHREADED)))
             throw std::runtime_error("COM initialization failed.");
     }
-    ~Com() { CoUninitialize(); }
+    ~Com() { RoUninitialize(); }
 };
 struct Timer {
     HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -136,6 +138,7 @@ struct Session {
     uint32_t width=0,height=0;
     Lookup display{},playback{};
     uint64_t query_deadline=0;
+    automatic::Selector selector{};
 
     void report(fr::Result result,uint32_t id,fr::Report data={}) {
         check_route(local,peer);
@@ -215,9 +218,9 @@ bool capture_loop(Session& session) {
     const auto s=session.fd;
     const auto& local=session.local;
     const auto& peer=session.peer;
-    Capture display;
+    auto display=std::make_unique<Capture>();
     if (stop.stop_requested()) return false;
-    const uint32_t w=display.width(), h=display.height();
+    const uint32_t w=display->width(), h=display->height();
     const auto rates=current_rates();
     const uint32_t mbps=rates.mbps, fps=rates.fps;
     if (session.protocol==5 && (session.width!=w || session.height!=h)) {
@@ -243,25 +246,39 @@ bool capture_loop(Session& session) {
         }
         return false;
     }
-    display.set_packed420(kind==fr::Packed);
+    automatic::Video<Capture> video(std::move(display),kind==fr::Packed);
     mode+=kind==fr::Packed?" 4:2:0":" 4:2:2";
-    mode+=display.hdr()?" HDR PQ":" SDR Rec.709";
+    mode+=video.hdr?" HDR PQ":" SDR Rec.709";
     // AC-009. Audio failure is local to the endpoint. Network and packet
     // errors must still interrupt the entire stream.
     std::unique_ptr<Audio> audio;
     auto channels=[&]() -> uint32_t { return audio ? audio->channels() : 0; };
-    auto media_profile=[&]{ return fr::profile(display.hdr(),channels()); };
+    auto media_profile=[&]{ return fr::profile(video.hdr,channels()); };
+    std::string sound, last_status;
+    auto announce=[&](std::string message) {
+        if (last_status!=message) status(last_status=std::move(message));
+    };
     auto mute=[&](const std::exception& error) {
         audio.reset();
-        status("Capturing "+mode+" / No audio: "+error.what());
+        sound=std::string("No audio: ")+error.what();
     };
     try {
         audio=std::make_unique<Audio>();
-        status("Capturing "+mode+" / "+(channels()==8?"7.1":channels()==6?"5.1":"Stereo")+" 48 kHz");
+        sound=std::string(channels()==8?"7.1":channels()==6?"5.1":"Stereo")+" 48 kHz";
     } catch (const std::runtime_error& e) { mute(e); }
     Timer timer;
     std::vector<float> pcm;
-    std::vector<uint8_t> image;
+    auto& selector=session.selector;
+    auto select_source=[&] {
+        const auto current=selector.target;
+        auto obs=automatic::observe(!selector.initialized);
+        const auto target=automatic::Target{reinterpret_cast<uintptr_t>(obs.window),obs.pid};
+        std::optional<bool> full=false;
+        if (current && obs.scene!=automatic::Scene::Fullscreen)
+            full=automatic::still_full(reinterpret_cast<HWND>(current.handle),current.pid);
+        return selector.update(obs.scene,target,full,now());
+    };
+    uint64_t notice_at=0;
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
     auto drain_audio=[&]{
         uint64_t stamp;
@@ -285,18 +302,35 @@ bool capture_loop(Session& session) {
         }
         if (t<deadline) timer.wait(deadline-t);
         t=now();
-        if (t-last_check>1'000'000'000) { check_route(local,peer); last_check=t; }
+        const bool check_mode=t-last_check>=1'000'000'000;
+        if (check_mode) {
+            check_route(local,peer);
+            last_check=t;
+            if (!same_display(w,h)) return true;
+        }
         // Discard missed deadlines instead of burning GPU time to catch up.
         tick=(std::max)(tick, (t-origin)/1'000'000'000*fps+
                                    (t-origin)%1'000'000'000*fps/1'000'000'000);
-        const bool fresh=display.next(image);
-        if (!fresh && image.empty() && t-origin>3'000'000'000ULL)
-            throw std::runtime_error("No desktop frames from the primary display.");
+        const auto result=video.poll(selector,select_source,t,check_mode);
+        if (result==automatic::Result::Reconfigure) return true;
         drain_audio();
-        // Desktop duplication is event driven. Repeat the last pixels on a static desktop.
-        if (!image.empty()) {
-            send_packet(s,{fr::signature,kind,uint32_t(image.size()),w,h,1,
-                        origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, image.data());
+        if (result==automatic::Result::Blocked) {
+            constexpr char reason[]="Fullscreen app capture unavailable. Video paused, retrying.";
+            announce(std::string(reason)+" / "+sound);
+            if (t>=notice_at) {
+                fr::Header msg{fr::signature,fr::Blocked,sizeof(reason)-1,0,0,0,0,0};
+                send_all(s,&msg,sizeof(msg));
+                send_all(s,reason,sizeof(reason)-1);
+                notice_at=t+1'000'000'000;
+            }
+        } else if (result==automatic::Result::Picture && video.matches(selector,select_source)) {
+            // Event-driven capture repeats static images only within one source.
+            send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
+                        origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data());
+            notice_at=0;
+            announce(std::string(video.opened?"Fullscreen app ":"Display ")+mode+" / "+sound);
+        } else {
+            announce("Waiting for capture / "+sound);
         }
         ++tick;
     }

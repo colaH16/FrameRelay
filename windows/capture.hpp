@@ -4,16 +4,30 @@
 #include <memory>
 #include <vector>
 
-// Captures the primary monitor as 10-bit studio-range v210: BT.2020 PQ when HDR
-// is active, BT.709 when it is a standard SDR desktop.
+// Captures the primary monitor (DXGI desktop duplication) or a single window
+// (Windows.Graphics.Capture) as 10-bit studio-range v210: BT.2020 PQ when HDR
+// is active on the source display, BT.709 when it is a standard SDR display.
 // Row stride is exactly ((width + 5) / 6) * 16 bytes, rows are top-down.
-// Not thread safe: use an instance from one thread at a time.
+// Not thread safe: use an instance from one thread at a time (except
+// source_current(), see below).
 // All failures throw std::runtime_error. After a throw from next() (for example
-// on a mode change or HDR toggle), destroy the instance and create a new one.
+// on a mode change, HDR toggle, window resize or close), destroy the instance
+// and create a new one.
 class Capture {
 public:
-    // Validates the monitor and creates the device; no frame-sized allocations.
+    // Primary display. Validates the monitor and creates the device; no
+    // frame-sized allocations.
     Capture();
+
+    // Single window. window must be a non-null HWND; null is rejected. Never
+    // falls back to the desktop. The caller is responsible for choosing a
+    // permitted, capturable window, keeping the handle valid, handling
+    // minimize and source switches, and initializing the WinRT apartment
+    // (MTA) on the calling thread beforehand. Size is the capture item size at
+    // construction; HDR follows the color space of the window's monitor.
+    // Cursor and border settings are left at system defaults.
+    explicit Capture(void* window);
+
     ~Capture();
     Capture(const Capture&) = delete;
     Capture& operator=(const Capture&) = delete;
@@ -34,6 +48,13 @@ public:
     // out with the newest finished frame, or returns false leaving out untouched.
     // The first call allocates the duplication and per-frame GPU resources.
     bool next(std::vector<uint8_t>& out);
+
+    // Cheap-ish periodic check that the source still matches this instance:
+    // primary display identity, size, rotation and color space for the desktop;
+    // open state, item size, monitor and that monitor's color space for a
+    // window. Never throws; returns false if anything changed or could not be
+    // queried. Does not touch the GPU context, so it may run alongside next().
+    bool source_current() const;
 
 private:
     struct Impl;

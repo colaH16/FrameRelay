@@ -209,7 +209,7 @@ static int connect_client(int srv) {
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.3","8")) : fr::identity("0.1.1","5");
+    auto id=control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -324,6 +324,17 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     expect_label(src,"media_stats","Media statistics unavailable");
     inject(fd,false,8,true);
     expect_label(src,"status","Receiving");
+    // AC-023. A failed window capture clears video, leaves the connection
+    // usable and can resume the very same format without another handshake.
+    if (!build7) {
+        constexpr char pause[]="Fullscreen app capture unavailable. Video paused, retrying.";
+        blocked.size=sizeof(pause)-1;
+        write_all(fd,&blocked,sizeof blocked);
+        write_all(fd,pause,sizeof(pause)-1);
+        expect_label(src,"status","Fullscreen app capture unavailable");
+        inject(fd,false,8,true);
+        expect_label(src,"status","Receiving");
+    }
     expect_label(src,"remote_rates","8000 Mbps · 60 fps");
     apply(src,8000,60,"4:2:2");
     expect_request(fd,{'A',4,25,8000,60});
@@ -476,7 +487,7 @@ int main(int argc,char **argv) {
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
     controls &= sender==(control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
-                                     "Windows Sender 0.1.3 · Build 8 · Protocol 5") :
+                                     "Windows Sender 0.1.4 · Build 9 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");
     if(control)controls &= prop(props,"remote_rates").find("9000 Mbps · 60 fps")!=std::string::npos;

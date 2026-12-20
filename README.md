@@ -21,6 +21,14 @@ Use only a trusted, isolated LAN. The stream includes the whole primary desktop 
 
 To stop, choose **Exit** from the tray. To remove, delete the startup item and EXE, remove the source and quit OBS before removing the plugin. The Windows settings live in `HKCU\\Software\\FrameRelay`.
 
+## Automatic fullscreen capture (Windows build 9)
+
+When the foreground app fills the primary monitor, **Fullscreen app** in the tray means Windows Graphics Capture is capturing that window. A crosshair drawn in a separate overlay window should disappear from the stream. Graphics drawn inside the app remain visible. The sender never sends a window list, title or path. Build 9 works with the build 8 Mac plugin.
+
+Ordinary windows and normal maximized apps use **Display**. **Switching to another ordinary app on the primary monitor, minimizing or quitting the game can expose the entire desktop again**, including notifications and overlays. Focusing the secondary monitor or a transient overlay should leave the fullscreen source alone. Automatic detection is not a privacy boundary.
+
+If window capture fails, video pauses and retries while the app stays fullscreen. System playback audio continues independently. Check the tray and OBS for status. Exclusive fullscreen, protected content or graphics drivers can still produce a black picture. Test borderless fullscreen and inspect the recording before relying on overlay exclusion.
+
 ## Identify the running sender
 
 Left-click the Windows tray icon to see the running version, build and wire protocol. The tooltip and right-click menu also show the build. Local builds use the label `local`. Exit a running copy before starting an updated EXE. Only one sender can run per login session.
