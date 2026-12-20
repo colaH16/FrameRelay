@@ -139,6 +139,8 @@ struct Session {
     Lookup display{},playback{};
     uint64_t query_deadline=0;
     automatic::Selector selector{};
+    bool app_capture=true;
+    fr::CaptureState source=fr::Waiting;
 
     void report(fr::Result result,uint32_t id,fr::Report data={}) {
         check_route(local,peer);
@@ -147,9 +149,21 @@ struct Session {
         data.mbps=rates.mbps; data.fps=rates.fps;
         data.width=width; data.height=height;
         if (stop.stop_requested()) throw Disconnect{};
-        constexpr auto header=fr::control_header();
+        if (protocol==6) {
+            data.capture=rates.app_capture ? 2 : 1;
+            data.active=source;
+        }
+        const auto header=fr::control_header(protocol);
         send_all(fd,&header,sizeof(header));
-        send_all(fd,&data,sizeof(data));
+        send_all(fd,&data,static_cast<int>(header.size));
+    }
+
+    // Report the driver that actually produced the last transmitted frame.
+    // No per-frame metadata, window identifiers or extra device queries.
+    void capture_state(fr::CaptureState next) {
+        if (source==next) return;
+        source=next;
+        if (protocol==6) report(fr::Snapshot,0);
     }
 
     void refresh(uint32_t id) {
@@ -185,10 +199,16 @@ struct Session {
         const auto expected=current_rates();
         check_route(local,peer);
         const bool restart=fr::restart_capture(width,height,expected.fps,expected.mbps,q.fps,q.mbps);
+        const bool requested=fr::requested_capture(q,expected.app_capture);
         const bool saved=q.revision==expected.revision &&
             fr::choose(width,height,q.fps,q.mbps)!=fr::None &&
             same_display(width,height) && !stop.stop_requested() &&
-            save_remote_rates(stop,expected,q.mbps,q.fps);
+            save_remote_rates(stop,expected,q.mbps,q.fps,requested);
+        if (saved && (restart || requested!=app_capture)) {
+            source=fr::Waiting;
+            if (requested!=app_capture) selector={};
+            app_capture=requested;
+        }
         report(saved ? fr::Saved : fr::Rejected,q.id);
         return saved && restart;
     }
@@ -223,7 +243,9 @@ bool capture_loop(Session& session) {
     const uint32_t w=display->width(), h=display->height();
     const auto rates=current_rates();
     const uint32_t mbps=rates.mbps, fps=rates.fps;
-    if (session.protocol==5 && (session.width!=w || session.height!=h)) {
+    session.app_capture=rates.app_capture;
+    session.capture_state(fr::Waiting);
+    if (session.protocol>=5 && (session.width!=w || session.height!=h)) {
         session.width=w; session.height=h;
         session.refresh(0);
     }
@@ -270,6 +292,7 @@ bool capture_loop(Session& session) {
     std::vector<float> pcm;
     auto& selector=session.selector;
     auto select_source=[&] {
+        if (!session.app_capture) return selector.display_only();
         const auto current=selector.target;
         auto obs=automatic::observe(!selector.initialized);
         const auto target=automatic::Target{reinterpret_cast<uintptr_t>(obs.window),obs.pid};
@@ -315,6 +338,7 @@ bool capture_loop(Session& session) {
         if (result==automatic::Result::Reconfigure) return true;
         drain_audio();
         if (result==automatic::Result::Blocked) {
+            session.capture_state(fr::Retrying);
             constexpr char reason[]="Fullscreen app capture unavailable. Video paused, retrying.";
             announce(std::string(reason)+" / "+sound);
             if (t>=notice_at) {
@@ -327,9 +351,11 @@ bool capture_loop(Session& session) {
             // Event-driven capture repeats static images only within one source.
             send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
                         origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data());
+            session.capture_state(video.opened ? fr::AppFrames : fr::DesktopFrames);
             notice_at=0;
             announce(std::string(video.opened?"Fullscreen app ":"Display ")+mode+" / "+sound);
         } else {
+            session.capture_state(fr::Waiting);
             announce("Waiting for capture / "+sound);
         }
         ++tick;

@@ -66,7 +66,9 @@ int main() {
     Video<Fake> video(std::make_unique<Fake>(),true);
     Target focus{};
     uint64_t ns=ms;
+    bool automatic_capture=true;
     auto select=[&] {
+        if (!automatic_capture) return live.display_only();
         return live.update(focus?Scene::Fullscreen:Scene::Desktop,focus,false,ns);
     };
     auto poll=[&](uint64_t t) { ns=t*ms; return video.poll(live,select,ns,true); };
@@ -93,5 +95,19 @@ int main() {
     focus={};
     CHECK(poll(6150)==Result::Pending && video.image.empty());
     CHECK(poll(6400)==Result::Picture && video.image[0]==1 && Fake::desktops==2);
+    // AC-024. A failed app does not imply permission to send the desktop.
+    // Explicitly disabling the option exits the retry without waiting.
+    focus=a;
+    Fake::fail=true;
+    CHECK(poll(6600)==Result::Blocked && video.image.empty());
+    automatic_capture=false;
+    Fake::fail=false;
+    CHECK(poll(6610)==Result::Picture && video.image[0]==1 && !video.opened);
+    CHECK(poll(6700)==Result::Picture && !live.target);
+    automatic_capture=true;
+    CHECK(poll(6710)==Result::Picture && video.image[0]==2 && video.opened==a);
+    automatic_capture=false;
+    CHECK(!video.matches(live,select) && video.image.empty());
+    CHECK(poll(6720)==Result::Picture && video.image[0]==1);
     std::cout<<"Auto capture checks passed\n";
 }

@@ -22,17 +22,19 @@ public:
         if (used && std::chrono::steady_clock::now()>=deadline) throw Disconnect{};
         if (!ready) return {};
         if (ready<0 || !(p.revents&POLLRDNORM)) throw Disconnect{};
+        // Legacy media-only peers can send only the single-byte speed request.
+        const int length=protocol>=5 ? static_cast<int>(request_size(protocol)) : 1;
         auto* bytes=reinterpret_cast<char*>(&pending);
-        int n=recv(fd,bytes+used,static_cast<int>(sizeof(pending))-used,0);
+        int n=recv(fd,bytes+used,length-used,0);
         if (n<=0) throw Disconnect{};
         if (!used) {
             if (bytes[0]=='B' && n==1) return {'B',0,0,0,0};
-            if (protocol!=5 || (bytes[0]!='A' && bytes[0]!='R')) throw Disconnect{};
+            if (protocol<5 || (bytes[0]!='A' && bytes[0]!='R')) throw Disconnect{};
             deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
         }
         used+=n;
-        if (used<static_cast<int>(sizeof(pending))) return {};
-        if (!valid_request(pending) || pending.id!=next) throw Disconnect{};
+        if (used<length) return {};
+        if (!valid_request(pending,protocol) || pending.id!=next) throw Disconnect{};
         ++next;
         used=0;
         return pending;

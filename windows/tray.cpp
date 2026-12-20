@@ -26,7 +26,8 @@ namespace {
 static_assert(std::string_view(fr::hello) == "FrameRelay/3\n");
 static_assert(std::string_view(fr::hello4) == "FrameRelay/4\n");
 static_assert(std::string_view(fr::hello5) == "FrameRelay/5\n");
-constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 5/4/3";
+static_assert(std::string_view(fr::hello6) == "FrameRelay/6\n");
+constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 6/5/4/3";
 constexpr wchar_t registry[] = L"Software\\FrameRelay";
 constexpr UINT tray_event = WM_APP + 1;
 constexpr UINT update_status = WM_APP + 2;
@@ -36,13 +37,14 @@ constexpr int save_id = 101;
 constexpr int edit_id = 102;
 constexpr int quit_id = 103;
 constexpr int startup_id = 104;
+constexpr int capture_id = 105;
 
 std::atomic<HWND> window;
 std::mutex status_lock;
 std::wstring current = L"Configure both endpoints to enable capture.";
 std::jthread worker;
 HWND local_edit, peer_edit, mbps_edit, fps_edit, details, monitor_text, playback_text;
-HWND startup_check;
+HWND startup_check, capture_check;
 std::wstring monitor_result, playback_result;
 std::jthread inspector;
 bool inspecting = false;
@@ -74,6 +76,9 @@ struct Settings {
     std::wstring local, peer;
     uint32_t mbps = 8000;
     uint32_t fps = 60;
+    // AC-024/025. Use app capture for fullscreen and borderless windows.
+    // On by default, including for records saved before the option existed.
+    bool app_capture = true;
 
     bool rates(std::wstring_view bandwidth, std::wstring_view rate)
     {
@@ -96,11 +101,18 @@ struct Settings {
                ntohl(b.s_addr) != INADDR_LOOPBACK;
     }
 
+    // "local peer mbps fps flag", flag "1" (app capture) or "0" (desktop).
+    std::wstring encode() const
+    {
+        return local + L" " + peer + L" " + std::to_wstring(mbps) + L" " +
+               std::to_wstring(fps) + (app_capture ? L" 1" : L" 0");
+    }
+
     bool save() const
     {
-        const auto joined = local + L" " + peer + L" " + std::to_wstring(mbps) +
-                            L" " + std::to_wstring(fps);
-        // A single value prevents a partial update from mixing two pairs.
+        const auto joined = encode();
+        // A single value prevents a partial update from mixing two records:
+        // addresses, rates and capture mode are always written together.
         HKEY key{};
         if (RegCreateKeyExW(HKEY_CURRENT_USER, registry, 0, nullptr, 0, KEY_SET_VALUE,
                             nullptr, &key, nullptr) != ERROR_SUCCESS)
@@ -126,9 +138,30 @@ struct Settings {
             return saved; // Legacy address-only pair uses the defaults.
         text.remove_prefix(second + 1);
         const auto split = text.find(L' ');
-        if (split == text.npos || !saved.rates(text.substr(0, split), text.substr(split + 1)))
+        if (split == text.npos)
+            return {};
+        const auto bandwidth = text.substr(0, split);
+        text.remove_prefix(split + 1);
+        const auto flag = text.find(L' ');
+        if (!saved.rates(bandwidth, text.substr(0, flag)))
+            return {};
+        if (flag == text.npos)
+            return saved; // Legacy record without the option: app capture on.
+        const auto option = text.substr(flag + 1);
+        if (option == L"1")
+            saved.app_capture = true;
+        else if (option == L"0")
+            saved.app_capture = false;
+        else
             return {};
         return saved;
+    }
+
+    // Decodes and validates one stored record; anything else reads as unset.
+    static Settings checked(std::wstring_view text)
+    {
+        const auto saved = decode(text);
+        return saved.valid() ? saved : Settings{};
     }
 
     static Settings load()
@@ -140,14 +173,14 @@ struct Settings {
             return {};
         if (bytes != (std::wcslen(buffer) + 1) * sizeof(wchar_t))
             return {};
-        const auto saved = decode(buffer);
-        return saved.valid() ? saved : Settings{};
+        // Older records migrate on read; the next save writes the new format.
+        return checked(buffer);
     }
 
     bool same(const Settings& other) const
     {
         return local == other.local && peer == other.peer && mbps == other.mbps &&
-               fps == other.fps;
+               fps == other.fps && app_capture == other.app_capture;
     }
 };
 
@@ -169,6 +202,7 @@ decltype(&serve) sender = &serve;
 // UI-thread view of what the open window displayed.
 uint32_t shown_revision = 0;
 std::wstring shown_mbps, shown_fps;
+bool shown_capture = true;
 
 enum class Commit { saved, stale, failed };
 
@@ -198,13 +232,20 @@ std::wstring field_text(HWND field)
     return value;
 }
 
-void show_rates(uint32_t mbps, uint32_t fps, uint32_t rev)
+bool capture_checked()
+{
+    return SendMessageW(capture_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+void show_rates(uint32_t mbps, uint32_t fps, bool app_capture, uint32_t rev)
 {
     shown_mbps = std::to_wstring(mbps);
     shown_fps = std::to_wstring(fps);
+    shown_capture = app_capture;
     shown_revision = rev;
     SetWindowTextW(mbps_edit, shown_mbps.c_str());
     SetWindowTextW(fps_edit, shown_fps.c_str());
+    SendMessageW(capture_check, BM_SETCHECK, app_capture ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 void settings(HWND hwnd);
@@ -289,7 +330,7 @@ void settings(HWND hwnd)
     }
     SetWindowTextW(local_edit, saved.local.c_str());
     SetWindowTextW(peer_edit, saved.peer.c_str());
-    show_rates(saved.mbps, saved.fps, seen);
+    show_rates(saved.mbps, saved.fps, saved.app_capture, seen);
     show_startup();
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd);
@@ -339,17 +380,20 @@ void save(HWND hwnd)
                     title, MB_ICONWARNING);
         return;
     }
+    pair.app_capture = capture_checked();
     switch (commit_local(pair, shown_revision)) {
     case Commit::stale: {
-        // The Mac changed the rates after this window was filled in. Keep the
-        // user's entries; a second Save deliberately applies them.
+        // The Mac changed the settings after this window was filled in. Keep
+        // the user's entries; a second Save deliberately applies them.
         const auto now = current_rates();
         shown_mbps = std::to_wstring(now.mbps);
         shown_fps = std::to_wstring(now.fps);
+        shown_capture = now.app_capture;
         shown_revision = now.revision;
-        const auto text = L"The allowed Mac changed the rates to " + shown_mbps +
-                          L" Mbps and " + shown_fps +
-                          L" FPS while this window was open. Nothing was saved. "
+        const auto text = L"The allowed Mac changed the settings to " + shown_mbps +
+                          L" Mbps, " + shown_fps + L" FPS and app capture " +
+                          (now.app_capture ? L"on" : L"off") +
+                          L" while this window was open. Nothing was saved. "
                           L"Your entries were kept; choose Save and listen again to apply them.";
         MessageBoxW(hwnd, text.c_str(), title, MB_ICONWARNING);
         return;
@@ -366,15 +410,17 @@ void save(HWND hwnd)
 }
 
 // Refresh the open window after a remote change, unless the user has edited
-// the rate fields; then the revision check at Save reports the conflict.
+// the rate fields or the capture option; then the revision check at Save
+// reports the conflict.
 void remote_rates_applied()
 {
     if (!window.load() || !IsWindowVisible(window.load()))
         return; // The next open reloads the saved pair.
-    if (field_text(mbps_edit) != shown_mbps || field_text(fps_edit) != shown_fps)
+    if (field_text(mbps_edit) != shown_mbps || field_text(fps_edit) != shown_fps ||
+        capture_checked() != shown_capture)
         return;
     const auto now = current_rates();
-    show_rates(now.mbps, now.fps, now.revision);
+    show_rates(now.mbps, now.fps, now.app_capture, now.revision);
 }
 
 void menu(HWND hwnd)
@@ -419,15 +465,23 @@ bool controls(HWND hwnd)
     fps_edit = add(L"EDIT", L"", 272, 356, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
     auto exceed = add(L"STATIC", L"Actual traffic can exceed this value.", 16, 384, 492, 18);
     add(L"STATIC", L"Trusted LAN only. Unencrypted screen and audio.\r\n"
-                   L"Allowed Mac can view device names and change Mbps and FPS.",
+                   L"Allowed Mac can view device names and change Mbps, FPS and capture mode.",
         16, 408, 492, 32);
-    startup_check = add(L"BUTTON", L"Start at sign-in (this Windows user)", 16, 444, 492, 20,
+    // AC-024. Saved with Save and listen, not applied on click.
+    capture_check = add(L"BUTTON", L"Use app capture for fullscreen and borderless windows",
+                        16, 444, 492, 20, capture_id, WS_TABSTOP | BS_AUTOCHECKBOX);
+    if (capture_check)
+        SendMessageW(capture_check, BM_SETCHECK, BST_CHECKED, 0);
+    auto warning = add(L"STATIC",
+                       L"When off, the full desktop is sent, including overlays and notifications.",
+                       34, 464, 474, 18, 0, SS_NOPREFIX);
+    startup_check = add(L"BUTTON", L"Start at sign-in (this Windows user)", 16, 488, 492, 20,
                         startup_id, WS_TABSTOP | BS_CHECKBOX);
-    auto apply = add(L"BUTTON", L"Save and listen", 370, 470, 138, 30, save_id,
+    auto apply = add(L"BUTTON", L"Save and listen", 370, 514, 138, 30, save_id,
                      WS_TABSTOP | BS_DEFPUSHBUTTON);
-    add(L"BUTTON", L"Exit", 16, 470, 82, 30, quit_id, WS_TABSTOP);
+    add(L"BUTTON", L"Exit", 16, 514, 82, 30, quit_id, WS_TABSTOP);
     return local_edit && peer_edit && mbps_edit && fps_edit && details && apply &&
-           monitor_text && playback_text && exceed && startup_check;
+           monitor_text && playback_text && exceed && startup_check && capture_check && warning;
 }
 
 LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -502,10 +556,11 @@ void status(std::string text)
 SenderRates current_rates()
 {
     std::lock_guard guard(rates_lock);
-    return {active.mbps, active.fps, revision};
+    return {active.mbps, active.fps, revision, active.app_capture};
 }
 
-bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps, uint32_t fps)
+bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps, uint32_t fps,
+                       bool app_capture)
 {
     {
         std::lock_guard guard(rates_lock);
@@ -513,18 +568,20 @@ bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps
         if (stop.stop_requested())
             return false;
         if (expected.revision != revision || expected.mbps != active.mbps ||
-            expected.fps != active.fps)
+            expected.fps != active.fps || expected.app_capture != active.app_capture)
             return false;
         if (!mbps || mbps > 100000 || !fps || fps > 240 || !active.valid())
             return false;
-        // The whole persisted pair must still be the one this worker runs.
+        // The whole persisted record must still be the one this worker runs.
+        // A legacy record reads with app capture on, the migrated default.
         if (!store.load().same(active))
             return false;
-        if (mbps == active.mbps && fps == active.fps)
+        if (mbps == active.mbps && fps == active.fps && app_capture == active.app_capture)
             return true; // No-op: nothing written, revision unchanged.
         auto next = active;
         next.mbps = mbps;
         next.fps = fps;
+        next.app_capture = app_capture;
         if (!store.save(next))
             return false; // Active settings and revision stay unchanged.
         active = next;
@@ -536,8 +593,10 @@ bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps
 }
 
 namespace {
-// AC-014/016 self-test with fake persistence and a fake server thread.
-Settings fake_disk;
+// AC-014/016/024/025/026 self-test with fake persistence and a fake server
+// thread. The fake disk holds the encoded record text, exactly the single
+// value the real store writes, so legacy records can be planted as text.
+std::wstring fake_text;
 bool fake_fail = false;
 std::atomic<int> fake_writes{0};
 std::atomic<int> fake_exits{0};
@@ -546,20 +605,21 @@ bool fake_save(const Settings& pair)
 {
     if (fake_fail)
         return false;
-    fake_disk = pair;
+    fake_text = pair.encode();
     ++fake_writes;
     return true;
 }
 
-Settings fake_load() { return fake_disk; }
+Settings fake_load() { return Settings::checked(fake_text); }
 
-// Keeps applying remote changes until a local save invalidates it.
+// Keeps applying remote changes, of the rates and the capture option, until
+// a local save invalidates it.
 void fake_serve(std::stop_token stop, std::string, std::string, uint32_t, uint32_t) noexcept
 {
     for (;;) {
         const auto now = current_rates();
-        const bool applied =
-            save_remote_rates(stop, now, now.mbps == 100 ? 200 : 100, now.fps);
+        const bool applied = save_remote_rates(stop, now, now.mbps == 100 ? 200 : 100, now.fps,
+                                               !now.app_capture);
         if (!applied && stop.stop_requested())
             break;
         std::this_thread::yield();
@@ -567,9 +627,9 @@ void fake_serve(std::stop_token stop, std::string, std::string, uint32_t, uint32
     ++fake_exits;
 }
 
-bool equal(SenderRates a, uint32_t mbps, uint32_t fps, uint32_t rev)
+bool equal(SenderRates a, uint32_t mbps, uint32_t fps, uint32_t rev, bool app_capture)
 {
-    return a.mbps == mbps && a.fps == fps && a.revision == rev;
+    return a.mbps == mbps && a.fps == fps && a.revision == rev && a.app_capture == app_capture;
 }
 
 bool rates_self_test()
@@ -582,52 +642,110 @@ bool rates_self_test()
     Settings base;
     base.local = L"192.168.1.2";
     base.peer = L"192.168.1.3";
-    fake_disk = base;
+    const std::wstring legacy = L"192.168.1.2 192.168.1.3 8000 60";
+
+    // AC-024. One record holds addresses, rates and the option, and fits the
+    // registry read buffer even at its longest.
+    Settings longest;
+    longest.local = L"192.168.255.255";
+    longest.peer = L"192.168.255.254";
+    longest.mbps = 100000;
+    longest.fps = 240;
+    longest.app_capture = false;
+    bool ok = base.app_capture && longest.encode().size() < 64 &&
+              base.encode() == legacy + L" 1" &&
+              Settings::decode(longest.encode()).same(longest) &&
+              Settings::decode(base.encode()).same(base);
+
+    // AC-025. Legacy records migrate on read with app capture on.
+    fake_text = L"192.168.1.2 192.168.1.3";
+    ok = ok && fake_load().same(base) && fake_load().app_capture;
+    fake_text = legacy;
+    const auto migrated = fake_load();
+    ok = ok && migrated.same(base) && migrated.app_capture;
     {
         std::lock_guard guard(rates_lock);
-        active = base;
+        active = migrated;
         revision = 1;
     }
     std::stop_source live;
     const auto token = live.get_token();
     const auto first = current_rates();
-    bool ok = equal(first, 8000, 60, 1);
+    ok = ok && equal(first, 8000, 60, 1, true);
 
-    // No-op succeeds without writing or bumping the revision.
-    ok = ok && save_remote_rates(token, first, 8000, 60) && fake_writes == 0 &&
-         equal(current_rates(), 8000, 60, 1);
-    // Conflicts: stale revision, stale rates, changed persisted pair.
-    ok = ok && !save_remote_rates(token, {8000, 60, 0}, 500, 30);
-    ok = ok && !save_remote_rates(token, {7000, 60, 1}, 500, 30);
-    fake_disk.peer = L"192.168.1.4";
-    ok = ok && !save_remote_rates(token, first, 8000, 60);
-    ok = ok && !save_remote_rates(token, first, 500, 30);
-    fake_disk = base;
-    // Out-of-range values.
-    ok = ok && !save_remote_rates(token, first, 0, 30) &&
-         !save_remote_rates(token, first, 100001, 30) &&
-         !save_remote_rates(token, first, 500, 241);
-    // Save failure leaves everything unchanged.
+    // No-op succeeds without writing or bumping the revision; a legacy
+    // record is left as it is until something actually changes.
+    ok = ok && save_remote_rates(token, first, 8000, 60, true) && fake_writes == 0 &&
+         fake_text == legacy && equal(current_rates(), 8000, 60, 1, true);
+    // AC-026. Conflicts: stale revision, stale rates, stale capture option.
+    ok = ok && !save_remote_rates(token, {8000, 60, 0, true}, 500, 30, true);
+    ok = ok && !save_remote_rates(token, {7000, 60, 1, true}, 500, 30, true);
+    ok = ok && !save_remote_rates(token, {8000, 60, 1, false}, 8000, 60, false);
+    ok = ok && !save_remote_rates(token, {8000, 60, 1, false}, 8000, 60, true);
+    // Changed persisted record: address, option or an unreadable value.
+    fake_text = L"192.168.1.2 192.168.1.4 8000 60 1";
+    ok = ok && !save_remote_rates(token, first, 8000, 60, true);
+    ok = ok && !save_remote_rates(token, first, 500, 30, true);
+    fake_text = legacy + L" 0";
+    ok = ok && !save_remote_rates(token, first, 8000, 60, true);
+    ok = ok && !save_remote_rates(token, first, 8000, 60, false);
+    fake_text = legacy + L" 2";
+    ok = ok && !save_remote_rates(token, first, 8000, 60, false);
+    fake_text = legacy;
+    // Out-of-range values, with either option.
+    ok = ok && !save_remote_rates(token, first, 0, 30, true) &&
+         !save_remote_rates(token, first, 100001, 30, false) &&
+         !save_remote_rates(token, first, 500, 241, true) &&
+         !save_remote_rates(token, first, 0, 60, false);
+    ok = ok && fake_writes == 0 && fake_text == legacy && equal(current_rates(), 8000, 60, 1, true);
+    // Failed writes leave the active settings, the revision and the record
+    // unchanged: rates only, option only, and both together.
     fake_fail = true;
-    ok = ok && !save_remote_rates(token, first, 500, 30) &&
-         equal(current_rates(), 8000, 60, 1) && fake_disk.same(base);
+    ok = ok && !save_remote_rates(token, first, 500, 30, true) &&
+         !save_remote_rates(token, first, 8000, 60, false) &&
+         !save_remote_rates(token, first, 500, 30, false) &&
+         equal(current_rates(), 8000, 60, 1, true) && fake_text == legacy;
     fake_fail = false;
     ok = ok && fake_writes == 0;
-    // Actual change persists the full pair and bumps the revision once.
-    ok = ok && save_remote_rates(token, first, 500, 30) &&
-         equal(current_rates(), 500, 30, 2) && fake_writes == 1 &&
-         fake_disk.local == base.local && fake_disk.peer == base.peer &&
-         fake_disk.mbps == 500 && fake_disk.fps == 30;
+    // Option-only change persists the full record and bumps the revision once.
+    ok = ok && save_remote_rates(token, first, 8000, 60, false) &&
+         equal(current_rates(), 8000, 60, 2, false) && fake_writes == 1 &&
+         fake_text == legacy + L" 0";
     // Replaying the old expectation is a conflict.
-    ok = ok && !save_remote_rates(token, first, 600, 30);
+    ok = ok && !save_remote_rates(token, first, 8000, 60, false) &&
+         !save_remote_rates(token, first, 500, 30, true);
+    const auto second = current_rates();
+    // No-op with the option off writes nothing.
+    ok = ok && save_remote_rates(token, second, 8000, 60, false) && fake_writes == 1 &&
+         equal(current_rates(), 8000, 60, 2, false);
+    // A rate change keeps the option and the addresses.
+    ok = ok && save_remote_rates(token, second, 500, 30, false) &&
+         equal(current_rates(), 500, 30, 3, false) && fake_writes == 2 &&
+         fake_text == L"192.168.1.2 192.168.1.3 500 30 0";
+    // Rates and option together: one write, one revision.
+    ok = ok && save_remote_rates(token, current_rates(), 600, 24, true) &&
+         equal(current_rates(), 600, 24, 4, true) && fake_writes == 3 &&
+         fake_text == L"192.168.1.2 192.168.1.3 600 24 1";
     // A stopped worker can no longer apply anything.
     live.request_stop();
-    ok = ok && !save_remote_rates(token, current_rates(), 700, 30) && fake_writes == 1;
+    ok = ok && !save_remote_rates(token, current_rates(), 700, 30, true) &&
+         !save_remote_rates(token, current_rates(), 600, 24, false) && fake_writes == 3;
     // Local edits based on an old revision are rejected; failures keep state.
-    ok = ok && commit_local(base, 1) == Commit::stale;
+    auto off = base;
+    off.mbps = 600;
+    off.fps = 24;
+    off.app_capture = false;
+    ok = ok && commit_local(base, 1) == Commit::stale && commit_local(off, 3) == Commit::stale;
     fake_fail = true;
-    ok = ok && commit_local(base, 2) == Commit::failed && equal(current_rates(), 500, 30, 2);
+    ok = ok && commit_local(base, 4) == Commit::failed && commit_local(off, 4) == Commit::failed &&
+         equal(current_rates(), 600, 24, 4, true) &&
+         fake_text == L"192.168.1.2 192.168.1.3 600 24 1";
     fake_fail = false;
+    // Local option-only save persists the option and bumps the revision.
+    ok = ok && commit_local(off, 4) == Commit::saved && equal(current_rates(), 600, 24, 5, false) &&
+         fake_text == L"192.168.1.2 192.168.1.3 600 24 0" && fake_writes == 4;
+    // Saving the same record again does not bump the revision.
+    ok = ok && commit_local(off, 5) == Commit::saved && equal(current_rates(), 600, 24, 5, false);
 
     // Restart: a busy worker must be invalidated atomically and joined
     // without deadlock, then the new worker must stop cleanly.
@@ -637,19 +755,21 @@ bool rates_self_test()
             std::lock_guard guard(rates_lock);
             running = active;
         }
+        const int before = fake_writes;
         start(running);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (fake_writes < 5 && std::chrono::steady_clock::now() < deadline)
+        while (fake_writes < before + 5 && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        ok = fake_writes >= 5;
+        ok = fake_writes >= before + 5;
         Commit result = Commit::stale;
         for (int tries = 0; ok && result == Commit::stale && tries < 100000; ++tries)
             result = commit_local(base, current_rates().revision);
         ok = ok && result == Commit::saved;
         {
-            // The invalidated worker cannot overwrite the local save.
+            // The invalidated worker cannot overwrite the local save,
+            // including the capture option it keeps toggling.
             std::lock_guard guard(rates_lock);
-            ok = ok && fake_disk.same(base) && active.same(base);
+            ok = ok && fake_load().same(base) && active.same(base) && active.app_capture;
         }
         start(base);
         ok = ok && fake_exits == 1;
@@ -828,7 +948,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
             !Settings::decode(L"local peer 8000 241").local.empty() ||
             !Settings::decode(L"local peer 0 60").local.empty() ||
             !Settings::decode(L"local peer 8000").local.empty() ||
-            !Settings::decode(L"local peer 8000 60fps").local.empty())
+            !Settings::decode(L"local peer 8000 60fps").local.empty() ||
+            // AC-025. Records without the option read as app capture on.
+            !legacy.app_capture || !custom.app_capture ||
+            !Settings::decode(L"local peer 8000 60 1").app_capture ||
+            Settings::decode(L"local peer 8000 60 0").app_capture ||
+            Settings::decode(L"local peer 8000 60 0").local != L"local" ||
+            Settings::decode(L"local peer 8000 60 0").fps != 60 ||
+            !Settings::decode(L"local peer 8000 60 2").local.empty() ||
+            !Settings::decode(L"local peer 8000 60 01").local.empty() ||
+            !Settings::decode(L"local peer 8000 60 ").local.empty() ||
+            !Settings::decode(L"local peer 8000 60 1 1").local.empty() ||
+            !Settings::decode(L"local peer 8000 60 true").local.empty())
             return 2;
         try { check_device_labels(); }
         catch (...) { return 3; }
@@ -865,7 +996,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (!RegisterClassW(&wc))
         return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_SYSMENU | WS_CAPTION;
-    RECT box{0, 0, 524, 516};
+    RECT box{0, 0, 524, 560};
     AdjustWindowRect(&box, style, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT,
                                 CW_USEDEFAULT, box.right-box.left, box.bottom-box.top,

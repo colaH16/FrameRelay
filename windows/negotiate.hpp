@@ -13,9 +13,9 @@ bool negotiate(SOCKET fd, CheckRoute check, Send write)
     if (recv(fd, greeting, size, MSG_WAITALL) != size)
         return false;
     const int proto = protocol(std::string_view(greeting, sizeof(greeting)));
-    if (proto != 3 && proto != 4 && proto != 5)
+    if (proto != 3 && proto != 4 && proto != 5 && proto != 6)
         return false;
-    // v3 can return a framed route error immediately. v4 and v5 cannot send
+    // v3 can return a framed route error immediately. v4 and later cannot send
     // a header before identity, and a failed route must reveal no identity.
     check(proto);
     if (proto >= 4) {

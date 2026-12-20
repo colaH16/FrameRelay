@@ -131,7 +131,8 @@ Reply identify(int fd, int protocol, std::string &label, bool &selection_only)
     std::string_view version, build;
     if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
     // Protocol 5 is unchanged. Build 7 still enforces a rolling limit.
-    selection_only = protocol == 5 && (build == "local" ? version != "0.1.2" :
+    // Protocol 6 senders follow the same format-selection rule.
+    selection_only = protocol >= 5 && (build == "local" ? version != "0.1.2" :
                                         build.size() > 1 || build[0] >= '8');
     label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol " + std::to_string(protocol);
     return Reply::Complete;
@@ -232,7 +233,9 @@ struct EditGuard {
     bool dirty = false;
     uint64_t session = 0;
     fr::Report saved{};
+    int protocol = 5;
     uint32_t mbps = 0, fps = 0;
+    bool capture = false; // Draft only. Committed with the explicit save button.
     bool editing = false, initialized = false, enabled = false, address_edit = false;
 
     void hold(bool pending)
@@ -252,6 +255,8 @@ struct EditGuard {
         obs_property_set_enabled(button, enabled && !address_edit);
         for (auto key : {"remote_mbps", "remote_fps", "remote_preview", "remote_warning", "remote_apply"})
             obs_property_set_visible(obs_properties_get(props, key), editing);
+        for (auto key : {"remote_capture", "remote_capture_warning"})
+            if (auto *p = obs_properties_get(props, key)) obs_property_set_visible(p, editing && protocol >= 6);
         obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
             enabled && editing && !address_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
@@ -274,9 +279,12 @@ struct EditGuard {
             e.initialized = true;
             obs_data_unset_user_value(settings, "remote_mbps");
             obs_data_unset_user_value(settings, "remote_fps");
+            obs_data_unset_user_value(settings, "remote_capture");
             obs_data_set_default_int(settings, "remote_mbps", e.saved.mbps);
             obs_data_set_default_int(settings, "remote_fps", e.saved.fps);
+            obs_data_set_default_bool(settings, "remote_capture", e.protocol >= 6 && e.saved.capture == 2);
         }
+        e.capture = e.protocol >= 6 && obs_data_get_bool(settings, "remote_capture");
         auto predict = [&] { return fr::choose(e.saved.width, e.saved.height, e.fps, e.mbps); };
         const auto old = predict();
         const auto limit = obs_data_get_int(settings, "remote_mbps");
@@ -432,9 +440,10 @@ class Receiver {
             fr::Header header{};
             if (!read_all(fd, &header, sizeof header))
                 return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
-            if (protocol == 5 && fr::valid_control(header)) {
+            if (protocol >= 5 && fr::valid_control(header, protocol)) {
+                // Protocol 5 reports omit the trailing capture fields, which stay zero.
                 fr::Report report{};
-                if (!read_all(fd, &report, sizeof report)) return "Incomplete Windows report.";
+                if (!read_all(fd, &report, fr::report_size(protocol))) return "Incomplete Windows report.";
                 bool restart = false;
                 {
                     std::lock_guard guard(lock);
@@ -578,7 +587,9 @@ class Receiver {
         }
 
         constexpr size_t length = sizeof(fr::hello)-1;
-        if (send(fd, protocol == 5 ? fr::hello5 : protocol == 4 ? fr::hello4 : fr::hello, length, 0) != length)
+        const char *greeting = protocol == 6 ? fr::hello6 : protocol == 5 ? fr::hello5 :
+                               protocol == 4 ? fr::hello4 : fr::hello;
+        if (send(fd, greeting, length, 0) != length)
             return "Could not send the protocol greeting.";
 
         std::string label = "Windows Sender version unavailable · Protocol 3";
@@ -597,6 +608,7 @@ class Receiver {
             std::lock_guard guard(lock);
             if (session != generation) return {};
             remote.selection_only = selection_only;
+            remote.protocol = protocol;
             sender_label = std::move(label);
             status.clear();
             refresh = true;
@@ -613,7 +625,7 @@ class Receiver {
             const auto session = generation;
             const auto target = ep;
             std::string result;
-            int protocol = 5;
+            int protocol = 6; // Falls back to 5, 4 and 3 on a legacy close.
             for (;;) {
                 const int fd = socket_fd = socket(AF_INET, SOCK_STREAM, 0);
                 guard.unlock();
@@ -767,7 +779,8 @@ public:
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         std::lock_guard guard(lock);
         if (!edit.enabled || edit.address_edit || !speed_available_locked() ||
-            edit.session != remote.session || edit.saved.revision != remote.current.revision) return false;
+            edit.session != remote.session || edit.protocol != remote.protocol ||
+            edit.saved.revision != remote.current.revision) return false;
         edit.editing = !edit.editing;
         if (!edit.editing) {
             edit.enabled = false;
@@ -783,22 +796,27 @@ public:
         std::lock_guard guard(lock);
         const auto &saved = remote.current;
         if (edit.editing != apply || edit.address_edit || !edit.enabled || !speed_available_locked() || socket_fd < 0 ||
-            !saved.revision || edit.session != remote.session || edit.saved.revision != saved.revision ||
+            !saved.revision || edit.session != remote.session || edit.protocol != remote.protocol ||
+            edit.saved.revision != saved.revision ||
             edit.saved.width != saved.width || edit.saved.height != saved.height ||
             !shown || !active || (!apply && edit.dirty)) return false;
-        fr::Request q{'R', remote.serial + 1, 0, 0, 0};
+        fr::Request q{'R', remote.serial + 1, 0, 0, 0, 0};
         if (apply) {
             if (!fr::choose(saved.width, saved.height, edit.fps, edit.mbps)) return false;
-            q = {'A', q.id, saved.revision, edit.mbps, edit.fps};
+            // Protocol 6: 1 = display only (off), 2 = app capture on fullscreen (on).
+            const uint32_t capture = remote.protocol >= 6 ? (edit.capture ? 2u : 1u) : 0u;
+            q = {'A', q.id, saved.revision, edit.mbps, edit.fps, capture};
         }
-        if (!q.id) return false;
+        if (!q.id || !fr::valid_request(q, remote.protocol)) return false;
         remote.serial = q.id;
         remote.sent = Clock::now();
         remote.pending = q;
         edit.enabled = false;
         edit.hold(false);
         force_refresh = refresh = true;
-        if (send(socket_fd, &q, sizeof q, MSG_DONTWAIT) != sizeof q) {
+        // Protocol 5 requests end before the capture field.
+        const auto bytes = fr::request_size(remote.protocol);
+        if (send(socket_fd, &q, bytes, MSG_DONTWAIT) != static_cast<ssize_t>(bytes)) {
             reset_locked();
             last_error = "Could not send Windows settings request.";
             return false;
@@ -815,7 +833,9 @@ public:
         bool warning = false;
         fr::Report saved{};
         uint64_t session = 0;
+        int protocol = 5;
         bool selection_only = false;
+        std::string capture_mode = "Capture mode · Unavailable";
         std::string devices = "Reading Windows devices…";
         std::string result{};
         std::string sender = "Windows Sender not connected";
@@ -831,6 +851,16 @@ public:
         out.selection_only = remote.selection_only;
         out.saved = remote.current;
         out.session = remote.session;
+        out.protocol = remote.protocol;
+        // Reflects the sender's reported state, never the saved option.
+        if (remote.protocol >= 6 && remote.current.revision && !out.testing) {
+            switch (remote.current.active) {
+            case fr::DesktopFrames: out.capture_mode = "Capture mode · Display (DXGI)"; break;
+            case fr::AppFrames: out.capture_mode = "Capture mode · Application (WGC)"; break;
+            case fr::Retrying: out.capture_mode = "Capture mode · Retrying"; break;
+            default: out.capture_mode = "Capture mode · Waiting"; break;
+            }
+        }
         if (!remote.devices.empty()) out.devices = remote.devices;
         out.result = remote.pending.op == 'A' ? "Waiting for Windows to confirm the save…" :
                      remote.pending.op == 'R' ? "Refreshing Windows settings…" : remote.result;
@@ -882,6 +912,7 @@ obs_properties_t *properties(void *context)
     if (state.warning || (!state.receiving && !state.testing))
         obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
     for (const auto &[key, text] : {std::pair{"sender_version", state.sender.c_str()},
+                                    std::pair{"capture_mode", state.capture_mode.c_str()},
                                     std::pair{"media_stats", state.rates.c_str()},
                                     std::pair{"diagnostics", state.diagnostics.c_str()}}) {
         auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
@@ -891,9 +922,12 @@ obs_properties_t *properties(void *context)
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         edit.saved = state.saved;
         edit.session = state.session;
+        edit.protocol = state.protocol;
         edit.enabled = state.can_start;
-        const auto rates = (state.selection_only ? "Format selection only · " : "Windows media limit · ") + std::to_string(edit.saved.mbps) +
-                           " Mbps · " + std::to_string(edit.saved.fps) + " fps";
+        auto rates = (state.selection_only ? "Format selection only · " : "Windows media limit · ") + std::to_string(edit.saved.mbps) +
+                     " Mbps · " + std::to_string(edit.saved.fps) + " fps";
+        if (state.protocol >= 6)
+            rates += edit.saved.capture == 2 ? " · App capture for fullscreen On" : " · App capture for fullscreen Off";
         auto *devices = obs_properties_add_text(props, "remote_devices", state.devices.c_str(), OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(devices, true);
         obs_properties_add_text(props, "remote_rates", rates.c_str(), OBS_TEXT_INFO);
@@ -915,10 +949,21 @@ obs_properties_t *properties(void *context)
             obs_property_set_enabled(field, edit.enabled);
             obs_property_set_modified_callback2(field, EditGuard::changed, &edit);
         }
+        if (state.protocol >= 6) {
+            auto *capture = obs_properties_add_bool(props, "remote_capture",
+                "Use app capture for fullscreen and borderless windows");
+            obs_property_set_enabled(capture, edit.enabled);
+            obs_property_set_modified_callback2(capture, EditGuard::changed, &edit);
+            auto *note = obs_properties_add_text(props, "remote_capture_warning",
+                "When off, the entire desktop is sent, including overlays and notifications. Switching to an ordinary window also shares the desktop.",
+                OBS_TEXT_INFO);
+            obs_property_text_set_info_word_wrap(note, true);
+            obs_property_text_set_info_type(note, OBS_TEXT_INFO_WARNING);
+        }
         obs_properties_add_text(props, "remote_preview", "Expected format", OBS_TEXT_INFO);
         auto *gap = obs_properties_add_text(props, "remote_warning",
             state.selection_only ?
-            "Actual traffic can exceed this value. Changing format or FPS can interrupt recording. "
+            "Actual traffic can exceed this value. Changing format, FPS or capture mode can interrupt recording. "
             "Cancel in OBS cannot undo a Windows save." :
             "This sender enforces a media limit. Changing rates may interrupt recording. "
             "Cancel in OBS cannot undo a Windows save.",

@@ -118,30 +118,42 @@ void expect_invalid(fr::RequestReader& reader, SOCKET server, int protocol)
 void commands()
 {
     const fr::Request refresh{'R',1,0,0,0}, apply{'A',2,1,8000,60};
-    for (int protocol : {3,4,5}) {
+    for (int protocol : {3,4,5,6}) {
         loopback([&](SOCKET client, SOCKET server) {
             fr::RequestReader reader;
             write_all(client,"B",1);
             require(read_command(reader,server,protocol).op=='B',"speed command failed");
-            if (protocol!=5) {
+            if (protocol<5) {
                 write_all(client,reinterpret_cast<const char*>(&refresh),sizeof(refresh));
                 expect_invalid(reader,server,protocol);
             }
         });
     }
-    loopback([&](SOCKET client, SOCKET server) {
+    for (int proto : {5,6}) loopback([&](SOCKET client, SOCKET server) {
         fr::RequestReader reader;
+        const int len=static_cast<int>(fr::request_size(proto));
+        auto command=apply;
+        if (proto==6) command.capture=2;
         const auto* bytes=reinterpret_cast<const char*>(&refresh);
         write_all(client,bytes,1);
-        require(reader.read(server,5,500).op==0,"partial command accepted");
-        write_all(client,bytes+1,sizeof(refresh)-1);
-        write_all(client,reinterpret_cast<const char*>(&apply),sizeof(apply));
-        require(read_command(reader,server,5).op=='R',"missing refresh");
-        auto q=read_command(reader,server,5);
-        require(q.op=='A' && q.id==2 && q.mbps==8000 && q.fps==60,"missing apply");
-        write_all(client,reinterpret_cast<const char*>(&apply),sizeof(apply));
-        expect_invalid(reader,server,5); // duplicate id
+        require(reader.read(server,proto,500).op==0,"partial command accepted");
+        write_all(client,bytes+1,len-1);
+        write_all(client,reinterpret_cast<const char*>(&command),len);
+        require(read_command(reader,server,proto).op=='R',"missing refresh");
+        auto q=read_command(reader,server,proto);
+        require(q.op=='A' && q.id==2 && q.mbps==8000 && q.fps==60 && q.capture==command.capture,"missing apply");
+        write_all(client,reinterpret_cast<const char*>(&command),len);
+        expect_invalid(reader,server,proto); // duplicate id
     });
+    // AC-026. Missing/invalid selection and extra bits in a refresh are errors.
+    for (const auto& bad : {fr::Request{'A',1,1,8000,60,0},fr::Request{'A',1,1,8000,60,3},
+                            fr::Request{'R',1,0,0,0,2}}) {
+        loopback([&](SOCKET client, SOCKET server) {
+            fr::RequestReader reader;
+            write_all(client,reinterpret_cast<const char*>(&bad),sizeof(bad));
+            expect_invalid(reader,server,6);
+        });
+    }
     const fr::Request invalid[]={{'X',1,0,0,0},{'R',1,0,1,0},{'A',1,0,8000,60},
                                  {'A',1,1,8000,241},apply};
     for (const auto& q : invalid) {
@@ -174,7 +186,9 @@ int main()
         verify("FrameRelay/3\n", 3);
         verify("FrameRelay/4\n", 4);
         verify("FrameRelay/5\n", 5);
-        verify("FrameRelay/6\n", 0);
+        verify("FrameRelay/6\n", 6);
+        verify("FrameRelay/6\n", 0, false);
+        verify("FrameRelay/7\n", 0);
         verify("FrameRelay/4", 0);
         verify("FrameRelay/3\n", 0, false);
         verify("FrameRelay/4\n", 0, false);

@@ -17,6 +17,9 @@ inline std::string device_label(const char *text) {
 struct Remote {
     using Clock = std::chrono::steady_clock;
     uint64_t session = 0;
+    // Negotiated control protocol for the current session. The default keeps
+    // the two-argument accept() on protocol 5 semantics.
+    int protocol = 5;
     bool selection_only = false;
     Report current{};
     Request pending{};
@@ -29,22 +32,27 @@ struct Remote {
         pending = {};
         current = {};
         selection_only = false;
+        protocol = 5;
         devices.clear();
         serial = 0;
         ++session;
     }
 
     bool accept(const Report &r, bool &restart) {
-        if (!valid_report(r)) return false;
+        if (!valid_report(r, protocol)) return false;
+        const bool v6 = protocol >= 6;
         if (r.id) {
             if (r.id!=pending.id || (pending.op=='R')!=(r.result==Snapshot)) return false;
             if (r.result==Saved) {
                 if (r.mbps!=pending.mbps || r.fps!=pending.fps) return false;
+                if (v6 && r.capture!=pending.capture) return false;
                 const bool changed = r.mbps!=current.mbps || r.fps!=current.fps;
+                const bool capture_changed = v6 && r.capture!=current.capture;
                 restart = changed && (!selection_only || r.width!=current.width || r.height!=current.height ||
                     restart_capture(r.width,r.height,current.fps,current.mbps,r.fps,r.mbps));
-                result = !changed ? "Saved on Windows. Settings unchanged." :
+                result = !changed && !capture_changed ? "Saved on Windows. Settings unchanged." :
                          restart ? "Saved on Windows. Check live reception above." :
+                         capture_changed ? "Saved on Windows. Capture mode is switching. Check live reception above." :
                                    "Saved on Windows. Capture continues without restarting.";
             } else if (r.result==Rejected) {
                 result = "Rejected by Windows. Review current settings and try again.";
@@ -54,6 +62,10 @@ struct Remote {
             pending = {};
         } else if (current.revision && (current.revision!=r.revision ||
                    current.mbps!=r.mbps || current.fps!=r.fps)) {
+            return false;
+        } else if (v6 && current.revision &&
+                   r.capture!=current.capture) {
+            // Async device and status reports share id 0 and cannot change the saved option.
             return false;
         }
         if (!current.revision && result.starts_with("Save unconfirmed"))

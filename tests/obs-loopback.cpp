@@ -25,6 +25,8 @@ const bool hdr=!getenv("FR_SDR");
 const bool mismatch=getenv("FR_MISMATCH")!=nullptr;
 const bool build7=getenv("FR_BUILD7")!=nullptr;
 const bool control=getenv("FR_CONTROL")!=nullptr;
+const bool v6=control && !build7 && !getenv("FR_BUILD9");
+const int wire_version=v6?6:5;
 const bool sdr_output=!hdr || mismatch;
 const unsigned channels=getenv("FR_CHANNELS")?std::atoi(getenv("FR_CHANNELS")):8;
 const bool wider=getenv("FR_OBS71")!=nullptr;
@@ -161,6 +163,8 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             auto *props=obs_source_properties(src);
             auto *rate=obs_properties_get(props,"media_stats");
             bool paused=rate && std::string(obs_property_description(rate))=="Media statistics unavailable";
+            auto *mode=obs_properties_get(props,"capture_mode");
+            paused &= mode && std::string(obs_property_description(mode)).ends_with("Unavailable");
             if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
             if(!paused || !identity(src))return false;
@@ -205,11 +209,12 @@ static int downgrade(int srv,int fd,const char *expected) {
     return handshake(srv,expected);
 }
 static int connect_client(int srv) {
-    int fd=handshake(srv,fr::hello5);
+    int fd=handshake(srv,fr::hello6);
+    if(!v6)fd=downgrade(srv,fd,fr::hello5);
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
+    auto id=v6 ? fr::identity("0.1.5","10") : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -238,19 +243,22 @@ static void expect_label(obs_source_t *src,const char *key,const char *expected)
     }
     require(false,key);
 }
-static void report(int fd,const fr::Report &r) {
-    auto header=fr::control_header();
+static void report(int fd,fr::Report r) {
+    if (v6 && !r.capture) r.capture=2;
+    auto header=fr::control_header(wire_version);
     write_all(fd,&header,sizeof header);
-    write_all(fd,&r,sizeof r);
+    write_all(fd,&r,header.size);
 }
 static void expect_request(int fd,fr::Request expected) {
+    if(v6 && expected.op=='A' && !expected.capture)expected.capture=2;
     fr::Request q{};
+    const auto size=fr::request_size(wire_version);
     pollfd pending{fd,POLLIN,0};
-    require(poll(&pending,1,1500)>0 && recv(fd,&q,sizeof q,MSG_WAITALL)==sizeof q &&
+    require(poll(&pending,1,1500)>0 && recv(fd,&q,size,MSG_WAITALL)==ssize_t(size) &&
             !memcmp(&q,&expected,sizeof q),"unexpected or missing control request");
 }
 static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *preview,bool fits=true,
-                  obs_properties_t *props=nullptr) {
+                  obs_properties_t *props=nullptr,bool capture=true) {
     if (!props) props=obs_source_properties(src);
     require(!enabled(props,"remote_apply") && enabled(props,"remote_edit"),"initial editor state");
     require(obs_property_button_clicked(obs_properties_get(props,"remote_edit"),src),"begin edit");
@@ -260,6 +268,7 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
     obs_data_set_string(draft,"sender","127.0.0.1");
     obs_data_set_int(draft,"remote_mbps",mbps);
     obs_data_set_int(draft,"remote_fps",fps);
+    if (v6) obs_data_set_bool(draft,"remote_capture",capture);
     obs_properties_apply_settings(props,draft);
     obs_data_release(draft);
     require(prop(props,"remote_preview").find(preview)!=std::string::npos,"format preview");
@@ -289,6 +298,8 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     expect_label(src,"remote_devices","PrivateMonitor");
     expect_label(src,"remote_devices","PrivateSpeakers");
     auto *settings=obs_source_get_settings(src);
+    if(v6) require(obs_data_get_bool(settings,"remote_capture"),"saved app capture not loaded");
+    else expect_label(src,"capture_mode","Unavailable");
     require(!std::strstr(obs_data_get_json(settings),"Private"),"device metadata in OBS settings");
     require(obs_data_get_int(settings,"remote_mbps")==4000 && obs_data_get_int(settings,"remote_fps")==120,
             "prefill from Windows");
@@ -303,8 +314,10 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     report(fd,r);
     expect_label(src,"remote_devices","PrivateMonitor updated");
     auto *cancel=obs_source_properties(src);
+    auto *capture=obs_properties_get(cancel,"remote_capture");
     auto *edit=obs_properties_get(cancel,"remote_edit");
     require(obs_property_button_clicked(edit,src),"begin draft");
+    require(bool(capture && obs_property_visible(capture))==v6,"capture option negotiation");
     require(obs_property_button_clicked(edit,src),"discard draft");
     obs_properties_destroy(cancel);
     apply(src,4000,60,"Does not fit",false);
@@ -354,21 +367,55 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
         inject(fd,false,8,true);
     }
     expect_label(src,"status","Receiving");
+    // AC-024..026. Effective mode is reported independently of saved
+    // settings. Only explicit saves write. Device replies may arrive later.
+    if (v6) {
+        auto live=fr::Report{fr::Snapshot,0,26,6469,60,width,height,{},{},2,fr::DesktopFrames};
+        report(fd,live);
+        expect_label(src,"capture_mode","Display (DXGI)");
+        live.active=fr::AppFrames;
+        report(fd,live);
+        expect_label(src,"capture_mode","Application (WGC)");
+        expect_label(src,"remote_devices","PrivateMonitor updated");
+        live.active=fr::Retrying;
+        report(fd,live);
+        expect_label(src,"capture_mode","Retrying");
+        apply(src,6469,60,"4:2:2",true,nullptr,false);
+        expect_request(fd,{'A',6,26,6469,60,1});
+        live={fr::Saved,6,27,6469,60,width,height,{},{},1,fr::Waiting};
+        report(fd,live);
+        expect_label(src,"capture_mode","Waiting");
+        expect_label(src,"remote_rates","Off");
+        auto *saved=obs_source_get_settings(src);
+        require(!obs_data_get_bool(saved,"remote_capture"),"off preference lost");
+        obs_data_release(saved);
+        live.result=fr::Snapshot; live.id=0; live.active=fr::DesktopFrames;
+        report(fd,live);
+        inject(fd,false,6,true);
+        expect_label(src,"capture_mode","Display (DXGI)");
+        apply(src,6469,60,"4:2:2");
+        expect_request(fd,{'A',7,27,6469,60,2});
+        report(fd,{fr::Saved,7,28,6469,60,width,height,{},{},2,fr::Waiting});
+        expect_label(src,"capture_mode","Waiting");
+        report(fd,{fr::Snapshot,0,28,6469,60,width,height,{},{},2,fr::AppFrames});
+        expect_label(src,"capture_mode","Application (WGC)");
+    }
     auto *writing=obs_source_properties(src);
     auto *stale=obs_source_properties(src);
     obs_property_button_clicked(obs_properties_get(stale,"remote_edit"),src);
     require(enabled(stale,"remote_apply"),"old session had active controls");
     apply(src,9000,60,"4:2:2",true,writing);
-    expect_request(fd,{'A',6,26,9000,60});
+    expect_request(fd,{'A',v6?8u:6u,v6?28u:26u,9000,60});
     close(fd); // Saved on Windows, but the ACK never arrived.
     expect_label(src,"remote_result","unconfirmed");
+    expect_label(src,"capture_mode","Unavailable");
     props=obs_source_properties(src);
     require(!enabled(props,"remote_apply") && !enabled(props,"remote_refresh") &&
             prop(props,"remote_devices").find("Private")==std::string::npos,"disconnect reset");
     obs_properties_destroy(props);
     fd=connect_client(srv);
     require(fd>=0,"reconnect after lost acknowledgement");
-    report(fd,{fr::Snapshot,0,27,9000,60,width,height,{},{}});
+    report(fd,{fr::Snapshot,0,v6?29u:27u,9000,60,width,height,{},{}});
     inject(fd,false,8,true);
     expect_label(src,"remote_rates","9000 Mbps · 60 fps");
     obs_property_button_clicked(obs_properties_get(stale,"remote_apply"),src);
@@ -419,8 +466,9 @@ int main(int argc,char **argv) {
     obs_set_output_source(0,obs_scene_get_source(scene));
     bool errors=getenv("FR_ERRORS")!=nullptr;
     if(errors) {
-        for (int protocol : {5,4}) for (int fault=0;fault<3;fault++) {
-            int bad_fd=handshake(srv,fr::hello5);
+        for (int protocol : {6,5,4}) for (int fault=0;fault<3;fault++) {
+            int bad_fd=handshake(srv,fr::hello6);
+            if(protocol<6)bad_fd=downgrade(srv,bad_fd,fr::hello5);
             if(protocol==4)bad_fd=downgrade(srv,bad_fd,fr::hello4);
             if(bad_fd<0)return 16;
             auto bad_id=fr::identity("1.2.3","7");
@@ -458,7 +506,7 @@ int main(int argc,char **argv) {
         if(poll(&waiting,1,4000)<=0)return 13;
         fd=connect_client(srv);
         if(fd<0)return 14;
-        if(control)report(fd,{fr::Snapshot,0,27,9000,60,width,height,{},{}});
+        if(control)report(fd,{fr::Snapshot,0,v6?29u:27u,9000,60,width,height,{},{}});
     }
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
@@ -486,7 +534,7 @@ int main(int argc,char **argv) {
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
+    controls &= sender==(v6 ? "Windows Sender 0.1.5 · Build 10 · Protocol 6" : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
                                      "Windows Sender 0.1.4 · Build 9 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");

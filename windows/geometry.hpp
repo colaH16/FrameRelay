@@ -23,6 +23,14 @@ struct Selector {
     Target target{};
     uint64_t leave_at=0;
     bool initialized=false;
+    // AC-024. Explicit opt-out is immediate, even during a failed WGC
+    // attempt. Video::poll discards the old driver on a target change.
+    bool display_only() {
+        target={};
+        leave_at=0;
+        initialized=true;
+        return true;
+    }
     bool update(Scene scene,Target observed,std::optional<bool> current_full,uint64_t ns) {
         if (scene==Scene::Desktop || scene==Scene::Fullscreen) initialized=true;
         if (scene==Scene::Fullscreen) {
