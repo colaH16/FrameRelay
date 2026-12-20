@@ -9,17 +9,28 @@
 namespace fr {
 static_assert(std::endian::native == std::endian::little);
 inline constexpr uint16_t port = 52110;
-inline constexpr char hello[] = "FrameRelay/2\n";
-inline constexpr uint32_t signature = 0x32525246;
+inline constexpr char hello[] = "FrameRelay/3\n";
+inline constexpr uint32_t signature = 0x33525246;
 enum Kind : uint32_t { None = 0, Video = 1, Audio = 2, Error = 3, Packed = 4, Speed = 5, Blocked = 6 };
 struct Header {
     uint32_t magic, type, size, width, height, frames;
     uint64_t timestamp, sequence;
-    uint32_t fps = 0, reserved = 0;
+    uint32_t fps = 0, profile = 0;
 };
 static_assert(sizeof(Header)==48);
-inline constexpr uint32_t sample_rate=48000, channels=8;
-inline constexpr uint32_t audio_frame=channels*sizeof(float);
+inline constexpr uint32_t sample_rate=48000;
+// AC-009. Every media packet declares a color mode and the actual PCM mix.
+// Reserve the maximum supported mix even if audio is temporarily unavailable.
+inline constexpr uint32_t audio_frame=8*sizeof(float);
+constexpr uint32_t profile(bool hdr, uint32_t count) {
+    return (hdr ? 0x100u : 0x200u) | count;
+}
+constexpr bool is_hdr(uint32_t p) { return (p>>8)==1; }
+constexpr uint32_t channel_count(uint32_t p) { return p & 0xff; }
+constexpr bool valid_profile(uint32_t p) {
+    const auto n=channel_count(p);
+    return ((p>>8)==1 || (p>>8)==2) && (n==0 || n==2 || n==6 || n==8);
+}
 
 constexpr bool private_ip(uint32_t ip) {
     return (ip >> 24) == 10 || (ip >> 20) == 0xac1 ||
@@ -48,14 +59,18 @@ constexpr Kind choose(uint32_t w,uint32_t h,uint32_t fps,uint32_t mbps) {
     return None;
 }
 constexpr bool valid(const Header &p) {
-    if (p.magic!=signature || p.reserved) return false;
+    if (p.magic!=signature) return false;
+    if (p.type==Video || p.type==Packed || p.type==Audio) {
+        if (!valid_profile(p.profile)) return false;
+    } else if (p.profile || p.fps) return false;
     switch (p.type) {
     case Video: case Packed:
         return p.fps && p.fps<=240 && p.size && p.size==bytes(p.type,p.width,p.height) &&
                p.size<=64u*1024*1024 && p.frames==1 && p.timestamp;
     case Audio:
         return !p.width && !p.height && p.frames && p.frames<=sample_rate/4 &&
-               p.size==p.frames*audio_frame && p.timestamp;
+               !p.fps && channel_count(p.profile) &&
+               p.size==p.frames*channel_count(p.profile)*sizeof(float) && p.timestamp;
     case Error: case Blocked:
         return !p.width && !p.height && !p.frames && p.size && p.size<=1024;
     case Speed:

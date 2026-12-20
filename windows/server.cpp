@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <memory>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -143,7 +144,20 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
     }
     display.set_packed420(kind==fr::Packed);
     mode+=kind==fr::Packed?" 4:2:0":" 4:2:2";
-    Audio audio;
+    mode+=display.hdr()?" HDR PQ":" SDR Rec.709";
+    // AC-009. Audio failure is local to the endpoint. Network and budget
+    // errors must still interrupt the entire stream.
+    std::unique_ptr<Audio> audio;
+    auto channels=[&]() -> uint32_t { return audio ? audio->channels() : 0; };
+    auto media_profile=[&]{ return fr::profile(display.hdr(),channels()); };
+    auto mute=[&](const std::exception& error) {
+        audio.reset();
+        status("Capturing "+mode+" / No audio: "+error.what());
+    };
+    try {
+        audio=std::make_unique<Audio>();
+        status("Capturing "+mode+" / "+(channels()==8?"7.1":channels()==6?"5.1":"Stereo"));
+    } catch (const std::runtime_error& e) { mute(e); }
     Timer timer;
     fr::Budget budget(mbps);
     std::vector<float> pcm;
@@ -151,12 +165,14 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
     auto drain_audio=[&]{
         uint64_t stamp;
-        for (int i=0;i<16 && audio.next(pcm,stamp);++i) {
+        for (int i=0;i<16 && audio;++i) {
+            try {
+                if (!audio->next(pcm,stamp)) break;
+            } catch (const std::runtime_error& e) { mute(e); break; }
             send_packet(s,budget,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
-                        uint32_t(pcm.size()/fr::channels),stamp,audio_seq++},pcm.data());
+                        uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data());
         }
     };
-    status("Capturing "+mode+" HDR PQ / 7.1");
     while (!stop.stop_requested()) {
         check_control(s);
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
@@ -175,12 +191,12 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
                                    (t-origin)%1'000'000'000*fps/1'000'000'000);
         const bool fresh=display.next(image);
         if (!fresh && image.empty() && t-origin>3'000'000'000ULL)
-            throw std::runtime_error("No HDR frames from the primary display.");
+            throw std::runtime_error("No desktop frames from the primary display.");
         drain_audio();
         // Desktop duplication is event driven. Repeat the last pixels on a static desktop.
         if (!image.empty()) {
             send_packet(s,budget,{fr::signature,kind,uint32_t(image.size()),w,h,1,
-                        origin+tick*1'000'000'000/fps,tick,fps}, image.data());
+                        origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, image.data());
         }
         ++tick;
     }

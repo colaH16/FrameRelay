@@ -40,6 +40,10 @@ cbuffer Params : register(b0)
     uint Reserved;
 };
 
+#if HDR
+static const float3 LumaWeights = float3(0.2627, 0.6780, 0.0593); // BT.2020
+static const float2 ChromaScale = float2(1.8814, 1.4746);
+
 static const float3x3 Bt709ToBt2020 =
 {
     0.627403896, 0.329283038, 0.043313066,
@@ -47,7 +51,7 @@ static const float3x3 Bt709ToBt2020 =
     0.016391439, 0.088013308, 0.895595253
 };
 
-float3 LoadPq(int x, int y)
+float3 LoadRgb(int x, int y)
 {
     x = clamp(x, 0, (int)Width - 1);
     // Negative scRGB is valid wide gamut; only bound it so infinities are tame.
@@ -57,10 +61,20 @@ float3 LoadPq(int x, int y)
     float3 p = pow(l, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+#else
+static const float3 LumaWeights = float3(0.2126, 0.7152, 0.0722); // BT.709
+static const float2 ChromaScale = float2(1.8556, 1.5748);
+
+// The UNORM view yields normalized, already gamma-encoded R'G'B'.
+float3 LoadRgb(int x, int y)
+{
+    return Source.Load(int3(clamp(x, 0, (int)Width - 1), y, 0)).rgb;
+}
+#endif
 
 float Luma(float3 c)
 {
-    return dot(c, float3(0.2627, 0.6780, 0.0593));
+    return dot(c, LumaWeights);
 }
 
 uint QuantY(float3 c)
@@ -73,7 +87,7 @@ uint2 QuantC(float3 a, float3 b, float3 c)
 {
     float3 m = 0.25 * a + 0.5 * b + 0.25 * c;
     float y = Luma(m);
-    float2 uv = float2((m.b - y) / 1.8814, (m.r - y) / 1.4746);
+    float2 uv = float2((m.b - y) / ChromaScale.x, (m.r - y) / ChromaScale.y);
     return (uint2)clamp(floor(512.0 + 896.0 * uv + 0.5), 64.0, 960.0);
 }
 
@@ -85,13 +99,13 @@ void main(uint3 id : SV_DispatchThreadID)
 
     int x = (int)(id.x * 6);
     int y = (int)id.y;
-    float3 before = LoadPq(x - 1, y);
-    float3 p0 = LoadPq(x, y);
-    float3 p1 = LoadPq(x + 1, y);
-    float3 p2 = LoadPq(x + 2, y);
-    float3 p3 = LoadPq(x + 3, y);
-    float3 p4 = LoadPq(x + 4, y);
-    float3 p5 = LoadPq(x + 5, y);
+    float3 before = LoadRgb(x - 1, y);
+    float3 p0 = LoadRgb(x, y);
+    float3 p1 = LoadRgb(x + 1, y);
+    float3 p2 = LoadRgb(x + 2, y);
+    float3 p3 = LoadRgb(x + 3, y);
+    float3 p4 = LoadRgb(x + 4, y);
+    float3 p5 = LoadRgb(x + 5, y);
 
     uint2 c0 = QuantC(before, p0, p1);
     uint2 c2 = QuantC(p1, p2, p3);
@@ -135,14 +149,14 @@ void main420(uint3 id : SV_DispatchThreadID)
     for (uint q = 0; q < 4; ++q)
     {
         int qx = x + (int)(q * 4);
-        float3 t0 = LoadPq(qx, y);
-        float3 t1 = LoadPq(qx + 1, y);
-        float3 t2 = LoadPq(qx + 2, y);
-        float3 t3 = LoadPq(qx + 3, y);
-        float3 b0 = LoadPq(qx, y + 1);
-        float3 b1 = LoadPq(qx + 1, y + 1);
-        float3 b2 = LoadPq(qx + 2, y + 1);
-        float3 b3 = LoadPq(qx + 3, y + 1);
+        float3 t0 = LoadRgb(qx, y);
+        float3 t1 = LoadRgb(qx + 1, y);
+        float3 t2 = LoadRgb(qx + 2, y);
+        float3 t3 = LoadRgb(qx + 3, y);
+        float3 b0 = LoadRgb(qx, y + 1);
+        float3 b1 = LoadRgb(qx + 1, y + 1);
+        float3 b2 = LoadRgb(qx + 2, y + 1);
+        float3 b3 = LoadRgb(qx + 3, y + 1);
         float3 m0 = 0.25 * (t0 + t1 + b0 + b1);
         float3 m1 = 0.25 * (t2 + t3 + b2 + b3);
         top[q] = uint4(QuantY(t0), QuantY(t1), QuantY(t2), QuantY(t3));
@@ -170,15 +184,17 @@ void check(HRESULT hr, const char* what)
         fail(what, hr);
 }
 
-ComPtr<ID3DBlob> compile_shader(bool packed420)
+ComPtr<ID3DBlob> compile_shader(bool hdr, bool packed420)
 {
+    const D3D_SHADER_MACRO macros[] = {{"HDR", hdr ? "1" : "0"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> errors;
-    const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "v210.hlsl", nullptr, nullptr,
+    const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "v210.hlsl", macros, nullptr,
         packed420 ? "main420" : "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
         code.GetAddressOf(), errors.GetAddressOf());
     if (FAILED(hr)) {
-        std::string message = std::string(packed420 ? "packed 4:2:0" : "v210") + " shader compilation failed";
+        std::string message = std::string(hdr ? "HDR " : "SDR ") +
+            (packed420 ? "packed 4:2:0" : "v210") + " shader compilation failed";
         if (errors && errors->GetBufferSize() > 0) {
             message += ": ";
             message.append(static_cast<const char*>(errors->GetBufferPointer()),
@@ -189,6 +205,14 @@ ComPtr<ID3DBlob> compile_shader(bool packed420)
         fail(message.c_str(), hr);
     }
     return code;
+}
+
+// Compiles each variant at most once per process, on first use.
+template <bool Hdr, bool Packed420>
+ID3DBlob* cached_shader()
+{
+    static const ComPtr<ID3DBlob> blob = compile_shader(Hdr, Packed420);
+    return blob.Get();
 }
 
 // DuplicateOutput1 needs per-monitor-v2 awareness, which also keeps
@@ -261,6 +285,9 @@ struct Capture::Impl {
     uint32_t blocks = 0;
     uint32_t bytes = 0;
     uint32_t rows = 0; // rows of blocks or tiles
+    bool hdr = false;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // desktop image format
+    HMONITOR monitor = nullptr;
 
     ComPtr<IDXGIOutput5> output;
     ComPtr<ID3D11Device> device;
@@ -283,20 +310,18 @@ struct Capture::Impl {
     {
         const DpiScope dpi;
         ComPtr<IDXGIAdapter1> adapter;
-        find_primary(adapter);
-
-        ComPtr<IDXGIOutput6> output6;
-        check(output.As(&output6), "DXGI 1.6 output interface is unavailable");
-        DXGI_OUTPUT_DESC1 desc{};
-        check(output6->GetDesc1(&desc), "IDXGIOutput6::GetDesc1 failed");
+        const DXGI_OUTPUT_DESC1 desc = find_primary(adapter, output);
 
         if (desc.Rotation != DXGI_MODE_ROTATION_IDENTITY &&
             desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED)
             throw std::runtime_error(
                 "Primary display is rotated; set its orientation to Landscape in Windows display settings");
-        if (desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-            throw std::runtime_error(
-                "HDR is not active on the primary display; enable Use HDR in Windows display settings");
+        if (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            hdr = true;
+        else if (desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+            throw std::runtime_error("Primary display color space is neither HDR10 nor standard SDR");
+        format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        monitor = desc.Monitor;
 
         const LONG w = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
         const LONG h = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
@@ -317,13 +342,10 @@ struct Capture::Impl {
     void select_mode(bool packed420)
     {
         ID3DBlob* code = nullptr;
-        if (packed420) {
-            static const ComPtr<ID3DBlob> blob = compile_shader(true);
-            code = blob.Get();
-        } else {
-            static const ComPtr<ID3DBlob> blob = compile_shader(false);
-            code = blob.Get();
-        }
+        if (hdr)
+            code = packed420 ? cached_shader<true, true>() : cached_shader<true, false>();
+        else
+            code = packed420 ? cached_shader<false, true>() : cached_shader<false, false>();
         check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
                   nullptr, shader.ReleaseAndGetAddressOf()),
             "CreateComputeShader failed");
@@ -343,7 +365,9 @@ struct Capture::Impl {
         select_mode(enabled);
     }
 
-    void find_primary(ComPtr<IDXGIAdapter1>& found)
+    // Uses a new factory each time, since an old one reports stale color spaces.
+    static DXGI_OUTPUT_DESC1 find_primary(
+        ComPtr<IDXGIAdapter1>& foundAdapter, ComPtr<IDXGIOutput5>& foundOutput)
     {
         const HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         ComPtr<IDXGIFactory1> factory;
@@ -365,9 +389,13 @@ struct Capture::Impl {
                 DXGI_OUTPUT_DESC desc{};
                 check(candidate->GetDesc(&desc), "IDXGIOutput::GetDesc failed");
                 if (desc.AttachedToDesktop && desc.Monitor == primary) {
-                    check(candidate.As(&output), "DXGI 1.5 output interface is unavailable");
-                    found = adapter;
-                    return;
+                    check(candidate.As(&foundOutput), "DXGI 1.5 output interface is unavailable");
+                    ComPtr<IDXGIOutput6> output6;
+                    check(candidate.As(&output6), "DXGI 1.6 output interface is unavailable");
+                    DXGI_OUTPUT_DESC1 desc1{};
+                    check(output6->GetDesc1(&desc1), "IDXGIOutput6::GetDesc1 failed");
+                    foundAdapter = adapter;
+                    return desc1;
                 }
             }
         }
@@ -389,10 +417,21 @@ struct Capture::Impl {
     void initialize()
     {
         const DpiScope dpi;
-        const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         check_gpu(output->DuplicateOutput1(device.Get(), 0, 1, &format,
                       duplication.ReleaseAndGetAddressOf()),
-            "DuplicateOutput1 with FP16 format failed");
+            hdr ? "DuplicateOutput1 with FP16 format failed"
+                : "DuplicateOutput1 with BGRA8 format failed");
+
+        // DXGI converts to the requested format, so an HDR toggle since
+        // construction would go unnoticed. Later ones lose duplication access.
+        ComPtr<IDXGIAdapter1> currentAdapter;
+        ComPtr<IDXGIOutput5> currentOutput;
+        const DXGI_OUTPUT_DESC1 current = find_primary(currentAdapter, currentOutput);
+        const DXGI_COLOR_SPACE_TYPE expected = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                                   : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        if (current.Monitor != monitor || current.ColorSpace != expected)
+            throw std::runtime_error(
+                "Primary display or its HDR mode changed before capture started; recreate the capture");
 
         DXGI_OUTDUPL_DESC dupl{};
         duplication->GetDesc(&dupl);
@@ -412,7 +451,7 @@ struct Capture::Impl {
         texture.Usage = D3D11_USAGE_DEFAULT;
         texture.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         check_gpu(device->CreateTexture2D(&texture, nullptr, source.ReleaseAndGetAddressOf()),
-            "Creating the FP16 source texture failed");
+            "Creating the source texture failed");
         check_gpu(device->CreateShaderResourceView(source.Get(), nullptr,
                       sourceView.ReleaseAndGetAddressOf()),
             "Creating the source view failed");
@@ -473,8 +512,10 @@ struct Capture::Impl {
             check_gpu(resource.As(&texture), "Captured resource is not a D3D11 texture");
             D3D11_TEXTURE2D_DESC desc{};
             texture->GetDesc(&desc);
-            if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT)
-                throw std::runtime_error("Captured frame is not FP16; refusing non-HDR capture");
+            if (desc.Format != format)
+                throw std::runtime_error(hdr
+                        ? "Captured frame is not FP16; recreate the capture"
+                        : "Captured frame is not BGRA8; recreate the capture");
             if (desc.Width != width || desc.Height != height || desc.SampleDesc.Count != 1)
                 throw std::runtime_error("Captured frame dimensions changed; recreate the capture");
             context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture.Get(), 0, nullptr);
@@ -546,11 +587,13 @@ Capture::~Capture() = default;
 
 uint32_t Capture::width() const { return impl_->width; }
 uint32_t Capture::height() const { return impl_->height; }
+bool Capture::hdr() const { return impl_->hdr; }
 void Capture::set_packed420(bool enabled) { impl_->set_packed420(enabled); }
 bool Capture::next(std::vector<uint8_t>& out) { return impl_->next(out); }
 
 void check_shader()
 {
-    compile_shader(false);
-    compile_shader(true);
+    for (const bool hdr : {false, true})
+        for (const bool packed420 : {false, true})
+            compile_shader(hdr, packed420);
 }

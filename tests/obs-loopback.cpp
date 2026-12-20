@@ -1,4 +1,4 @@
-// AC-001..003, AC-006. Exercise the actual plugin, libobs conversion and audio mixer.
+// AC-001..003, AC-006, AC-009. Exercise the actual plugin, libobs conversion and audio mixer.
 // Headless, loopback only. Never writes an OBS profile.
 #include "../common/wire.hpp"
 #include <obs.h>
@@ -18,22 +18,35 @@
 #include <vector>
 
 namespace {
-constexpr unsigned width=3440, height=1440, count=300;
+constexpr unsigned width=3440, height=1440;
+const bool hdr=!getenv("FR_SDR");
+const bool mismatch=getenv("FR_MISMATCH")!=nullptr;
+const bool sdr_output=!hdr || mismatch;
+const unsigned channels=getenv("FR_CHANNELS")?std::atoi(getenv("FR_CHANNELS")):8;
+const bool wider=getenv("FR_OBS71")!=nullptr;
+const unsigned outputs=wider?8:mismatch?2:(channels?channels:2);
+const unsigned count=hdr?300:150;
 constexpr unsigned levels[]={128,340,510,710};
-std::array<std::atomic_bool,count> seen{};
-std::atomic<int> good{}, bad{};
+std::array<std::atomic_bool,300> seen{};
+std::atomic<int> good{}, bad{}, visible{};
 int peaks[8]{};
 void video(void*, video_data *frame) {
-    auto *line=reinterpret_cast<uint16_t*>(frame->data[0]);
-    if (!line || line[3000]>>6 < 75) return;
+    if (!frame->data[0]) return;
+    auto luma=[&](unsigned x,unsigned y) -> int {
+        auto line=frame->data[0]+y*frame->linesize[0];
+        return sdr_output?line[x]*4:reinterpret_cast<uint16_t*>(line)[x]>>6;
+    };
+    if (luma(3000,0)<75) return;
+    ++visible;
+    if (mismatch) return; // libobs owns the tone map and downmix.
     for(int i=0;i<4;++i)
-        if (std::abs(int(line[430+i*860]>>6)-int(levels[i]))>1) { ++bad; return; }
-    auto *mid=reinterpret_cast<uint16_t*>(frame->data[0]+720*frame->linesize[0]);
-    int index=((mid[0]>>6)-128+1)/2;
+        if (std::abs(luma(430+i*860,0)-int(levels[i]))>(hdr?1:4)) { ++bad; return; }
+    int step=hdr?2:4;
+    int index=(luma(0,720)-128+step/2)/step;
     if (index>=0 && index<int(count) && !seen[index].exchange(true)) ++good;
 }
 void audio(void*,size_t,audio_data *frame) {
-    for(unsigned i=0;i<8;i++){
+    for(unsigned i=0;i<outputs;i++){
         auto *ch=reinterpret_cast<float*>(frame->data[i]);
         if(ch) for(unsigned j=0;j<frame->frames;j++)
             peaks[i]=std::max(peaks[i],int(std::abs(ch[j])*10000));
@@ -73,20 +86,20 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false) {
         size_t row=((width+15)/16)*60;
         for(unsigned j=1;j<height/2;j++) memcpy(compact.data()+row*j,compact.data(),row);
     }
-    float tones[800][8];
-    for(int i=0;i<8;i++)for(int j=0;j<800;j++)
-        tones[j][i]=silent ? 0 : .02*(i+1)*sin(2*M_PI*(120+60*i)*j/48000.);
+    std::vector<float> tones(800*channels);
+    for(unsigned i=0;i<channels;i++)for(int j=0;j<800;j++)
+        tones[j*channels+i]=silent ? 0 : .02*(i+1)*sin(2*M_PI*(120+60*i)*j/48000.);
     uint64_t start=os_gettime_ns();
     for(unsigned k=0;k<frames;k++){
         uint64_t stamp=start+uint64_t(k)*1000000000/60;
         os_sleepto_ns(stamp);
-        frame[720*fr::stride(width)/4]=512|((128+2*k)<<10)|(512<<20);
+        frame[720*fr::stride(width)/4]=512|((128+(hdr?2:4)*k)<<10)|(512<<20);
         auto kind=packed?fr::Packed:fr::Video;
-        if(packed) set(compact.data()+360*((width+15)/16)*60,0,128+2*k);
-        fr::Header v{fr::signature,kind,fr::bytes(kind,width,height),width,height,1,stamp,k,60};
-        fr::Header a{fr::signature,fr::Audio,sizeof(tones),0,0,800,stamp,k};
+        if(packed) set(compact.data()+360*((width+15)/16)*60,0,128+(hdr?2:4)*k);
+        fr::Header v{fr::signature,kind,fr::bytes(kind,width,height),width,height,1,stamp,k,60,fr::profile(hdr,channels)};
+        fr::Header a{fr::signature,fr::Audio,800*channels*4,0,0,800,stamp,k,0,v.profile};
         write_all(fd,&v,sizeof v); write_all(fd,packed?compact.data():static_cast<void*>(frame.data()),v.size);
-        write_all(fd,&a,sizeof a); write_all(fd,tones,sizeof tones);
+        if(channels){ write_all(fd,&a,sizeof a); write_all(fd,tones.data(),a.size); }
     }
 }
 }
@@ -128,9 +141,10 @@ int main(int argc,char **argv) {
     bool packed=getenv("FR_PACKED")!=nullptr;
     alarm(speed?210:25);
     if(!obs_startup("en-US",nullptr,nullptr))return 3;
-    obs_audio_info ai{48000,SPEAKERS_7POINT1};
-    obs_video_info vi{argv[3],60,1,width,height,width,height,VIDEO_FORMAT_P010,0,true,
-                      VIDEO_CS_2100_PQ,VIDEO_RANGE_PARTIAL,OBS_SCALE_BILINEAR};
+    if (channels!=0 && channels!=2 && channels!=6 && channels!=8) return 15;
+    obs_audio_info ai{48000,outputs==2?SPEAKERS_STEREO:outputs==6?SPEAKERS_5POINT1:SPEAKERS_7POINT1};
+    obs_video_info vi{argv[3],60,1,width,height,width,height,sdr_output?VIDEO_FORMAT_NV12:VIDEO_FORMAT_P010,0,true,
+                      sdr_output?VIDEO_CS_709:VIDEO_CS_2100_PQ,VIDEO_RANGE_PARTIAL,OBS_SCALE_BILINEAR};
     if(!obs_reset_audio(&ai)||obs_reset_video(&vi))return 4;
     obs_set_video_levels(300,1000);
     int srv=socket(AF_INET,SOCK_STREAM,0),one=1;
@@ -172,9 +186,20 @@ int main(int argc,char **argv) {
     }
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
-    good = 0;
+    good = visible = 0;
     inject(fd,packed,count);
     usleep(350000);
+    auto *props=obs_source_properties(src);
+    auto *status=obs_properties_get(props,"status");
+    auto *speed_button=obs_properties_get(props,"speed");
+    std::string msg=status?obs_property_description(status):"";
+    bool controls=speed_button && obs_property_enabled(speed_button);
+    controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
+    controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
+    if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;
+    if (hdr && mismatch) controls &= msg.find("color space")!=std::string::npos;
+    std::printf("Status: %s\n",msg.c_str());
+    obs_properties_destroy(props);
     obs_remove_raw_video_callback(video,nullptr);
     obs_remove_raw_audio_callback(0,audio,nullptr);
     obs_set_output_source(0,nullptr);
@@ -186,11 +211,15 @@ int main(int argc,char **argv) {
     obs_source_release(src);
     obs_wait_for_destroy_queue();
     obs_shutdown();
-    std::printf("PQ unique=%d/%u mismatches=%d disconnected=%d peaks:",good.load(),count,bad.load(),closed);
-    bool ok=closed && good>=int(count)*95/100 && !bad;
-    for(int i=0;i<8;i++){
+    std::printf("%s %s=%d/%u mismatches=%d disconnected=%d peaks:",hdr?"PQ":"SDR",
+                mismatch?"visible":"unique",mismatch?visible.load():good.load(),count,bad.load(),closed);
+    bool ok=closed && controls && !bad && (mismatch?visible>0:good>=int(count)*95/100);
+    for(unsigned i=0;i<outputs;i++){
         std::printf(" %d",peaks[i]);
-        ok &= std::abs(peaks[i]-200*(i+1))<5;
+        if (wider && channels==2) {
+            if(i<2) ok &= peaks[i]>0;
+        } else if (mismatch) ok &= channels?peaks[i]>0:peaks[i]==0;
+        else ok &= std::abs(peaks[i]-(channels?200*int(i+1):0))<5;
     }
     std::puts("");
     return ok?0:11;

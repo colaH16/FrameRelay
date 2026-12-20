@@ -69,7 +69,7 @@ unsigned interface_for(Endpoint ep)
 bool dial(int fd, Endpoint ep, unsigned index)
 {
     int one = 1;
-    // The sender may need three seconds to diagnose a missing first HDR frame.
+    // The sender may need three seconds to diagnose a missing first frame.
     timeval timeout{5, 0};
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) ||
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) ||
@@ -110,17 +110,46 @@ bool read_all(int fd, void *buffer, size_t bytes)
     return true;
 }
 
-const char *settings_error()
+speaker_layout speakers(uint32_t channels)
+{
+    switch (channels) {
+    case 2: return SPEAKERS_STEREO;
+    case 6: return SPEAKERS_5POINT1;
+    case 8: return SPEAKERS_7POINT1;
+    default: return SPEAKERS_UNKNOWN;
+    }
+}
+
+const char *audio_description(uint32_t channels)
+{
+    switch (channels) {
+    case 2: return "Stereo 2.0, 48 kHz";
+    case 6: return "5.1, 48 kHz";
+    case 8: return "7.1, 48 kHz";
+    default: return "No audio (unavailable or unsupported)";
+    }
+}
+
+struct Output {
+    video_colorspace color = VIDEO_CS_DEFAULT;
+    bool high_depth = false;
+    speaker_layout layout = SPEAKERS_UNKNOWN;
+    uint32_t rate = 0;
+    bool operator==(const Output &) const = default;
+};
+
+Output current_output()
 {
     obs_video_info vi{};
     obs_audio_info ai{};
-    if (!obs_get_video_info(&vi) || vi.colorspace != VIDEO_CS_2100_PQ ||
-        (vi.output_format != VIDEO_FORMAT_P010 && vi.output_format != VIDEO_FORMAT_I010 &&
-         vi.output_format != VIDEO_FORMAT_I210 && vi.output_format != VIDEO_FORMAT_I412))
-        return "Set OBS video to 10-bit HDR (P010, Rec. 2100 PQ).";
-    if (!obs_get_audio_info(&ai) || ai.speakers != SPEAKERS_7POINT1)
-        return "Set OBS audio channels to 7.1 before receiving.";
-    return nullptr;
+    obs_get_video_info(&vi);
+    obs_get_audio_info(&ai);
+    bool high_depth = vi.output_format == VIDEO_FORMAT_P010 || vi.output_format == VIDEO_FORMAT_I010 ||
+        vi.output_format == VIDEO_FORMAT_I210 || vi.output_format == VIDEO_FORMAT_I412 ||
+        vi.output_format == VIDEO_FORMAT_P216 || vi.output_format == VIDEO_FORMAT_P416 ||
+        vi.output_format == VIDEO_FORMAT_V210 || vi.output_format == VIDEO_FORMAT_R10L ||
+        vi.output_format == VIDEO_FORMAT_YA2L;
+    return {vi.colorspace, high_depth, ai.speakers, ai.samples_per_sec};
 }
 
 // Each sample represents a completed monotonic second, including idle ones.
@@ -160,7 +189,8 @@ class Receiver {
     std::condition_variable changed;
     Endpoint ep;
     bool shown = false, active = false, exiting = false, refresh = false;
-    const char *incompatible = nullptr;
+    Output output;
+    uint32_t input_profile = 0;
     std::string status;
     enum class Phase { Offline, Receiving, Blocked, Requested, Running };
     Phase phase = Phase::Offline;
@@ -259,14 +289,13 @@ class Receiver {
     std::string receive(int fd, uint64_t session)
     {
         obs_source_frame video{};
-        video.trc = VIDEO_TRC_PQ;
         obs_source_audio audio{};
         audio.samples_per_sec = fr::sample_rate;
-        audio.speakers = SPEAKERS_7POINT1;
         audio.format = AUDIO_FORMAT_FLOAT;
         std::vector<uint8_t> data;
         std::vector<uint16_t> p010;
         uint32_t fps = 0;
+        uint32_t last_profile = UINT32_MAX;
         for (;;) {
             fr::Header header{};
             if (!read_all(fd, &header, sizeof header)) return "Connection lost. Retrying.";
@@ -299,29 +328,46 @@ class Receiver {
                 }
                 continue;
             }
+            const bool hdr = fr::is_hdr(header.profile);
+            const auto channels = fr::channel_count(header.profile);
+            const bool picture = header.type == fr::Video || header.type == fr::Packed;
+            const bool packed = header.type == fr::Packed;
+            const auto format = packed ? VIDEO_FORMAT_P010 : VIDEO_FORMAT_V210;
+            const auto trc = hdr ? VIDEO_TRC_PQ : VIDEO_TRC_SRGB;
+            const bool changed_video = picture && (video.width != header.width ||
+                video.height != header.height || video.format != format ||
+                video.trc != trc || fps != header.fps);
+            if (changed_video) {
+                video.width = header.width;
+                video.height = header.height;
+                video.format = format;
+                video.trc = trc;
+                fps = header.fps;
+                if (!video_format_get_parameters_for_format(hdr ? VIDEO_CS_2100_PQ : VIDEO_CS_709,
+                        VIDEO_RANGE_PARTIAL, format, video.color_matrix,
+                        video.color_range_min, video.color_range_max))
+                    return "Color parameters unavailable.";
+            }
+            if (changed_video || header.profile != last_profile) {
+                last_profile = header.profile;
+                std::lock_guard guard(lock);
+                if (generation != session) return {};
+                if (!testing_locked()) {
+                    phase = Phase::Receiving;
+                    input_profile = header.profile;
+                    std::string message = "Receiving ";
+                    if (fps) {
+                        message += std::to_string(video.width) + "x" + std::to_string(video.height) +
+                            " " + std::to_string(fps) + " fps ";
+                        message += video.format == VIDEO_FORMAT_P010 ? "4:2:0 (P010) " : "4:2:2 (v210) ";
+                    }
+                    message += hdr ? "10-bit HDR PQ, " : "10-bit SDR Rec.709, ";
+                    report_locked(message + audio_description(channels));
+                }
+            }
             // libobs copies both planes synchronously. Keep both timestamps
             // on the same sender clock so packet arrival jitter cannot skew A/V.
-            if (header.type == fr::Video || header.type == fr::Packed) {
-                const bool packed = header.type == fr::Packed;
-                const auto format = packed ? VIDEO_FORMAT_P010 : VIDEO_FORMAT_V210;
-                if (video.width != header.width || video.height != header.height ||
-                    video.format != format || fps != header.fps) {
-                    video.width = header.width;
-                    video.height = header.height;
-                    video.format = format;
-                    fps = header.fps;
-                    if (!video_format_get_parameters_for_format(VIDEO_CS_2100_PQ, VIDEO_RANGE_PARTIAL,
-                            format, video.color_matrix, video.color_range_min, video.color_range_max))
-                        return "PQ color parameters unavailable.";
-                    std::lock_guard guard(lock);
-                    if (generation != session) return {};
-                    if (!testing_locked()) {
-                        phase = Phase::Receiving;
-                        report_locked("Receiving " + std::to_string(video.width) + "x" +
-                            std::to_string(video.height) + " " + std::to_string(fps) +
-                            (packed ? " fps PQ 4:2:0 (P010)" : " fps PQ 4:2:2 (v210)"));
-                    }
-                }
+            if (picture) {
                 if (packed) {
                     fr::unpack(data.data(), video.width, video.height, p010);
                     size_t pixels = size_t(video.width) * video.height;
@@ -338,6 +384,10 @@ class Receiver {
                 video.timestamp = header.timestamp;
                 obs_source_output_video(source, &video);
             } else {
+                audio.speakers = speakers(channels);
+                if (audio.speakers == SPEAKERS_UNKNOWN ||
+                    header.size != uint64_t(header.frames) * channels * sizeof(float))
+                    return "Invalid PCM payload.";
                 audio.data[0] = data.data();
                 audio.frames = header.frames;
                 audio.timestamp = header.timestamp;
@@ -350,7 +400,7 @@ class Receiver {
     {
         std::unique_lock guard(lock);
         while (true) {
-            changed.wait(guard, [&] { return exiting || (shown && active && ep.valid() && !incompatible); });
+            changed.wait(guard, [&] { return exiting || (shown && active && ep.valid()); });
             if (exiting) return;
             const auto session = generation;
             const auto target = ep;
@@ -414,7 +464,7 @@ public:
     {
         std::lock_guard guard(lock);
         shown = visible;
-        incompatible = visible ? settings_error() : nullptr;
+        if (visible) output = current_output();
         reset_locked();
     }
 
@@ -432,9 +482,9 @@ public:
         {
             std::lock_guard guard(lock);
             if (shown) {
-                if (auto error = settings_error(); error != incompatible) {
-                    incompatible = error;
-                    reset_locked();
+                if (auto settings = current_output(); settings != output) {
+                    output = settings;
+                    refresh = true;
                 }
             }
             if (!refresh) return;
@@ -472,6 +522,7 @@ public:
         bool receiving = false;
         bool testing = false;
         bool can_start = false;
+        bool warning = false;
     };
 
     Display display()
@@ -479,9 +530,22 @@ public:
         std::lock_guard guard(lock);
         Display out{status, speed_result, phase == Phase::Receiving, testing_locked(), speed_available_locked()};
         if (!ep.valid()) out.message = "Enter the two private IPv4 addresses on the dedicated network.";
-        else if (incompatible) out.message = incompatible;
         else if (!shown || !active) out.message = "Inactive. Connection stopped.";
         else if (status.empty()) out.message = "Connecting";
+        else if (out.receiving) {
+            const auto channels = fr::channel_count(input_profile);
+            auto color = fr::is_hdr(input_profile) ? VIDEO_CS_2100_PQ : VIDEO_CS_709;
+            std::string differences;
+            if (output.color != color) differences += " color space,";
+            if (!output.high_depth) differences += " bit depth,";
+            if (channels && output.layout != speakers(channels)) differences += " channel layout,";
+            if (channels && output.rate != fr::sample_rate) differences += " sample rate,";
+            if (!differences.empty()) {
+                differences.back() = '.';
+                out.message += ". OBS output differs in" + differences;
+            }
+            out.warning = !channels || !differences.empty();
+        }
         return out;
     }
 };
@@ -496,7 +560,8 @@ obs_properties_t *properties(void *context)
     auto state = context ? static_cast<Receiver *>(context)->display() : Receiver::Display{};
     auto *info = obs_properties_add_text(props, "status", state.message.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(info, true);
-    if (!state.receiving && !state.testing) obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
+    if (state.warning || (!state.receiving && !state.testing))
+        obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
     auto *warning = obs_properties_add_text(props, "speed_warning",
         "The 180-second speed test interrupts video and audio, including in recordings. "
         "Test traffic may exceed the configured bandwidth limit.", OBS_TEXT_INFO);
