@@ -129,7 +129,7 @@ Reply identify(int fd, std::string &label)
     }
     std::string_view version, build;
     if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
-    label = "Windows " + std::string(version) + " · Build " + std::string(build) + " · Protocol 4";
+    label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol 4";
     return Reply::Complete;
 }
 
@@ -504,7 +504,7 @@ class Receiver {
         if (send(fd, legacy ? fr::hello : fr::hello4, length, 0) != length)
             return "Could not send the protocol greeting.";
 
-        std::string label = "Windows version unavailable · Protocol 3";
+        std::string label = "Windows Sender version unavailable · Protocol 3";
         if (!legacy) {
             switch (identify(fd, label)) {
             case Reply::Legacy:
@@ -682,7 +682,7 @@ public:
         bool testing = false;
         bool can_start = false;
         bool warning = false;
-        std::string sender = "Windows not connected";
+        std::string sender = "Windows Sender not connected";
         std::string rates = "Media statistics unavailable";
         std::string diagnostics = "Reconnects 0 · Last error: none";
     };
@@ -764,7 +764,7 @@ obs_properties_t *properties(void *context)
     obs_property_text_set_info_word_wrap(result, true);
     // AC-011. Independent of connection status and the sender build.
     obs_properties_add_text(props, "receiver_version",
-                            "FrameRelay " FR_VERSION " · Build " FR_BUILD, OBS_TEXT_INFO);
+                            "macOS OBS Plugin " FR_VERSION " · Build " FR_BUILD, OBS_TEXT_INFO);
     return props;
 }
 } // namespace

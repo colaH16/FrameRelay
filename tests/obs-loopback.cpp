@@ -246,7 +246,7 @@ int main(int argc,char **argv) {
             auto diagnostic=prop(props,"diagnostics");
             std::printf("Fault: %s\n",diagnostic.c_str());
             if(diagnostic.find(fault==2?"timed out":"Invalid or incomplete")==std::string::npos ||
-               prop(props,"sender_version")!="Windows not connected")return 18;
+               prop(props,"sender_version")!="Windows Sender not connected")return 18;
             obs_properties_destroy(props);
         }
     }
@@ -294,8 +294,8 @@ int main(int argc,char **argv) {
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(getenv("FR_LEGACY") ? "Windows version unavailable · Protocol 3" :
-                          "Windows 0.1.1 · Build 5 · Protocol 4");
+    controls &= sender==(getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
+                          "Windows Sender 0.1.1 · Build 5 · Protocol 4");
     double hz=0,mbps=0;
     unsigned long long gaps=999;
     controls &= sscanf(rates.c_str(),"Target 60 fps · Received %lf fps · Media %lf Mbps · Skipped video ticks %llu",

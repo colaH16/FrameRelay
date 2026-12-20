@@ -31,7 +31,7 @@ The FrameRelay source properties in OBS show the version and build of the loaded
 
 ## Connection diagnostics
 
-In the FrameRelay source properties, check the Windows version, receiver version and connection status. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. If an older sender closes the connection before replying, the receiver tries protocol 3 once on a new connection. **Windows version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
+In the FrameRelay source properties, check **Windows Sender** for the connected sender version and **macOS OBS Plugin** for the locally loaded receiver version. The two build numbers can differ. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. If an older sender closes the connection before replying, the receiver tries protocol 3 once on a new connection. **Windows Sender version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
 
 - **Target** is the configured send rate. **Received** counts complete incoming video frames per elapsed second, including repeated images. Measure the game's FPS and OBS rendering separately.
 - **Media** is the combined video and audio receive rate in decimal Mbps, including media headers. It excludes connection setup, speed tests and network overhead. Arrival bursts can cross the sender's accounting windows.
@@ -40,7 +40,7 @@ In the FrameRelay source properties, check the Windows version, receiver version
 
 ## Stream settings and speed test
 
-Builds 4 and 5 can be updated in either order. Windows keeps the primary display resolution and never changes its refresh rate. Choose 1–240 FPS and 1–100000 Mbps. The defaults are 60 FPS and 8000 Mbps. When a session starts, the sender tries 10-bit 4:2:2 (v210), then tightly packed 10-bit 4:2:0. If neither fits, the app reports the reason and stops media. The connection remains available for a speed test.
+You can update the sender or receiver first when moving from build 4 to 5. Mac plugin build 6 keeps the same protocol and works with Windows senders 4 and 5. Windows keeps the primary display resolution and never changes its refresh rate. Choose 1–240 FPS and 1–100000 Mbps. The defaults are 60 FPS and 8000 Mbps. When a session starts, the sender tries 10-bit 4:2:2 (v210), then tightly packed 10-bit 4:2:0. If neither fits, the app reports the reason and stops media. The connection remains available for a speed test.
 
 | Native resolution at 60 FPS | v210 video | Packed 4:2:0 video | Default selection |
 | --- | ---: | ---: | --- |
