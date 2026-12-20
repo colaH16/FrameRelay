@@ -1,0 +1,8 @@
+docs/sdd
+.DS_Store
+/.build/
+/build/
+/out/
+.vs/
+*.user
+*.local

@@ -1,0 +1,186 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <objbase.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include "audio.hpp"
+#include "capture.hpp"
+#include "../common/wire.hpp"
+
+void status(std::string message);
+namespace {
+using namespace std::chrono_literals;
+struct Socket {
+    SOCKET fd;
+    ~Socket() { if (fd != INVALID_SOCKET) closesocket(fd); }
+};
+struct Com {
+    Com() {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+            throw std::runtime_error("COM initialization failed.");
+    }
+    ~Com() { CoUninitialize(); }
+};
+struct Timer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~Timer() { if (handle) CloseHandle(handle); }
+    void wait(uint64_t ns) {
+        if (!handle) throw std::runtime_error("High resolution timer unavailable.");
+        LARGE_INTEGER delay{};
+        delay.QuadPart = -static_cast<long long>(ns/100+1);
+        if (!SetWaitableTimer(handle,&delay,0,nullptr,nullptr,FALSE) ||
+            WaitForSingleObject(handle,500)!=WAIT_OBJECT_0)
+            throw std::runtime_error("Capture timer failed.");
+    }
+};
+uint64_t now() {
+    static const uint64_t frequency = []{
+        LARGE_INTEGER f; QueryPerformanceFrequency(&f); return uint64_t(f.QuadPart);
+    }();
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    uint64_t ticks = t.QuadPart;
+    return (ticks/frequency)*1'000'000'000+(ticks%frequency)*1'000'000'000/frequency;
+}
+sockaddr_in endpoint(const std::string& ip) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(fr::port);
+    if (InetPtonA(AF_INET,ip.c_str(),&a.sin_addr)!=1 || !fr::private_ip(ntohl(a.sin_addr.s_addr)))
+        throw std::runtime_error("Select a private IPv4 interface and peer.");
+    return a;
+}
+void check_route(const sockaddr_in& local,const sockaddr_in& peer) {
+    MIB_IPFORWARDROW route{};
+    if (GetBestRoute(peer.sin_addr.s_addr,local.sin_addr.s_addr,&route)!=NO_ERROR ||
+        route.dwForwardType!=MIB_IPROUTE_TYPE_DIRECT)
+        throw std::runtime_error("Peer must be directly reachable on the selected LAN.");
+    MIB_UNICASTIPADDRESS_ROW address{};
+    InitializeUnicastIpAddressEntry(&address);
+    address.InterfaceIndex=route.dwForwardIfIndex;
+    address.Address.Ipv4=local;
+    address.Address.Ipv4.sin_port=0;
+    if (GetUnicastIpAddressEntry(&address)!=NO_ERROR)
+        throw std::runtime_error("Selected LAN interface is not available.");
+}
+struct Disconnect {};
+void send_all(SOCKET s, const void *data,int size) {
+    auto p=static_cast<const char*>(data);
+    const auto deadline=now()+750'000'000;
+    while (size>0) {
+        if (now() > deadline) throw Disconnect{};
+        int n=send(s,p,size,0);
+        if (n<=0) throw Disconnect{};
+        size-=n; p+=n;
+    }
+}
+void send_packet(SOCKET s, fr::Budget& budget, const fr::Header& h, const void* ptr) {
+    if (!fr::valid(h)) throw std::runtime_error("Unsupported media packet.");
+    if (!budget.accept(now(),uint32_t(sizeof(h))+h.size))
+        throw std::runtime_error("8 Gbps media limit exceeded. Stopped without reducing FPS.");
+    send_all(s,&h,sizeof(h)); send_all(s,ptr,int(h.size));
+}
+void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const sockaddr_in& peer) {
+    Capture display;
+    const uint32_t w=display.width(), h=display.height();
+    auto mode=std::to_string(w)+"x"+std::to_string(h)+" 60 fps";
+    if (!fr::dimensions(w,h)) throw std::runtime_error("Unsupported native size: "+mode);
+    if (!fr::supported(w,h))
+        throw std::runtime_error(mode+" needs "+std::to_string(fr::bps(w,h)/1'000'000)+
+                                 " Mbps; exceeds 8 Gbps. Stopped.");
+    Audio audio;
+    Timer timer;
+    fr::Budget budget;
+    std::vector<float> pcm;
+    std::vector<uint8_t> image;
+    uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
+    status("Capturing "+mode+" HDR PQ / 7.1");
+    while (!stop.stop_requested()) {
+        const uint64_t deadline=origin+tick*1'000'000'000/fr::fps;
+        uint64_t t=now();
+        if (t<deadline) timer.wait(deadline-t);
+        t=now();
+        if (t-last_check>1'000'000'000) { check_route(local,peer); last_check=t; }
+        // Discard missed deadlines instead of burning GPU time to catch up.
+        tick=(std::max)(tick, (t-origin)/1'000'000'000*fr::fps+
+                                   (t-origin)%1'000'000'000*fr::fps/1'000'000'000);
+        const bool fresh=display.next(image);
+        if (!fresh && image.empty() && t-origin>3'000'000'000ULL)
+            throw std::runtime_error("No HDR frames from the primary display.");
+        uint64_t stamp;
+        for (int i=0;i<16 && audio.next(pcm,stamp);++i) {
+            send_packet(s,budget,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
+                        uint32_t(pcm.size()/fr::channels),stamp,audio_seq++},pcm.data());
+        }
+        // Desktop duplication is event driven. Repeat the last pixels on a static desktop.
+        if (!image.empty()) {
+            send_packet(s,budget,{fr::signature,fr::Video,uint32_t(image.size()),w,h,1,
+                        origin+tick*1'000'000'000/fr::fps,tick}, image.data());
+        }
+        ++tick;
+    }
+}
+void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,const sockaddr_in& peer) {
+    DWORD timeout=750;
+    int one=1;
+    if (setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout)) ||
+        setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout))) return;
+    setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&one),sizeof(one));
+    char greeting[sizeof(fr::hello)-1];
+    if (recv(fd,greeting,sizeof(greeting),MSG_WAITALL)!=sizeof(greeting) ||
+        memcmp(greeting,fr::hello,sizeof(greeting))) return;
+    try {
+        check_route(local,peer);
+        capture_loop(stop,fd,local,peer);
+    } catch (const std::exception& e) {
+        std::string error=std::string(e.what()).substr(0,1024);
+        status(error);
+        fr::Header msg{fr::signature,fr::Error,uint32_t(error.size()),0,0,0,0,0};
+        send_all(fd,&msg,sizeof(msg)); send_all(fd,error.data(),int(error.size()));
+        shutdown(fd,SD_SEND);
+    }
+}
+void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr_in& peer) {
+    Socket listener{socket(AF_INET,SOCK_STREAM,IPPROTO_TCP)};
+    BOOL exclusive=TRUE;
+    if (listener.fd==INVALID_SOCKET ||
+        setsockopt(listener.fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive)) ||
+        bind(listener.fd,reinterpret_cast<const sockaddr*>(&local),sizeof(local)) || listen(listener.fd,1))
+        throw std::runtime_error("Cannot listen on selected IPv4 address, TCP 52110. Retrying.");
+    status("Waiting for OBS on selected LAN");
+    while (!stop.stop_requested()) {
+        WSAPOLLFD p{listener.fd,POLLRDNORM,0};
+        int result=WSAPoll(&p,1,200);
+        if (!result) continue;
+        if (result<0 || !(p.revents&POLLRDNORM)) throw std::runtime_error("Listener interrupted. Retrying.");
+        sockaddr_in remote{}; int len=sizeof(remote);
+        Socket client{accept(listener.fd,reinterpret_cast<sockaddr*>(&remote),&len)};
+        if (client.fd==INVALID_SOCKET || remote.sin_addr.s_addr!=peer.sin_addr.s_addr) continue;
+        std::stop_callback interrupt(stop,[fd=client.fd]{ shutdown(fd,SD_BOTH); });
+        try { handle_client(stop,client.fd,local,peer); }
+        catch (const Disconnect&) { status("Disconnected. Waiting for OBS."); }
+    }
+}
+}
+void serve(std::stop_token stop,std::string local,std::string peer) noexcept {
+    while (!stop.stop_requested()) {
+        try {
+            Com com;
+            listen_for_obs(stop,endpoint(local),endpoint(peer));
+        } catch (const std::exception& e) {
+            status(e.what());
+            for (int i=0;i<20 && !stop.stop_requested();++i) std::this_thread::sleep_for(100ms);
+        }
+    }
+}
+int self_test() {
+    try { check_shader(); check_audio_format(); return 0; }
+    catch(const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
+}
