@@ -1,0 +1,65 @@
+// AC-014–017. Only the network worker consumes reports. The receiver mutex
+// serializes requests from OBS with connection changes and acknowledgements.
+#pragma once
+#include "../common/control.hpp"
+#include <chrono>
+#include <string>
+
+namespace fr {
+// These values are labels only. Never forward them to OBS settings or logs.
+inline std::string device_label(const char *text) {
+    std::string out(text); // valid_report established a terminator.
+    for (auto &c : out)
+        if (static_cast<unsigned char>(c)<32 || c==127 || c=='<' || c=='>' || c=='&') c=' ';
+    return out;
+}
+
+struct Remote {
+    using Clock = std::chrono::steady_clock;
+    uint64_t session = 0;
+    Report current{};
+    Request pending{};
+    uint32_t serial = 0;
+    Clock::time_point sent{};
+    std::string devices, result;
+
+    void disconnect() {
+        if (pending.op=='A') result = "Save unconfirmed. Reading Windows settings on reconnect.";
+        pending = {};
+        current = {};
+        devices.clear();
+        serial = 0;
+        ++session;
+    }
+
+    bool accept(const Report &r, bool &restart) {
+        if (!valid_report(r)) return false;
+        if (r.id) {
+            if (r.id!=pending.id || (pending.op=='R')!=(r.result==Snapshot)) return false;
+            if (r.result==Saved) {
+                if (r.mbps!=pending.mbps || r.fps!=pending.fps) return false;
+                restart = r.mbps!=current.mbps || r.fps!=current.fps;
+                result = restart ? "Saved on Windows. Check live reception above." :
+                                   "Saved on Windows. Settings unchanged.";
+            } else if (r.result==Rejected) {
+                result = "Rejected by Windows. Review current settings and try again.";
+            } else {
+                devices.clear();
+            }
+            pending = {};
+        } else if (current.revision && (current.revision!=r.revision ||
+                   current.mbps!=r.mbps || current.fps!=r.fps)) {
+            return false;
+        }
+        if (!current.revision && result.starts_with("Save unconfirmed"))
+            result = "Previous save unconfirmed. Current settings were read from Windows.";
+        if (r.display[0] || r.playback[0]) {
+            devices = "Primary display · " + (r.display[0] ? device_label(r.display) : "Unavailable") +
+                      "\nDefault playback device / Windows mix · " +
+                      (r.playback[0] ? device_label(r.playback) : "Unavailable");
+        }
+        current = r;
+        return true;
+    }
+};
+} // namespace fr

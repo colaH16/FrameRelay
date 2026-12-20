@@ -6,9 +6,11 @@
 
 namespace fr {
 inline constexpr char hello4[] = "FrameRelay/4\n";
+inline constexpr char hello5[] = "FrameRelay/5\n";
+static_assert(sizeof(hello5) == sizeof(hello));
 static_assert(sizeof(hello4) == sizeof(hello));
 constexpr int protocol(std::string_view request) {
-    return request == hello4 ? 4 : request == hello ? 3 : 0;
+    return request == hello5 ? 5 : request == hello4 ? 4 : request == hello ? 3 : 0;
 }
 
 // The fields are NUL-padded ASCII. No untrusted text reaches the OBS UI.

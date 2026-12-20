@@ -1,7 +1,9 @@
 // AC-001..003, AC-006, AC-009. Exercise the actual plugin, libobs conversion and audio mixer.
 // Headless, loopback only. Never writes an OBS profile.
 #include "../common/handshake.hpp"
+#include "../common/control.hpp"
 #include <obs.h>
+#include <util/base.h>
 #include <util/platform.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -21,6 +23,7 @@ namespace {
 constexpr unsigned width=3440, height=1440;
 const bool hdr=!getenv("FR_SDR");
 const bool mismatch=getenv("FR_MISMATCH")!=nullptr;
+const bool control=getenv("FR_CONTROL")!=nullptr;
 const bool sdr_output=!hdr || mismatch;
 const unsigned channels=getenv("FR_CHANNELS")?std::atoi(getenv("FR_CHANNELS")):8;
 const bool wider=getenv("FR_OBS71")!=nullptr;
@@ -29,6 +32,18 @@ const unsigned count=hdr?300:150;
 constexpr unsigned levels[]={128,340,510,710};
 std::array<std::atomic_bool,300> seen{};
 std::atomic<int> good{}, bad{}, visible{};
+std::atomic_bool device_logged{};
+log_handler_t original_log;
+void *log_context;
+void check_log(int level,const char *format,va_list args,void *) {
+    char text[4096]{};
+    va_list copy;
+    va_copy(copy,args);
+    std::vsnprintf(text,sizeof text,format,copy);
+    va_end(copy);
+    if(std::strstr(text,"PrivateMonitor") || std::strstr(text,"PrivateSpeakers"))device_logged=true;
+    original_log(level,format,args,log_context);
+}
 int peaks[8]{};
 void video(void*, video_data *frame) {
     if (!frame->data[0]) return;
@@ -119,6 +134,10 @@ static bool identity(obs_source_t *src) {
 }
 // AC-007. A throttled loopback source tests the actual wall clock, without
 // saturating the developer machine or sending any private pixels.
+static bool enabled(obs_properties_t *p,const char *name) {
+    auto *item=obs_properties_get(p,name);
+    return item && obs_property_enabled(item);
+}
 static bool click(obs_source_t *src) {
     auto *p=obs_source_properties(src);
     auto *button=obs_properties_get(p,"speed");
@@ -141,6 +160,7 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             auto *props=obs_source_properties(src);
             auto *rate=obs_properties_get(props,"media_stats");
             bool paused=rate && std::string(obs_property_description(rate))=="Media statistics unavailable";
+            if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
             if(!paused || !identity(src))return false;
         }
@@ -164,25 +184,31 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
     obs_properties_destroy(props);
     return cancel ? msg=="Incomplete. Test cancelled." : msg.starts_with("Complete (180/180 s)");
 }
-// AC-012/013. Emulate a legacy sender, a fragmented v4 identity and bad peers.
+// AC-012/013/014. A downgrade requires a fresh socket after a zero-byte close.
 static bool greeting(int fd,const char *expected) {
     char request[sizeof(fr::hello)-1];
     return recv(fd,request,sizeof request,MSG_WAITALL)==sizeof request &&
            !memcmp(request,expected,sizeof request);
 }
-static int connect_client(int srv) {
+static int handshake(int srv,const char *expected) {
     int fd=accept(srv,nullptr,nullptr);
-    if(fd<0 || !greeting(fd,fr::hello4))return -1;
-    if(getenv("FR_LEGACY")) {
-        if(getenv("FR_RST")){
-            linger reset{1,0};
-            setsockopt(fd,SOL_SOCKET,SO_LINGER,&reset,sizeof reset);
-        }
-        close(fd);
-        fd=accept(srv,nullptr,nullptr);
-        return fd>=0 && greeting(fd,fr::hello) ? fd : -1;
+    return fd>=0 && greeting(fd,expected) ? fd : -1;
+}
+static int downgrade(int srv,int fd,const char *expected) {
+    if(fd<0)return -1;
+    if(getenv("FR_RST")){
+        linger reset{1,0};
+        setsockopt(fd,SOL_SOCKET,SO_LINGER,&reset,sizeof reset);
     }
-    auto id=fr::identity("0.1.1","5");
+    close(fd);
+    return handshake(srv,expected);
+}
+static int connect_client(int srv) {
+    int fd=handshake(srv,fr::hello5);
+    if(!control)fd=downgrade(srv,fd,fr::hello4);
+    if(fd<0)return -1;
+    if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
+    auto id=control ? fr::identity("0.1.2","7") : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -192,12 +218,151 @@ static std::string prop(obs_properties_t *props,const char *name) {
     auto *item=obs_properties_get(props,name);
     return item ? obs_property_description(item) : "";
 }
+
+// AC-014..017. Drive the actual deferred OBS properties and inspect every
+// outbound request. Neither the preview nor a stale click may cause a write.
+static void require(bool ok,const char *what) {
+    if(!ok) {
+        std::fprintf(stderr,"Control test failed: %s\n",what);
+        std::exit(21);
+    }
+}
+static void expect_label(obs_source_t *src,const char *key,const char *expected) {
+    for(int i=0;i<100;i++) {
+        auto *props=obs_source_properties(src);
+        bool found=prop(props,key).find(expected)!=std::string::npos;
+        obs_properties_destroy(props);
+        if(found)return;
+        usleep(10000);
+    }
+    require(false,key);
+}
+static void report(int fd,const fr::Report &r) {
+    auto header=fr::control_header();
+    write_all(fd,&header,sizeof header);
+    write_all(fd,&r,sizeof r);
+}
+static void expect_request(int fd,fr::Request expected) {
+    fr::Request q{};
+    pollfd pending{fd,POLLIN,0};
+    require(poll(&pending,1,1500)>0 && recv(fd,&q,sizeof q,MSG_WAITALL)==sizeof q &&
+            !memcmp(&q,&expected,sizeof q),"unexpected or missing control request");
+}
+static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *preview,bool fits=true,
+                  obs_properties_t *props=nullptr) {
+    if (!props) props=obs_source_properties(src);
+    require(!enabled(props,"remote_apply") && enabled(props,"remote_edit"),"initial editor state");
+    require(obs_property_button_clicked(obs_properties_get(props,"remote_edit"),src),"begin edit");
+    require(!enabled(props,"speed") && !enabled(props,"remote_refresh"),"protect rate edits");
+    auto *draft=obs_data_create();
+    obs_data_set_string(draft,"local","127.0.0.1");
+    obs_data_set_string(draft,"sender","127.0.0.1");
+    obs_data_set_int(draft,"remote_mbps",mbps);
+    obs_data_set_int(draft,"remote_fps",fps);
+    obs_properties_apply_settings(props,draft);
+    obs_data_release(draft);
+    require(prop(props,"remote_preview").find(preview)!=std::string::npos,"format preview");
+    require(enabled(props,"remote_apply")==fits,"apply availability");
+    obs_property_button_clicked(obs_properties_get(props,"remote_apply"),src);
+    if(fits) {
+        // Try even the button from before the request became pending.
+        obs_property_button_clicked(obs_properties_get(props,"speed"),src);
+        auto *pending=obs_source_properties(src);
+        require(!enabled(pending,"speed") && !enabled(pending,"remote_apply"),"pending interlock");
+        obs_properties_destroy(pending);
+    }
+    obs_properties_destroy(props);
+}
+static int exercise_control(obs_source_t *src,int srv,int fd) {
+    fr::Report r{fr::Snapshot,0,23,4000,120,width,height,{},{}};
+    report(fd,r);
+    constexpr char reason[]="Configured media budget too low";
+    fr::Header blocked{fr::signature,fr::Blocked,sizeof(reason)-1,0,0,0,0,0};
+    write_all(fd,&blocked,sizeof blocked);
+    write_all(fd,reason,sizeof(reason)-1);
+    expect_label(src,"status","Media blocked");
+    expect_label(src,"remote_rates","4000 Mbps · 120 fps");
+    std::strcpy(r.display,"PrivateMonitor / 3440 × 1440 / 240 Hz / HDR");
+    std::strcpy(r.playback,"PrivateSpeakers / 7.1 / 48000 Hz / 32-bit float");
+    report(fd,r); // Asynchronous device data need not wait for media.
+    expect_label(src,"remote_devices","PrivateMonitor");
+    expect_label(src,"remote_devices","PrivateSpeakers");
+    auto *settings=obs_source_get_settings(src);
+    require(!std::strstr(obs_data_get_json(settings),"Private"),"device metadata in OBS settings");
+    require(obs_data_get_int(settings,"remote_mbps")==4000 && obs_data_get_int(settings,"remote_fps")==120,
+            "prefill from Windows");
+    obs_data_release(settings);
+    auto *props=obs_source_properties(src);
+    require(enabled(props,"remote_refresh"),"refresh while blocked");
+    obs_property_button_clicked(obs_properties_get(props,"remote_refresh"),src);
+    obs_properties_destroy(props);
+    expect_request(fd,{'R',1,0,0,0});
+    r.id=1;
+    std::strcpy(r.display,"PrivateMonitor updated");
+    report(fd,r);
+    expect_label(src,"remote_devices","PrivateMonitor updated");
+    auto *cancel=obs_source_properties(src);
+    auto *edit=obs_properties_get(cancel,"remote_edit");
+    require(obs_property_button_clicked(edit,src),"begin draft");
+    require(obs_property_button_clicked(edit,src),"discard draft");
+    obs_properties_destroy(cancel);
+    apply(src,4000,60,"Does not fit",false);
+    apply(src,5000,60,"4:2:0");
+    expect_request(fd,{'A',2,23,5000,60});
+    // Simulate a concurrent change on Windows. The stale revision loses.
+    r.result=fr::Rejected; r.id=2; r.revision=24; r.mbps=4100;
+    report(fd,r);
+    expect_label(src,"remote_result","Rejected");
+    expect_label(src,"remote_rates","4100 Mbps · 120 fps");
+    apply(src,8000,60,"4:2:2");
+    expect_request(fd,{'A',3,24,8000,60});
+    r.result=fr::Saved; r.id=3; r.revision=25; r.mbps=8000; r.fps=60;
+    report(fd,r);
+    expect_label(src,"remote_result","Saved");
+    expect_label(src,"status","Waiting for media");
+    expect_label(src,"media_stats","Media statistics unavailable");
+    inject(fd,false,8,true);
+    expect_label(src,"status","Receiving");
+    expect_label(src,"remote_rates","8000 Mbps · 60 fps");
+    apply(src,8000,60,"4:2:2");
+    expect_request(fd,{'A',4,25,8000,60});
+    r.id=4; // A no-op acknowledges the same revision.
+    report(fd,r);
+    expect_label(src,"remote_result","Settings unchanged");
+    expect_label(src,"status","Receiving");
+    auto *writing=obs_source_properties(src);
+    auto *stale=obs_source_properties(src);
+    obs_property_button_clicked(obs_properties_get(stale,"remote_edit"),src);
+    require(enabled(stale,"remote_apply"),"old session had active controls");
+    apply(src,9000,60,"4:2:2",true,writing);
+    expect_request(fd,{'A',5,25,9000,60});
+    close(fd); // Saved on Windows, but the ACK never arrived.
+    expect_label(src,"remote_result","unconfirmed");
+    props=obs_source_properties(src);
+    require(!enabled(props,"remote_apply") && !enabled(props,"remote_refresh") &&
+            prop(props,"remote_devices").find("Private")==std::string::npos,"disconnect reset");
+    obs_properties_destroy(props);
+    fd=connect_client(srv);
+    require(fd>=0,"reconnect after lost acknowledgement");
+    report(fd,{fr::Snapshot,0,26,9000,60,width,height,{},{}});
+    inject(fd,false,8,true);
+    expect_label(src,"remote_rates","9000 Mbps · 60 fps");
+    obs_property_button_clicked(obs_properties_get(stale,"remote_apply"),src);
+    obs_properties_destroy(stale);
+    pollfd unexpected{fd,POLLIN,0};
+    require(!poll(&unexpected,1,100),"automatic replay or stale click");
+    return fd;
+}
 int main(int argc,char **argv) {
     if(argc!=4)return 2;
     signal(SIGPIPE,SIG_IGN);bool speed=getenv("FR_SPEED")!=nullptr;
-    bool cancel=getenv("FR_CANCEL")!=nullptr;
+    bool cancel=control || getenv("FR_CANCEL")!=nullptr;
     bool packed=getenv("FR_PACKED")!=nullptr;
-    alarm(speed?210:25);
+    alarm(speed?210:getenv("FR_ERRORS")?40:25);
+    if(control) {
+        base_get_log_handler(&original_log,&log_context);
+        base_set_log_handler(check_log,nullptr);
+    }
     if(!obs_startup("en-US",nullptr,nullptr))return 3;
     if (channels!=0 && channels!=2 && channels!=6 && channels!=8) return 15;
     obs_audio_info ai{48000,outputs==2?SPEAKERS_STEREO:outputs==6?SPEAKERS_5POINT1:SPEAKERS_7POINT1};
@@ -230,9 +395,10 @@ int main(int argc,char **argv) {
     obs_set_output_source(0,obs_scene_get_source(scene));
     bool errors=getenv("FR_ERRORS")!=nullptr;
     if(errors) {
-        for (int fault=0;fault<3;fault++) {
-            int bad_fd=accept(srv,nullptr,nullptr);
-            if(bad_fd<0 || !greeting(bad_fd,fr::hello4))return 16;
+        for (int protocol : {5,4}) for (int fault=0;fault<3;fault++) {
+            int bad_fd=handshake(srv,fr::hello5);
+            if(protocol==4)bad_fd=downgrade(srv,bad_fd,fr::hello4);
+            if(bad_fd<0)return 16;
             auto bad_id=fr::identity("1.2.3","7");
             bad_id[0]='?';
             if(fault==2) {
@@ -252,6 +418,7 @@ int main(int argc,char **argv) {
     }
     int fd=connect_client(srv);
     if(fd<0)return 10;
+    if(control)fd=exercise_control(src,srv,fd);
     if(errors){
         inject(fd,packed,10,true);
         usleep(100000);
@@ -267,6 +434,7 @@ int main(int argc,char **argv) {
         if(poll(&waiting,1,4000)<=0)return 13;
         fd=connect_client(srv);
         if(fd<0)return 14;
+        if(control)report(fd,{fr::Snapshot,0,26,9000,60,width,height,{},{}});
     }
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
@@ -294,14 +462,17 @@ int main(int argc,char **argv) {
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
+    controls &= sender==(control ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
+                          getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");
+    if(control)controls &= prop(props,"remote_rates").find("9000 Mbps · 60 fps")!=std::string::npos;
+    else controls &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
     double hz=0,mbps=0;
     unsigned long long gaps=999;
     controls &= sscanf(rates.c_str(),"Target 60 fps · Received %lf fps · Media %lf Mbps · Skipped video ticks %llu",
                        &hz,&mbps,&gaps)==3 && hz>0 && mbps>0 && gaps==(errors?2u:0u);
-    controls &= diag.starts_with(speed||cancel||errors ? "Reconnects 1 " : "Reconnects 0 ");
-    controls &= diag.find(errors?"Connection lost":"Last error: none")!=std::string::npos;
+    controls &= diag.starts_with(control ? "Reconnects 2 " : speed||cancel||errors ? "Reconnects 1 " : "Reconnects 0 ");
+    if(!control)controls &= diag.find(errors?"Connection lost":"Last error: none")!=std::string::npos;
     controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
     controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
     if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;
@@ -347,6 +518,7 @@ int main(int argc,char **argv) {
     obs_source_release(src);
     obs_wait_for_destroy_queue();
     obs_shutdown();
+    if(control)require(!device_logged,"device metadata in libobs logs");
     std::printf("%s %s=%d/%u mismatches=%d disconnected=%d peaks:",hdr?"PQ":"SDR",
                 mismatch?"visible":"unique",mismatch?visible.load():good.load(),count,bad.load(),closed);
     bool ok=closed && controls && !bad && (mismatch?visible>0:good>=int(count)*95/100);

@@ -13,14 +13,14 @@ bool negotiate(SOCKET fd, CheckRoute check, Send write)
     if (recv(fd, greeting, size, MSG_WAITALL) != size)
         return false;
     const int proto = protocol(std::string_view(greeting, sizeof(greeting)));
-    if (proto != 3 && proto != 4)
+    if (proto != 3 && proto != 4 && proto != 5)
         return false;
-    // v3 can return a framed route error immediately. v4 cannot send
+    // v3 can return a framed route error immediately. v4 and v5 cannot send
     // a header before identity, and a failed route must reveal no identity.
     check(proto);
-    if (proto == 4) {
+    if (proto >= 4) {
         constexpr auto id = identity(FR_VERSION, FR_BUILD);
-        static_assert(id[0] != 0, "Version or build too long for protocol 4");
+        static_assert(id[0] != 0, "Version or build too long for sender identity");
         write(fd, id.data(), static_cast<int>(id.size()));
     }
     return true;

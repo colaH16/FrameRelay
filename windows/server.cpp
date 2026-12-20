@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <future>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,9 @@
 #include "capture.hpp"
 #include "../common/wire.hpp"
 #include "negotiate.hpp"
+#include "control.hpp"
+#include "devices.hpp"
+#include "rates.hpp"
 
 void status(std::string message);
 namespace {
@@ -72,7 +76,7 @@ void check_route(const sockaddr_in& local,const sockaddr_in& peer) {
     if (GetUnicastIpAddressEntry(&address)!=NO_ERROR)
         throw std::runtime_error("Selected LAN interface is not available.");
 }
-struct Disconnect {};
+using fr::Disconnect;
 void send_all(SOCKET s, const void *data,int size) {
     auto p=static_cast<const char*>(data);
     const auto deadline=now()+750'000'000;
@@ -90,15 +94,104 @@ void send_packet(SOCKET s, fr::Budget& budget, const fr::Header& h, const void* 
     send_all(s,&h,sizeof(h)); send_all(s,ptr,int(h.size));
 }
 struct SpeedRequested {};
-void check_control(SOCKET fd, int timeout=0) {
-    WSAPOLLFD p{fd,POLLRDNORM,0};
-    int ready=WSAPoll(&p,1,timeout);
-    if (!ready) return;
-    char request;
-    if (ready<0 || !(p.revents&POLLRDNORM) || recv(fd,&request,1,0)!=1 || request!='B')
-        throw Disconnect{};
-    throw SpeedRequested{};
+bool same_display(uint32_t w,uint32_t h) {
+    DEVMODEW dm{}; dm.dmSize=sizeof(dm);
+    return EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&dm) &&
+           dm.dmPelsWidth==w && dm.dmPelsHeight==h;
 }
+
+// Only the single serving thread accesses these futures. One slot per device
+// bounds driver calls across timeouts and reconnects. Tasks never reference
+// connection state and a slow endpoint cannot prevent the other from reporting.
+std::future<std::wstring> display_job, playback_job;
+struct Lookup {
+    bool started=false;
+    std::wstring result;
+
+    void poll(std::future<std::wstring>& job,std::wstring (*query)(),bool expired) {
+        if (!result.empty()) return;
+        try {
+            if (job.valid() && job.wait_for(0ms)==std::future_status::ready) {
+                auto value=job.get();
+                if (started) result=std::move(value); // discard old session results
+            }
+            if (!expired && !started) {
+                if (!job.valid()) {
+                    job=std::async(std::launch::async,query);
+                    started=true;
+                }
+                return;
+            }
+            if (!expired && job.valid()) return;
+        } catch (...) {} // Driver or worker failure affects metadata only.
+        if (result.empty()) result=L"Unavailable";
+    }
+};
+
+struct Session {
+    std::stop_token stop;
+    SOCKET fd;
+    const sockaddr_in& local;
+    const sockaddr_in& peer;
+    int protocol;
+    fr::RequestReader reader{};
+    uint32_t width=0,height=0;
+    Lookup display{},playback{};
+    uint64_t query_deadline=0;
+
+    void report(fr::Result result,uint32_t id,fr::Report data={}) {
+        check_route(local,peer);
+        const auto rates=current_rates();
+        data.result=result; data.id=id; data.revision=rates.revision;
+        data.mbps=rates.mbps; data.fps=rates.fps;
+        data.width=width; data.height=height;
+        if (stop.stop_requested()) throw Disconnect{};
+        constexpr auto header=fr::control_header();
+        send_all(fd,&header,sizeof(header));
+        send_all(fd,&data,sizeof(data));
+    }
+
+    void refresh(uint32_t id) {
+        report(fr::Snapshot,id);
+        if (!query_deadline) query_deadline=now()+5'000'000'000ULL;
+    }
+
+    void poll_devices() {
+        if (!query_deadline) return;
+        if (stop.stop_requested()) throw Disconnect{};
+        const bool expired=now()>=query_deadline;
+        display.poll(display_job,display_info,expired);
+        playback.poll(playback_job,audio_info,expired);
+        if (display.result.empty() || playback.result.empty()) return;
+        fr::Report info{};
+        fr::device_text(info.display,std::move(display.result));
+        fr::device_text(info.playback,std::move(playback.result));
+        display={}; playback={};
+        query_deadline=0;
+        report(fr::Snapshot,0,info);
+    }
+
+    // Caller tears down capture only after an actual committed change.
+    bool poll(int timeout=0) {
+        poll_devices();
+        const auto q=reader.read(fd,protocol,timeout);
+        if (!q.op) return false;
+        if (q.op=='B') throw SpeedRequested{};
+        if (q.op=='R') {
+            refresh(q.id);
+            return false;
+        }
+        const auto expected=current_rates();
+        check_route(local,peer);
+        const bool changed=q.mbps!=expected.mbps || q.fps!=expected.fps;
+        const bool saved=q.revision==expected.revision &&
+            fr::choose(width,height,q.fps,q.mbps)!=fr::None &&
+            same_display(width,height) && !stop.stop_requested() &&
+            save_remote_rates(stop,expected,q.mbps,q.fps);
+        report(saved ? fr::Saved : fr::Rejected,q.id);
+        return saved && changed;
+    }
+};
 
 // AC-007. No camera or sound resources are held during a test. Only the
 // whitelisted peer can request one. It closes the connection after 180 s.
@@ -119,10 +212,20 @@ void speed_test(std::stop_token stop, SOCKET fd,const sockaddr_in& local,const s
     throw Disconnect{};
 }
 
-void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const sockaddr_in& peer,
-                  uint32_t mbps,uint32_t fps) {
+bool capture_loop(Session& session) {
+    auto stop=session.stop;
+    const auto s=session.fd;
+    const auto& local=session.local;
+    const auto& peer=session.peer;
     Capture display;
+    if (stop.stop_requested()) return false;
     const uint32_t w=display.width(), h=display.height();
+    const auto rates=current_rates();
+    const uint32_t mbps=rates.mbps, fps=rates.fps;
+    if (session.protocol==5 && (session.width!=w || session.height!=h)) {
+        session.width=w; session.height=h;
+        session.refresh(0);
+    }
     auto mode=std::to_string(w)+"x"+std::to_string(h)+" target "+std::to_string(fps)+" fps";
     auto kind=fr::choose(w,h,fps,mbps);
     if (kind==fr::None) {
@@ -135,13 +238,12 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
             check_route(local,peer);
             send_all(s,&msg,sizeof(msg));
             send_all(s,reason.data(),int(reason.size()));
-            for (int i=0;i<10 && !stop.stop_requested();++i) check_control(s,200);
-            DEVMODEW dm{}; dm.dmSize=sizeof(dm);
-            if (!EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&dm) ||
-                dm.dmPelsWidth!=w || dm.dmPelsHeight!=h)
-                throw Disconnect{};
+            const auto repeat=now()+2'000'000'000;
+            while (!stop.stop_requested() && now()<repeat)
+                if (session.poll(200)) return true;
+            if (!same_display(w,h)) throw Disconnect{};
         }
-        return;
+        return false;
     }
     display.set_packed420(kind==fr::Packed);
     mode+=kind==fr::Packed?" 4:2:0":" 4:2:2";
@@ -175,7 +277,14 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
         }
     };
     while (!stop.stop_requested()) {
-        check_control(s);
+        if (session.poll()) {
+            // Let the previous rolling budget age out before resetting it.
+            // The TCP session remains live and accepts further control traffic.
+            const auto resume=now()+1'000'000'000;
+            audio.reset();
+            while (!stop.stop_requested() && now()<resume) session.poll(20);
+            return true;
+        }
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
         uint64_t t=now();
         // Even at low user-selected video rates, service WASAPI frequently.
@@ -201,21 +310,27 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
         }
         ++tick;
     }
+    return false;
 }
-void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,const sockaddr_in& peer,uint32_t mbps,uint32_t fps) {
+void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,const sockaddr_in& peer) {
     DWORD timeout=750;
     int one=1;
     if (setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout)) ||
         setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout))) return;
     setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&one),sizeof(one));
     bool can_report = false;
+    int negotiated=0;
     try {
         if (!fr::negotiate(fd,[&](int protocol) {
+            negotiated=protocol;
             can_report = protocol == 3;
             check_route(local,peer);
         },send_all)) return;
         can_report = true;
-        try { capture_loop(stop,fd,local,peer,mbps,fps); }
+        Session session{stop,fd,local,peer,negotiated};
+        try {
+            while (!stop.stop_requested() && capture_loop(session)) check_route(local,peer);
+        }
         catch (const SpeedRequested&) {
             // The test stream is raw. Never inject a framed error into it.
             try { speed_test(stop,fd,local,peer); }
@@ -233,7 +348,7 @@ void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,cons
         shutdown(fd,SD_SEND);
     }
 }
-void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr_in& peer,uint32_t mbps,uint32_t fps) {
+void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr_in& peer) {
     Socket listener{socket(AF_INET,SOCK_STREAM,IPPROTO_TCP)};
     BOOL exclusive=TRUE;
     if (listener.fd==INVALID_SOCKET ||
@@ -250,16 +365,16 @@ void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr
         Socket client{accept(listener.fd,reinterpret_cast<sockaddr*>(&remote),&len)};
         if (client.fd==INVALID_SOCKET || remote.sin_addr.s_addr!=peer.sin_addr.s_addr) continue;
         std::stop_callback interrupt(stop,[fd=client.fd]{ shutdown(fd,SD_BOTH); });
-        try { handle_client(stop,client.fd,local,peer,mbps,fps); }
+        try { handle_client(stop,client.fd,local,peer); }
         catch (const Disconnect&) { status("Disconnected. Waiting for OBS."); }
     }
 }
 }
-void serve(std::stop_token stop,std::string local,std::string peer,uint32_t mbps,uint32_t fps) noexcept {
+void serve(std::stop_token stop,std::string local,std::string peer,uint32_t,uint32_t) noexcept {
     while (!stop.stop_requested()) {
         try {
             Com com;
-            listen_for_obs(stop,endpoint(local),endpoint(peer),mbps,fps);
+            listen_for_obs(stop,endpoint(local),endpoint(peer));
         } catch (const std::exception& e) {
             status(e.what());
             for (int i=0;i<20 && !stop.stop_requested();++i) std::this_thread::sleep_for(100ms);

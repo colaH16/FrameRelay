@@ -6,8 +6,10 @@
 #include "../common/wire.hpp"
 #include "../common/handshake.hpp"
 #include "devices.hpp"
+#include "rates.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cwchar>
 #include <mutex>
 #include <string>
@@ -22,11 +24,13 @@ namespace {
 // disk was replaced. Keep the protocol label tied to the actual greeting.
 static_assert(std::string_view(fr::hello) == "FrameRelay/3\n");
 static_assert(std::string_view(fr::hello4) == "FrameRelay/4\n");
-constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 4/3";
+static_assert(std::string_view(fr::hello5) == "FrameRelay/5\n");
+constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 5/4/3";
 constexpr wchar_t registry[] = L"Software\\FrameRelay";
 constexpr UINT tray_event = WM_APP + 1;
 constexpr UINT update_status = WM_APP + 2;
 constexpr UINT devices_ready = WM_APP + 3;
+constexpr UINT rates_changed = WM_APP + 4;
 constexpr int save_id = 101;
 constexpr int edit_id = 102;
 constexpr int quit_id = 103;
@@ -136,7 +140,69 @@ struct Settings {
         const auto saved = decode(buffer);
         return saved.valid() ? saved : Settings{};
     }
+
+    bool same(const Settings& other) const
+    {
+        return local == other.local && peer == other.peer && mbps == other.mbps &&
+               fps == other.fps;
+    }
 };
+
+// AC-014/016. One lock guards the active pair, its revision and the
+// invalidation of the worker that may still apply remote changes. It is held
+// only for short persistence calls, never across a dialog or a thread join.
+std::mutex rates_lock;
+Settings active;
+uint32_t revision = 0;
+
+// Persistence is swappable so --self-test never touches HKCU.
+struct Persistence {
+    bool (*save)(const Settings&);
+    Settings (*load)();
+};
+Persistence store{[](const Settings& pair) { return pair.save(); }, &Settings::load};
+decltype(&serve) sender = &serve;
+
+// UI-thread view of what the open window displayed.
+uint32_t shown_revision = 0;
+std::wstring shown_mbps, shown_fps;
+
+enum class Commit { saved, stale, failed };
+
+// Local save. Persist, publish and invalidate the previous worker under one
+// lock, so a remote save either finished first (and bumped the revision this
+// edit was based on) or sees its stop token set. The caller joins later,
+// without the lock, so a server thread waiting here cannot deadlock.
+Commit commit_local(const Settings& pair, uint32_t seen)
+{
+    std::lock_guard guard(rates_lock);
+    if (revision != seen)
+        return Commit::stale;
+    if (!store.save(pair))
+        return Commit::failed;
+    if (!active.same(pair))
+        ++revision;
+    active = pair;
+    if (worker.joinable())
+        worker.request_stop();
+    return Commit::saved;
+}
+
+std::wstring field_text(HWND field)
+{
+    wchar_t value[64]{};
+    GetWindowTextW(field, value, 64);
+    return value;
+}
+
+void show_rates(uint32_t mbps, uint32_t fps, uint32_t rev)
+{
+    shown_mbps = std::to_wstring(mbps);
+    shown_fps = std::to_wstring(fps);
+    shown_revision = rev;
+    SetWindowTextW(mbps_edit, shown_mbps.c_str());
+    SetWindowTextW(fps_edit, shown_fps.c_str());
+}
 
 void settings(HWND hwnd);
 
@@ -181,11 +247,17 @@ void settings(HWND hwnd)
         inspect_devices(hwnd);
         return;
     }
-    const auto saved = Settings::load();
+    Settings saved;
+    uint32_t seen = 0;
+    {
+        // Read the pair and the revision it belongs to together.
+        std::lock_guard guard(rates_lock);
+        saved = store.load();
+        seen = revision;
+    }
     SetWindowTextW(local_edit, saved.local.c_str());
     SetWindowTextW(peer_edit, saved.peer.c_str());
-    SetWindowTextW(mbps_edit, std::to_wstring(saved.mbps).c_str());
-    SetWindowTextW(fps_edit, std::to_wstring(saved.fps).c_str());
+    show_rates(saved.mbps, saved.fps, seen);
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd);
     SetFocus(local_edit);
@@ -202,7 +274,8 @@ void start(const Settings& pair)
         std::lock_guard guard(status_lock);
         current = L"Starting sender...";
     }
-    PostMessageW(window.load(), update_status, 0, 0);
+    if (HWND hwnd = window.load())
+        PostMessageW(hwnd, update_status, 0, 0);
     // InetPtonW has already restricted these strings to IPv4 literals.
     const auto ascii = [](const std::wstring& ip) {
         std::string out;
@@ -210,7 +283,7 @@ void start(const Settings& pair)
             out.push_back(static_cast<char>(c));
         return out;
     };
-    worker = std::jthread(serve, ascii(pair.local), ascii(pair.peer), pair.mbps, pair.fps);
+    worker = std::jthread(sender, ascii(pair.local), ascii(pair.peer), pair.mbps, pair.fps);
 }
 
 void save(HWND hwnd)
@@ -233,13 +306,42 @@ void save(HWND hwnd)
                     title, MB_ICONWARNING);
         return;
     }
-    if (!pair.save()) {
+    switch (commit_local(pair, shown_revision)) {
+    case Commit::stale: {
+        // The Mac changed the rates after this window was filled in. Keep the
+        // user's entries; a second Save deliberately applies them.
+        const auto now = current_rates();
+        shown_mbps = std::to_wstring(now.mbps);
+        shown_fps = std::to_wstring(now.fps);
+        shown_revision = now.revision;
+        const auto text = L"The allowed Mac changed the rates to " + shown_mbps +
+                          L" Mbps and " + shown_fps +
+                          L" FPS while this window was open. Nothing was saved. "
+                          L"Your entries were kept; choose Save and listen again to apply them.";
+        MessageBoxW(hwnd, text.c_str(), title, MB_ICONWARNING);
+        return;
+    }
+    case Commit::failed:
         MessageBoxW(hwnd, L"Could not save settings. The current pair is unchanged.",
                     title, MB_ICONERROR);
         return;
+    case Commit::saved:
+        break;
     }
     ShowWindow(hwnd, SW_HIDE);
-    start(pair);
+    start(pair); // Joins the already invalidated worker without holding rates_lock.
+}
+
+// Refresh the open window after a remote change, unless the user has edited
+// the rate fields; then the revision check at Save reports the conflict.
+void remote_rates_applied()
+{
+    if (!window.load() || !IsWindowVisible(window.load()))
+        return; // The next open reloads the saved pair.
+    if (field_text(mbps_edit) != shown_mbps || field_text(fps_edit) != shown_fps)
+        return;
+    const auto now = current_rates();
+    show_rates(now.mbps, now.fps, now.revision);
 }
 
 void menu(HWND hwnd)
@@ -282,7 +384,8 @@ bool controls(HWND hwnd)
     add(L"STATIC", L"Target FPS", 272, 336, 236, 20);
     mbps_edit = add(L"EDIT", L"", 16, 356, 236, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
     fps_edit = add(L"EDIT", L"", 272, 356, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
-    add(L"STATIC", L"Use only a trusted LAN. Screen and playback audio are sent unencrypted.",
+    add(L"STATIC", L"Trusted LAN only. Unencrypted screen and audio.\r\n"
+                   L"Allowed Mac can view device names and change Mbps and FPS.",
         16, 395, 492, 32);
     auto apply = add(L"BUTTON", L"Save and listen", 370, 431, 138, 30, save_id,
                      WS_TABSTOP | BS_DEFPUSHBUTTON);
@@ -326,12 +429,18 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case update_status:
         refresh(hwnd, NIM_MODIFY);
         return 0;
+    case rates_changed:
+        remote_rates_applied();
+        return 0;
     case WM_CLOSE:
         ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_DESTROY:
         window.store(nullptr);
-        worker.request_stop();
+        {
+            std::lock_guard guard(rates_lock);
+            worker.request_stop();
+        }
         Shell_NotifyIconW(NIM_DELETE, &icon);
         PostQuitMessage(0);
         return 0;
@@ -349,6 +458,184 @@ void status(std::string text)
     if (HWND hwnd = window.load())
         PostMessageW(hwnd, update_status, 0, 0);
 }
+
+SenderRates current_rates()
+{
+    std::lock_guard guard(rates_lock);
+    return {active.mbps, active.fps, revision};
+}
+
+bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps, uint32_t fps)
+{
+    {
+        std::lock_guard guard(rates_lock);
+        // A local save sets this under the same lock before restarting.
+        if (stop.stop_requested())
+            return false;
+        if (expected.revision != revision || expected.mbps != active.mbps ||
+            expected.fps != active.fps)
+            return false;
+        if (!mbps || mbps > 100000 || !fps || fps > 240 || !active.valid())
+            return false;
+        // The whole persisted pair must still be the one this worker runs.
+        if (!store.load().same(active))
+            return false;
+        if (mbps == active.mbps && fps == active.fps)
+            return true; // No-op: nothing written, revision unchanged.
+        auto next = active;
+        next.mbps = mbps;
+        next.fps = fps;
+        if (!store.save(next))
+            return false; // Active settings and revision stay unchanged.
+        active = next;
+        ++revision;
+    }
+    if (HWND hwnd = window.load())
+        PostMessageW(hwnd, rates_changed, 0, 0);
+    return true;
+}
+
+namespace {
+// AC-014/016 self-test with fake persistence and a fake server thread.
+Settings fake_disk;
+bool fake_fail = false;
+std::atomic<int> fake_writes{0};
+std::atomic<int> fake_exits{0};
+
+bool fake_save(const Settings& pair)
+{
+    if (fake_fail)
+        return false;
+    fake_disk = pair;
+    ++fake_writes;
+    return true;
+}
+
+Settings fake_load() { return fake_disk; }
+
+// Keeps applying remote changes until a local save invalidates it.
+void fake_serve(std::stop_token stop, std::string, std::string, uint32_t, uint32_t) noexcept
+{
+    for (;;) {
+        const auto now = current_rates();
+        const bool applied =
+            save_remote_rates(stop, now, now.mbps == 100 ? 200 : 100, now.fps);
+        if (!applied && stop.stop_requested())
+            break;
+        std::this_thread::yield();
+    }
+    ++fake_exits;
+}
+
+bool equal(SenderRates a, uint32_t mbps, uint32_t fps, uint32_t rev)
+{
+    return a.mbps == mbps && a.fps == fps && a.revision == rev;
+}
+
+bool rates_self_test()
+{
+    const auto real_store = store;
+    const auto real_sender = sender;
+    store = {fake_save, fake_load};
+    sender = fake_serve;
+
+    Settings base;
+    base.local = L"192.168.1.2";
+    base.peer = L"192.168.1.3";
+    fake_disk = base;
+    {
+        std::lock_guard guard(rates_lock);
+        active = base;
+        revision = 1;
+    }
+    std::stop_source live;
+    const auto token = live.get_token();
+    const auto first = current_rates();
+    bool ok = equal(first, 8000, 60, 1);
+
+    // No-op succeeds without writing or bumping the revision.
+    ok = ok && save_remote_rates(token, first, 8000, 60) && fake_writes == 0 &&
+         equal(current_rates(), 8000, 60, 1);
+    // Conflicts: stale revision, stale rates, changed persisted pair.
+    ok = ok && !save_remote_rates(token, {8000, 60, 0}, 500, 30);
+    ok = ok && !save_remote_rates(token, {7000, 60, 1}, 500, 30);
+    fake_disk.peer = L"192.168.1.4";
+    ok = ok && !save_remote_rates(token, first, 8000, 60);
+    ok = ok && !save_remote_rates(token, first, 500, 30);
+    fake_disk = base;
+    // Out-of-range values.
+    ok = ok && !save_remote_rates(token, first, 0, 30) &&
+         !save_remote_rates(token, first, 100001, 30) &&
+         !save_remote_rates(token, first, 500, 241);
+    // Save failure leaves everything unchanged.
+    fake_fail = true;
+    ok = ok && !save_remote_rates(token, first, 500, 30) &&
+         equal(current_rates(), 8000, 60, 1) && fake_disk.same(base);
+    fake_fail = false;
+    ok = ok && fake_writes == 0;
+    // Actual change persists the full pair and bumps the revision once.
+    ok = ok && save_remote_rates(token, first, 500, 30) &&
+         equal(current_rates(), 500, 30, 2) && fake_writes == 1 &&
+         fake_disk.local == base.local && fake_disk.peer == base.peer &&
+         fake_disk.mbps == 500 && fake_disk.fps == 30;
+    // Replaying the old expectation is a conflict.
+    ok = ok && !save_remote_rates(token, first, 600, 30);
+    // A stopped worker can no longer apply anything.
+    live.request_stop();
+    ok = ok && !save_remote_rates(token, current_rates(), 700, 30) && fake_writes == 1;
+    // Local edits based on an old revision are rejected; failures keep state.
+    ok = ok && commit_local(base, 1) == Commit::stale;
+    fake_fail = true;
+    ok = ok && commit_local(base, 2) == Commit::failed && equal(current_rates(), 500, 30, 2);
+    fake_fail = false;
+
+    // Restart: a busy worker must be invalidated atomically and joined
+    // without deadlock, then the new worker must stop cleanly.
+    if (ok) {
+        Settings running;
+        {
+            std::lock_guard guard(rates_lock);
+            running = active;
+        }
+        start(running);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (fake_writes < 5 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ok = fake_writes >= 5;
+        Commit result = Commit::stale;
+        for (int tries = 0; ok && result == Commit::stale && tries < 100000; ++tries)
+            result = commit_local(base, current_rates().revision);
+        ok = ok && result == Commit::saved;
+        {
+            // The invalidated worker cannot overwrite the local save.
+            std::lock_guard guard(rates_lock);
+            ok = ok && fake_disk.same(base) && active.same(base);
+        }
+        start(base);
+        ok = ok && fake_exits == 1;
+        {
+            std::lock_guard guard(rates_lock);
+            worker.request_stop();
+        }
+        if (worker.joinable())
+            worker.join();
+        ok = ok && fake_exits == 2;
+    }
+
+    store = real_store;
+    sender = real_sender;
+    {
+        std::lock_guard guard(rates_lock);
+        active = {};
+        revision = 0;
+    }
+    {
+        std::lock_guard guard(status_lock);
+        current = L"Configure both endpoints to enable capture.";
+    }
+    return ok;
+}
+} // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
@@ -368,6 +655,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
             return 2;
         try { check_device_labels(); }
         catch (...) { return 3; }
+        WSADATA data{}; // Settings::valid() parses with InetPtonW.
+        if (WSAStartup(MAKEWORD(2,2), &data))
+            return 4;
+        const bool rates_ok = rates_self_test();
+        WSACleanup();
+        if (!rates_ok)
+            return 4;
         return self_test();
     }
 
@@ -408,10 +702,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     icon.hIcon = wc.hIcon;
     refresh(hwnd, NIM_ADD);
 
-    const auto saved = Settings::load();
-    if (saved.valid())
+    const auto saved = store.load();
+    if (saved.valid()) {
+        {
+            std::lock_guard guard(rates_lock);
+            active = saved;
+            revision = 1;
+        }
         start(saved);
-    else
+    } else
         settings(hwnd);
 
     MSG msg{};

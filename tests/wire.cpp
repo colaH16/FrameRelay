@@ -1,3 +1,4 @@
+#include "../common/control.hpp"
 #include "../common/media_stats.hpp"
 #include "../common/handshake.hpp"
 #include "../common/packed.hpp"
@@ -30,7 +31,24 @@ int main() {
     CHECK(s.skipped == 0);
     // AC-013. Only exact greetings and padded identities are supported.
     CHECK(fr::protocol("FrameRelay/3\n")==3 && fr::protocol("FrameRelay/4\n")==4);
-    CHECK(!fr::protocol("FrameRelay/5\n") && !fr::protocol("FrameRelay/4\r\n"));
+    // AC-014–017. Never accept a control record as legacy media.
+    CHECK(fr::protocol(fr::hello5)==5 && !fr::valid(fr::control_header()));
+    auto control=fr::control_header();
+    CHECK(fr::valid_control(control));
+    ++control.size;
+    CHECK(!fr::valid_control(control));
+    CHECK(fr::valid_request({'R',1,0,0,0}) && !fr::valid_request({'R',1,1,0,0}));
+    CHECK(fr::valid_request({'A',2,1,100000,240}) && fr::valid_request({'A',3,1,1,1}));
+    CHECK(!fr::valid_request({'A',4,1,100001,60}) && !fr::valid_request({'A',4,1,8000,241}));
+    CHECK(!fr::valid_request({'A',5,0,1,1}) && !fr::valid_request({'A',0,1,1,1}));
+    fr::Report report{fr::Snapshot,0,1,8000,60,3440,1440,{},{}};
+    CHECK(fr::valid_report(report));
+    report.result=fr::Saved;
+    CHECK(!fr::valid_report(report));
+    report.id=1;
+    report.display[511]='x';
+    CHECK(!fr::valid_report(report));
+    CHECK(!fr::protocol("FrameRelay/6\n") && !fr::protocol("FrameRelay/4\r\n"));
     std::string_view version,build;
     auto msg=fr::identity("0.1.1","5");
     CHECK(fr::parse_identity(msg,version,build) && version=="0.1.1" && build=="5");
@@ -63,6 +81,11 @@ int main() {
     CHECK(!fr::valid({0,fr::Audio,32,0,0,1,1,0}));
     // AC-004/006 Preserve native dimensions and configured rate, changing
     // chroma only when the budget cannot hold 4:2:2.
+    // AC-017. The preview and the sender must agree at exact boundaries.
+    CHECK(fr::choose(3440,1440,60,6469)==fr::Video);
+    CHECK(fr::choose(3440,1440,60,6468)==fr::Packed);
+    CHECK(fr::choose(3440,1440,60,4547)==fr::Packed);
+    CHECK(fr::choose(3440,1440,60,4546)==fr::None);
     CHECK(fr::choose(3440,1440,60,8000)==fr::Video);
     CHECK(fr::choose(3840,2160,60,8000)==fr::Packed);
     CHECK(fr::choose(3840,2160,60,7000)==fr::None);

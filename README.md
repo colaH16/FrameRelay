@@ -31,12 +31,23 @@ The FrameRelay source properties in OBS show the version and build of the loaded
 
 ## Connection diagnostics
 
-In the FrameRelay source properties, check **Windows Sender** for the connected sender version and **macOS OBS Plugin** for the locally loaded receiver version. The two build numbers can differ. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. If an older sender closes the connection before replying, the receiver tries protocol 3 once on a new connection. **Windows Sender version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
+In the FrameRelay source properties, check **Windows Sender** for the connected sender version and **macOS OBS Plugin** for the locally loaded receiver version. The two build numbers can differ. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. Build 7 tries protocol 5 first. If an older sender closes before replying, the receiver tries 4 and then 3 on fresh connections. **Windows Sender version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
 
 - **Target** is the configured send rate. **Received** counts complete incoming video frames per elapsed second, including repeated images. Measure the game's FPS and OBS rendering separately.
 - **Media** is the combined video and audio receive rate in decimal Mbps, including media headers. It excludes connection setup, speed tests and network overhead. Arrival bursts can cross the sender's accounting windows.
 - **Skipped video ticks** counts gaps in the sender's video sequence during this connection. A gap can occur if a send deadline is missed. It cannot establish TCP packet loss.
 - Rates refresh about once per second. While an address edit is pending, the panel holds its text to protect your cursor. Counters continue in the background. Apply or discard edits before starting a speed test. An active test can still be cancelled. Media counters reset on disconnect, blocked media and speed tests. **Reconnects** counts successful returns after the first connection, including after a test. The latest connection error remains visible after recovery. Changing the endpoint pair resets both diagnostics.
+
+## Adjust Windows from OBS (build 7 on both ends)
+
+**Save and listen** allows the configured Mac to read Windows device names and persist two stream settings over the existing unencrypted connection. This also applies on startup with a previously saved address pair. Only use this on a trusted, isolated network. Another device using the same allowed address could have the same access.
+
+1. Open the active FrameRelay source properties. Look for **Protocol 5** and **Windows settings**. The primary display and default playback device / Windows mix are read on connection. Use **Refresh Windows devices and settings** for another snapshot. The separate **Receiving** line shows what actually arrives. A refresh does not switch the capture device.
+2. Click **Edit Windows settings**. The statistics panel pauses while you edit. Adjust **Media limit (Mbps)** and **Target FPS**. Check the expected format. If neither format fits, raise the limit or lower FPS. A blocked stream can be recovered here. Windows validates both settings again before saving.
+3. Click **Save and apply to Windows**. A change can leave a gap in recorded audio and video. During active transmission the sender allows one second for the old media budget to expire before restarting capture. Saving unchanged values does not restart capture. Check the save result and wait for **Receiving** with the new format and frame rate. A save is independent of the OBS dialog's OK and Cancel buttons.
+4. The settings survive sender and PC restarts under the same Windows account. If a reply is lost, reconnecting reads the saved values again without repeating the write. Review conflicts before applying again. The address pair, monitor mode, playback device, game and OBS output settings stay unchanged.
+
+Remote editing is unavailable during speed tests. Older senders and receivers can still stream and run speed tests. The device labels are not stored in OBS scene settings or logged by the plugin.
 
 ## Stream settings and speed test
 
@@ -75,6 +86,8 @@ The loopback test uses TCP 52110 on localhost, creates its own libobs context an
 Set `FR_PACKED=1` before the loopback command to test packed 4:2:0. Add `FR_SPEED=1` for a 180-second throttled synthetic stream, or `FR_CANCEL=1` to exercise cancellation and reconnection. These runs do not measure LAN capacity.
 
 For the video and audio matrix, run the loopback script with `FR_CHANNELS=2`, `6`, `8` or `0` (no audio), with and without `FR_SDR=1`. Use `FR_OBS71=1 FR_CHANNELS=2` for stereo into a 7.1 profile. Use `FR_MISMATCH=1` for HDR and 7.1 into SDR stereo. The latter checks continued output and a warning, without asserting a particular tone map or downmix.
+
+Run `FR_CONTROL=1` separately for a simulated protocol 5 sender, including rejected edits, recovery from a blocked stream, response loss and speed test cancellation.
 
 Set `FR_LEGACY=1` for a protocol 3 sender and optionally `FR_RST=1` for a reset instead of an orderly close. Run `FR_ERRORS=1` separately to test a partial or malformed identity, a timeout and a successful reconnect. These cases use local synthetic media.
 

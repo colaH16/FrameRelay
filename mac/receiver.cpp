@@ -1,6 +1,7 @@
 // FrameRelay adapts xObsBeam's asynchronous media input model.
 // Copyright (c) 2023-2024 YorVeX. See LICENSE-Beam.
 #include "../common/handshake.hpp"
+#include "remote.hpp"
 #include "../common/media_stats.hpp"
 #include "../common/packed.hpp"
 #include <obs-module.h>
@@ -108,7 +109,7 @@ const char *dial(int fd, Endpoint ep, unsigned index)
 // AC-013. A v3 sender closes the socket on an unfamiliar greeting. Never
 // interpret a partial identity, malformed response or timeout as legacy.
 enum class Reply { Complete, Legacy, Invalid, Timeout };
-Reply identify(int fd, std::string &label)
+Reply identify(int fd, int protocol, std::string &label)
 {
     fr::Identity msg{};
     size_t used = 0;
@@ -129,7 +130,7 @@ Reply identify(int fd, std::string &label)
     }
     std::string_view version, build;
     if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
-    label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol 4";
+    label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol " + std::to_string(protocol);
     return Reply::Complete;
 }
 
@@ -226,20 +227,67 @@ struct EditGuard {
     std::shared_ptr<std::atomic_uint> count;
     std::string local, sender;
     bool dirty = false;
-    ~EditGuard() { if (dirty) --*count; }
+    uint64_t session = 0;
+    fr::Report saved{};
+    uint32_t mbps = 0, fps = 0;
+    bool editing = false, initialized = false, enabled = false, address_edit = false;
 
-    static bool changed(void *data, obs_properties_t *, obs_property_t *, obs_data_t *settings)
+    void hold(bool pending)
     {
-        auto &edit = *static_cast<EditGuard *>(data);
-        const auto *local = obs_data_get_string(settings, "local");
-        const auto *sender = obs_data_get_string(settings, "sender");
-        const bool pending = edit.local != local || edit.sender != sender;
-        if (pending != edit.dirty) {
-            if (pending) ++*edit.count;
-            else --*edit.count;
-            edit.dirty = pending;
+        if (pending == dirty) return;
+        if (pending) ++*count;
+        else --*count;
+        dirty = pending;
+    }
+    ~EditGuard() { hold(false); }
+
+    void buttons(obs_properties_t *props)
+    {
+        hold(address_edit || editing);
+        auto *button = obs_properties_get(props, "remote_edit");
+        obs_property_set_description(button, editing ? "Discard Windows edits" : "Edit Windows settings");
+        obs_property_set_enabled(button, enabled && !address_edit);
+        for (auto key : {"remote_mbps", "remote_fps", "remote_preview", "remote_warning", "remote_apply"})
+            obs_property_set_visible(obs_properties_get(props, key), editing);
+        obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
+            enabled && editing && !address_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
+        obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
+        if (enabled) obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
+    }
+
+    static bool changed(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+    {
+        auto &e = *static_cast<EditGuard *>(data);
+        const bool before = e.address_edit;
+        e.address_edit = e.local != obs_data_get_string(settings, "local") ||
+                         e.sender != obs_data_get_string(settings, "sender");
+        if (!e.saved.revision) {
+            e.hold(e.address_edit);
+            return false;
         }
-        return false;
+        // OBS applies source settings once while constructing each dialog.
+        // Discard restored drafts. Only the sender supplies the initial values.
+        if (!e.initialized) {
+            e.initialized = true;
+            obs_data_unset_user_value(settings, "remote_mbps");
+            obs_data_unset_user_value(settings, "remote_fps");
+            obs_data_set_default_int(settings, "remote_mbps", e.saved.mbps);
+            obs_data_set_default_int(settings, "remote_fps", e.saved.fps);
+        }
+        auto predict = [&] { return fr::choose(e.saved.width, e.saved.height, e.fps, e.mbps); };
+        const auto old = predict();
+        const auto limit = obs_data_get_int(settings, "remote_mbps");
+        const auto target = obs_data_get_int(settings, "remote_fps");
+        e.mbps = limit >= 1 && limit <= 100000 ? uint32_t(limit) : 0;
+        e.fps = target >= 1 && target <= 240 ? uint32_t(target) : 0;
+        e.buttons(props);
+        auto kind = predict();
+        const char *preview = kind == fr::Video ? "Expected 4:2:2 (v210)" :
+                              kind == fr::Packed ? "Expected 4:2:0 (P010)" :
+                              "Does not fit. Increase the limit or lower the target FPS.";
+        obs_property_set_description(obs_properties_get(props, "remote_preview"),
+            e.address_edit ? "Finish editing addresses first." : preview);
+        return before != e.address_edit || old != kind;
     }
 };
 
@@ -258,6 +306,8 @@ class Receiver {
     using Clock = std::chrono::steady_clock;
     Clock::time_point requested{}, window{};
     fr::MediaStats media;
+    fr::Remote remote;
+    bool force_refresh = false;
     std::string sender_label, last_error;
     const std::shared_ptr<std::atomic_uint> edits = std::make_shared<std::atomic_uint>(0);
     uint64_t reconnects = 0;
@@ -282,7 +332,7 @@ class Receiver {
 
     bool speed_available_locked() const
     {
-        return phase == Phase::Receiving || phase == Phase::Blocked;
+        return !remote.pending.id && (phase == Phase::Receiving || phase == Phase::Blocked);
     }
 
     void disconnected_locked()
@@ -291,6 +341,8 @@ class Receiver {
         phase = Phase::Offline;
         clear_media_locked();
         sender_label.clear();
+        if (remote.current.revision) force_refresh = true;
+        remote.disconnect();
         refresh = true;
     }
 
@@ -362,7 +414,7 @@ class Receiver {
         }
     }
 
-    std::string receive(int fd, uint64_t session)
+    std::string receive(int fd, uint64_t session, int protocol)
     {
         obs_source_frame video{};
         obs_source_audio audio{};
@@ -377,6 +429,28 @@ class Receiver {
             fr::Header header{};
             if (!read_all(fd, &header, sizeof header))
                 return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
+            if (protocol == 5 && fr::valid_control(header)) {
+                fr::Report report{};
+                if (!read_all(fd, &report, sizeof report)) return "Incomplete Windows report.";
+                bool restart = false;
+                {
+                    std::lock_guard guard(lock);
+                    if (generation != session) return {};
+                    if (!remote.accept(report, restart)) return "Invalid Windows report.";
+                    refresh = true;
+                    if (restart) {
+                        clear_media_locked();
+                        phase = Phase::Offline;
+                        report_locked("Waiting for media with the new settings.");
+                    }
+                }
+                if (restart) {
+                    fps = 0;
+                    last_profile = UINT32_MAX;
+                    obs_source_output_video(source, nullptr);
+                }
+                continue;
+            }
             if (!fr::valid(header)) return "Invalid media header. Connection closed.";
             if (header.type == fr::Speed) return measure(fd, session);
             if (data.size() < header.size) data.resize(header.size);
@@ -489,7 +563,7 @@ class Receiver {
     }
 
     // Called without the state lock. Only the worker owns and closes fd.
-    std::string start_session(int fd, Endpoint target, uint64_t session, bool legacy, bool &fallback)
+    std::string start_session(int fd, Endpoint target, uint64_t session, int protocol, bool &fallback)
     {
         if (fd < 0) return "Socket creation failed.";
         const auto index = interface_for(target);
@@ -501,12 +575,12 @@ class Receiver {
         }
 
         constexpr size_t length = sizeof(fr::hello)-1;
-        if (send(fd, legacy ? fr::hello : fr::hello4, length, 0) != length)
+        if (send(fd, protocol == 5 ? fr::hello5 : protocol == 4 ? fr::hello4 : fr::hello, length, 0) != length)
             return "Could not send the protocol greeting.";
 
         std::string label = "Windows Sender version unavailable · Protocol 3";
-        if (!legacy) {
-            switch (identify(fd, label)) {
+        if (protocol >= 4) {
+            switch (identify(fd, protocol, label)) {
             case Reply::Legacy:
                 fallback = true;
                 return {};
@@ -522,7 +596,7 @@ class Receiver {
             status.clear();
             refresh = true;
         }
-        return receive(fd, session);
+        return receive(fd, session, protocol);
     }
 
     void run()
@@ -534,21 +608,21 @@ class Receiver {
             const auto session = generation;
             const auto target = ep;
             std::string result;
-            bool legacy = false;
+            int protocol = 5;
             for (;;) {
                 const int fd = socket_fd = socket(AF_INET, SOCK_STREAM, 0);
                 guard.unlock();
                 bool fallback = false;
                 try {
-                    result = start_session(fd, target, session, legacy, fallback);
+                    result = start_session(fd, target, session, protocol, fallback);
                 } catch (const std::bad_alloc &) {
                     result = "Insufficient memory for media.";
                 }
                 guard.lock();
                 socket_fd = -1;
                 if (fd >= 0) close(fd);
-                if (!fallback || legacy || session != generation) break;
-                legacy = true;
+                if (!fallback || protocol == 3 || session != generation) break;
+                --protocol;
             }
             const bool completed = phase == Phase::Finished;
             disconnected_locked();
@@ -592,6 +666,7 @@ public:
             reconnects = 0;
             last_error.clear();
             reset_locked();
+            remote.result.clear();
             speed_result = "No speed test yet.";
         }
     }
@@ -644,7 +719,12 @@ public:
                     refresh = true;
                 }
             }
-            if (!refresh || edits->load()) return;
+            if (remote.pending.id && Clock::now() - remote.sent > 5s) {
+                reset_locked();
+                last_error = "Windows settings reply timed out.";
+            }
+            if (!refresh || (edits->load() && !force_refresh)) return;
+            force_refresh = false;
             refresh = false;
         }
         obs_source_update_properties(source);
@@ -675,6 +755,52 @@ public:
         return true;
     }
 
+    // OBS spin boxes emit changes only on commit. Hold updates before the
+    // first keystroke to keep the one-second stats refresh from losing input.
+    bool toggle_editor(obs_properties_t *props)
+    {
+        auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
+        std::lock_guard guard(lock);
+        if (!edit.enabled || edit.address_edit || !speed_available_locked() ||
+            edit.session != remote.session || edit.saved.revision != remote.current.revision) return false;
+        edit.editing = !edit.editing;
+        if (!edit.editing) {
+            edit.enabled = false;
+            refresh = true; // rebuild from the sender, discarding local fields
+        }
+        edit.buttons(props);
+        return true;
+    }
+
+    bool remote_clicked(obs_properties_t *props, bool apply)
+    {
+        auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
+        std::lock_guard guard(lock);
+        const auto &saved = remote.current;
+        if (edit.editing != apply || edit.address_edit || !edit.enabled || !speed_available_locked() || socket_fd < 0 ||
+            !saved.revision || edit.session != remote.session || edit.saved.revision != saved.revision ||
+            edit.saved.width != saved.width || edit.saved.height != saved.height ||
+            !shown || !active || (!apply && edit.dirty)) return false;
+        fr::Request q{'R', remote.serial + 1, 0, 0, 0};
+        if (apply) {
+            if (!fr::choose(saved.width, saved.height, edit.fps, edit.mbps)) return false;
+            q = {'A', q.id, saved.revision, edit.mbps, edit.fps};
+        }
+        if (!q.id) return false;
+        remote.serial = q.id;
+        remote.sent = Clock::now();
+        remote.pending = q;
+        edit.enabled = false;
+        edit.hold(false);
+        force_refresh = refresh = true;
+        if (send(socket_fd, &q, sizeof q, MSG_DONTWAIT) != sizeof q) {
+            reset_locked();
+            last_error = "Could not send Windows settings request.";
+            return false;
+        }
+        return true;
+    }
+
     struct Display {
         std::string message = "Configure endpoints";
         std::string speed;
@@ -682,6 +808,10 @@ public:
         bool testing = false;
         bool can_start = false;
         bool warning = false;
+        fr::Report saved{};
+        uint64_t session = 0;
+        std::string devices = "Reading Windows devices…";
+        std::string result{};
         std::string sender = "Windows Sender not connected";
         std::string rates = "Media statistics unavailable";
         std::string diagnostics = "Reconnects 0 · Last error: none";
@@ -692,6 +822,11 @@ public:
         std::lock_guard guard(lock);
         Display out{status, speed_result, phase == Phase::Receiving, testing_locked(), speed_available_locked()};
         if (!sender_label.empty()) out.sender = sender_label;
+        out.saved = remote.current;
+        out.session = remote.session;
+        if (!remote.devices.empty()) out.devices = remote.devices;
+        out.result = remote.pending.op == 'A' ? "Waiting for Windows to confirm the save…" :
+                     remote.pending.op == 'R' ? "Refreshing Windows settings…" : remote.result;
         out.diagnostics = "Reconnects " + std::to_string(reconnects) +
             " · Last error: " + (last_error.empty() ? "none" : last_error);
         if (out.receiving) {
@@ -745,6 +880,43 @@ obs_properties_t *properties(void *context)
         auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(label, true);
     }
+    if (state.saved.revision) {
+        auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
+        edit.saved = state.saved;
+        edit.session = state.session;
+        edit.enabled = state.can_start;
+        const auto rates = "Windows settings · " + std::to_string(edit.saved.mbps) +
+                           " Mbps · " + std::to_string(edit.saved.fps) + " fps";
+        auto *devices = obs_properties_add_text(props, "remote_devices", state.devices.c_str(), OBS_TEXT_INFO);
+        obs_property_text_set_info_word_wrap(devices, true);
+        obs_properties_add_text(props, "remote_rates", rates.c_str(), OBS_TEXT_INFO);
+        auto read = [](obs_properties_t *p, obs_property_t *, void *data) {
+            return static_cast<Receiver *>(data)->remote_clicked(p, false);
+        };
+        auto apply = [](obs_properties_t *p, obs_property_t *, void *data) {
+            return static_cast<Receiver *>(data)->remote_clicked(p, true);
+        };
+        obs_properties_add_button2(props, "remote_refresh", "Refresh Windows devices and settings", read, context);
+        auto toggle = [](obs_properties_t *p, obs_property_t *, void *data) {
+            return static_cast<Receiver *>(data)->toggle_editor(p);
+        };
+        obs_properties_add_button2(props, "remote_edit", "Edit Windows settings", toggle, context);
+        auto *limit = obs_properties_add_int(props, "remote_mbps", "Media limit (Mbps)", 1, 100000, 1);
+        auto *fps = obs_properties_add_int(props, "remote_fps", "Target FPS", 1, 240, 1);
+        for (auto *field : {limit, fps}) {
+            obs_property_set_enabled(field, edit.enabled);
+            obs_property_set_modified_callback2(field, EditGuard::changed, &edit);
+        }
+        obs_properties_add_text(props, "remote_preview", "Expected format", OBS_TEXT_INFO);
+        auto *gap = obs_properties_add_text(props, "remote_warning",
+            "Changing rates may interrupt recorded video and audio. Cancel in OBS cannot undo a Windows save.",
+            OBS_TEXT_INFO);
+        obs_property_text_set_info_word_wrap(gap, true);
+        obs_property_text_set_info_type(gap, OBS_TEXT_INFO_WARNING);
+        obs_properties_add_button2(props, "remote_apply", "Save and apply to Windows", apply, context);
+    }
+    if (!state.result.empty())
+        obs_properties_add_text(props, "remote_result", state.result.c_str(), OBS_TEXT_INFO);
     auto *warning = obs_properties_add_text(props, "speed_warning",
         "The 180-second speed test interrupts video and audio, including in recordings. "
         "Test traffic may exceed the configured bandwidth limit.", OBS_TEXT_INFO);
