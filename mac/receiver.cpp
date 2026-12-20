@@ -579,6 +579,9 @@ obs_properties_t *properties(void *context)
     obs_property_set_enabled(button, state.can_start || state.testing);
     auto *result = obs_properties_add_text(props, "speed_result", state.speed.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(result, true);
+    // AC-011. Independent of connection status and the sender build.
+    obs_properties_add_text(props, "receiver_version",
+                            "FrameRelay " FR_VERSION " · Build " FR_BUILD, OBS_TEXT_INFO);
     return props;
 }
 } // namespace

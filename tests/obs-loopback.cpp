@@ -103,6 +103,19 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false) {
     }
 }
 }
+// AC-011. Check the loaded module identity before and during reception,
+// including the state where media is paused for a test.
+static bool identity(obs_source_t *src) {
+    auto *props=obs_source_properties(src);
+    auto *item=obs_properties_get(props,"receiver_version");
+    auto *expected=getenv("FR_EXPECT_VERSION");
+    std::string text=item?obs_property_description(item):"";
+    bool ok=item && obs_property_get_type(item)==OBS_PROPERTY_TEXT &&
+        obs_property_text_type(item)==OBS_TEXT_INFO && expected && text==expected;
+    std::printf("Receiver version: %s\n", text.c_str());
+    obs_properties_destroy(props);
+    return ok;
+}
 // AC-007. A throttled loopback source tests the actual wall clock, without
 // saturating the developer machine or sending any private pixels.
 static bool click(obs_source_t *src) {
@@ -114,7 +127,7 @@ static bool click(obs_source_t *src) {
     return ok;
 }
 static bool benchmark(obs_source_t *src,int fd,bool cancel) {
-    if(!click(src)) return false;
+    if(!identity(src) || !click(src)) return false;
     char cmd{};
     if(recv(fd,&cmd,1,0)!=1 || cmd!='B')return false;
     fr::Header h{fr::signature,fr::Speed,0,0,0,0,0,0};
@@ -123,6 +136,7 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
     uint64_t start=os_gettime_ns();
     for(int i=0;i<18200;i++){
         os_sleepto_ns(start+i*10000000ULL);
+        if(i==30 && !identity(src))return false;
         if(cancel && i==50 && !click(src))return false;
         if(send(fd,data.data(),data.size(),0)<=0)break;
     }
@@ -161,7 +175,7 @@ int main(int argc,char **argv) {
     obs_data_set_string(d,"sender","127.0.0.1");
     auto *src=obs_source_create("framerelay","Test",d,nullptr);
     obs_data_release(d);
-    if(!src)return 7;
+    if(!src || !identity(src))return 7;
     auto *scene=obs_scene_create("Loopback");
     auto *item=obs_scene_add(scene,src);
     obs_source_set_audio_mixers(src,1);
@@ -193,7 +207,7 @@ int main(int argc,char **argv) {
     auto *status=obs_properties_get(props,"status");
     auto *speed_button=obs_properties_get(props,"speed");
     std::string msg=status?obs_property_description(status):"";
-    bool controls=speed_button && obs_property_enabled(speed_button);
+    bool controls=identity(src) && speed_button && obs_property_enabled(speed_button);
     controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
     controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
     if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;

@@ -27,6 +27,8 @@ Left-click the Windows tray icon to see the running version, build and wire prot
 
 Opening the window reads the primary display mode and the default playback mix once, even while waiting for OBS. This does not start capture. The **Transmission** section reports the active mode or a reason the sender is waiting. Display refresh rate (Hz) and target send rate (FPS) are separate. A device read failure leaves the sender and settings available. Click the tray icon again to refresh.
 
+The FrameRelay source properties in OBS show the version and build of the loaded Mac plugin, including while disconnected or running a speed test. Restart OBS after replacing a plugin. Build 4 keeps protocol 3 and works with build 3 on the other computer.
+
 ## Stream settings and speed test
 
 Use matching sender and receiver builds (protocol version 3, starting with build 3). Windows keeps the primary display resolution and never changes its refresh rate. Choose 1–240 FPS and 1–100000 Mbps. The defaults are 60 FPS and 8000 Mbps. When a session starts, the sender tries 10-bit 4:2:2 (v210), then tightly packed 10-bit 4:2:0. If neither fits, the app reports the reason and stops media. The connection remains available for a speed test.
