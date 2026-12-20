@@ -14,12 +14,18 @@ Use only a trusted, isolated LAN. The stream includes the whole primary desktop 
 
 ## Try a build
 
-1. In **Actions → Windows sender**, download a successful run's Windows x64 artifact. Extract the EXE and launch it. Set **This Windows PC**, **Allowed Mac**, **Media limit (Mbps)** and **Send FPS**, then click **Save and listen**. The tray icon opens settings and status. To start at sign-in, place the EXE or its shortcut in the folder opened by `shell:startup`. Settings are saved for the current Windows account.
+1. In **Actions → Windows sender**, download a successful run's Windows x64 artifact. Extract the EXE and launch it. Set **This Windows PC**, **Allowed Mac**, **Media limit (Mbps)** and **Target FPS**, then click **Save and listen**. The tray icon opens settings and status. To start at sign-in, place the EXE or its shortcut in the folder opened by `shell:startup`. Settings are saved for the current Windows account.
 2. With OBS closed, place the locally built `FrameRelay.plugin` in `~/Library/Application Support/obs-studio/plugins/`. Test bundles are ad-hoc signed and not notarized. Use a local build if macOS blocks a downloaded bundle.
 3. In OBS, add a **FrameRelay** source. Fill in the local Mac and Windows sender addresses. Put the source on the active program scene. A hidden source or a properties preview alone should not start capture. Check source properties for errors. The source reports incoming color and audio independently. Differences from OBS output settings trigger a warning without blocking the connection. OBS may convert color or remix audio. FrameRelay never changes your OBS settings.
 4. Play known material and a channel identification signal for the selected speaker layout. Verify the channel meters and a short local recording. Hiding the source should release desktop capture on Windows. DXGI may omit the hardware mouse pointer. The sender transmits static desktops at the stream cadence by repeating the most recent image.
 
 To stop, choose **Exit** from the tray. To remove, delete the startup item and EXE, remove the source and quit OBS before removing the plugin. The Windows settings live in `HKCU\\Software\\FrameRelay`.
+
+## Identify the running sender
+
+Left-click the Windows tray icon to see the running version, build and wire protocol. The tooltip and right-click menu also show the build. Local builds use the label `local`. Exit a running copy before starting an updated EXE. Only one sender can run per login session.
+
+Opening the window reads the primary display mode and the default playback mix once, even while waiting for OBS. This does not start capture. The **Transmission** section reports the active mode or a reason the sender is waiting. Display refresh rate (Hz) and target send rate (FPS) are separate. A device read failure leaves the sender and settings available. Click the tray icon again to refresh.
 
 ## Stream settings and speed test
 

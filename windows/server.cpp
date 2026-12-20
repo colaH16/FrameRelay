@@ -122,7 +122,7 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
                   uint32_t mbps,uint32_t fps) {
     Capture display;
     const uint32_t w=display.width(), h=display.height();
-    auto mode=std::to_string(w)+"x"+std::to_string(h)+" "+std::to_string(fps)+" fps";
+    auto mode=std::to_string(w)+"x"+std::to_string(h)+" target "+std::to_string(fps)+" fps";
     auto kind=fr::choose(w,h,fps,mbps);
     if (kind==fr::None) {
         std::string reason=mode+" does not fit "+std::to_string(mbps)+" Mbps or supported dimensions. Media stopped.";
@@ -156,7 +156,7 @@ void capture_loop(std::stop_token stop, SOCKET s, const sockaddr_in& local,const
     };
     try {
         audio=std::make_unique<Audio>();
-        status("Capturing "+mode+" / "+(channels()==8?"7.1":channels()==6?"5.1":"Stereo"));
+        status("Capturing "+mode+" / "+(channels()==8?"7.1":channels()==6?"5.1":"Stereo")+" 48 kHz");
     } catch (const std::runtime_error& e) { mute(e); }
     Timer timer;
     fr::Budget budget(mbps);

@@ -15,7 +15,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Configure MSVC x64
-        run: cmake -S . -B build -A x64
+        run: cmake -S . -B build -A x64 -DFR_BUILD_NUMBER=${{ github.run_number }}
       - name: Build standalone sender
         run: cmake --build build --config Release --parallel
       - name: Test packet bounds, budget and shader compilation
@@ -28,6 +28,10 @@ jobs:
           $deps = & $tool.FullName /dependents build\Release\FrameRelay.exe
           $deps
           if ($LASTEXITCODE -ne 0 -or $deps -match '(MSVCP|VCRUNTIME|CONCRT)[0-9].*\.dll') { throw 'Unexpected runtime dependency or import check failure' }
+          # AC-010. Check the label compiled into the shipped binary.
+          $binary = [System.IO.File]::ReadAllBytes((Resolve-Path 'build\Release\FrameRelay.exe').Path)
+          $label = [Text.Encoding]::Unicode.GetString($binary)
+          if (!$label.Contains("Build $env:GITHUB_RUN_NUMBER  ·  Protocol 3")) { throw 'Sender build label mismatch' }
           Get-FileHash build\Release\FrameRelay.exe
       - uses: actions/upload-artifact@v6
         if: github.event_name != 'pull_request'

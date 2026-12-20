@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include "../common/wire.hpp"
+#include "devices.hpp"
 
 #include <atomic>
 #include <cwchar>
@@ -16,10 +17,14 @@ void serve(std::stop_token, std::string local, std::string peer, uint32_t mbps, 
 int self_test();
 
 namespace {
-constexpr wchar_t title[] = L"FrameRelay";
+// AC-010. The label belongs to this running binary, even if the EXE on
+// disk was replaced. Keep the protocol label tied to the actual greeting.
+static_assert(std::string_view(fr::hello) == "FrameRelay/3\n");
+constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 3";
 constexpr wchar_t registry[] = L"Software\\FrameRelay";
 constexpr UINT tray_event = WM_APP + 1;
 constexpr UINT update_status = WM_APP + 2;
+constexpr UINT devices_ready = WM_APP + 3;
 constexpr int save_id = 101;
 constexpr int edit_id = 102;
 constexpr int quit_id = 103;
@@ -28,7 +33,10 @@ std::atomic<HWND> window;
 std::mutex status_lock;
 std::wstring current = L"Configure both endpoints to enable capture.";
 std::jthread worker;
-HWND local_edit, peer_edit, mbps_edit, fps_edit, details;
+HWND local_edit, peer_edit, mbps_edit, fps_edit, details, monitor_text, playback_text;
+std::wstring monitor_result, playback_result;
+std::jthread inspector;
+bool inspecting = false;
 UINT taskbar_created;
 NOTIFYICONDATAW icon{};
 
@@ -128,6 +136,8 @@ struct Settings {
     }
 };
 
+void settings(HWND hwnd);
+
 void refresh(HWND hwnd, DWORD action)
 {
     const auto text = message();
@@ -135,11 +145,40 @@ void refresh(HWND hwnd, DWORD action)
     const auto tip = std::wstring(title) + L" - " + text;
     wcsncpy_s(icon.szTip, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(action, &icon) && action == NIM_ADD)
-        ShowWindow(hwnd, SW_SHOW);
+        settings(hwnd);
+}
+
+// One snapshot per open, never a capture session or a polling loop.
+// The UI joins only after the worker has posted its completion message.
+void inspect_devices(HWND hwnd)
+{
+    if (inspecting) return;
+    inspecting = true;
+    SetWindowTextW(monitor_text, L"Reading display mode...");
+    SetWindowTextW(playback_text, L"Reading playback mix...");
+    try {
+        inspector = std::jthread([hwnd] {
+            try { monitor_result = display_info(); }
+            catch (...) { monitor_result = L"Display unavailable"; }
+            try { playback_result = audio_info(); }
+            catch (...) { playback_result = L"Audio unavailable"; }
+            if (window.load() == hwnd) PostMessageW(hwnd, devices_ready, 0, 0);
+        });
+    } catch (...) {
+        inspecting = false;
+        SetWindowTextW(monitor_text, L"Display unavailable");
+        SetWindowTextW(playback_text, L"Audio unavailable");
+    }
 }
 
 void settings(HWND hwnd)
 {
+    if (IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        inspect_devices(hwnd);
+        return;
+    }
     const auto saved = Settings::load();
     SetWindowTextW(local_edit, saved.local.c_str());
     SetWindowTextW(peer_edit, saved.peer.c_str());
@@ -148,6 +187,7 @@ void settings(HWND hwnd)
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd);
     SetFocus(local_edit);
+    inspect_devices(hwnd);
 }
 
 void start(const Settings& pair)
@@ -205,6 +245,7 @@ void menu(HWND hwnd)
     POINT pt{};
     GetCursorPos(&pt);
     HMENU popup = CreatePopupMenu();
+    AppendMenuW(popup, MF_DISABLED | MF_STRING, 0, title);
     AppendMenuW(popup, MF_DISABLED | MF_STRING, 0, message().c_str());
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(popup, MF_STRING, edit_id, L"Settings and status...");
@@ -225,21 +266,27 @@ bool controls(HWND hwnd)
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), 0);
         return child;
     };
+    add(L"BUTTON", L"Primary display", 16, 10, 492, 81, 0, BS_GROUPBOX);
+    monitor_text = add(L"STATIC", L"", 30, 31, 464, 54, 0, SS_NOPREFIX);
+    add(L"BUTTON", L"Default playback device  /  Windows mix", 16, 96, 492, 81, 0, BS_GROUPBOX);
+    playback_text = add(L"STATIC", L"", 30, 117, 464, 54, 0, SS_NOPREFIX);
+    add(L"BUTTON", L"Transmission", 16, 182, 492, 85, 0, BS_GROUPBOX);
+    details = add(L"STATIC", L"", 30, 203, 464, 58, 0, SS_NOPREFIX);
+    add(L"STATIC", L"This Windows PC (IPv4)", 16, 282, 236, 20);
+    add(L"STATIC", L"Allowed Mac (IPv4)", 272, 282, 236, 20);
+    local_edit = add(L"EDIT", L"", 16, 302, 236, 24, 201, WS_BORDER | WS_TABSTOP);
+    peer_edit = add(L"EDIT", L"", 272, 302, 236, 24, 202, WS_BORDER | WS_TABSTOP);
+    add(L"STATIC", L"Media limit (Mbps)", 16, 336, 236, 20);
+    add(L"STATIC", L"Target FPS", 272, 336, 236, 20);
+    mbps_edit = add(L"EDIT", L"", 16, 356, 236, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
+    fps_edit = add(L"EDIT", L"", 272, 356, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
     add(L"STATIC", L"Use only a trusted LAN. Screen and playback audio are sent unencrypted.",
-        16, 14, 392, 32);
-    add(L"STATIC", L"This Windows PC (IPv4)", 16, 54, 174, 20);
-    add(L"STATIC", L"Allowed Mac (IPv4)", 16, 108, 174, 20);
-    local_edit = add(L"EDIT", L"", 16, 74, 386, 24, 201, WS_BORDER | WS_TABSTOP);
-    peer_edit = add(L"EDIT", L"", 16, 128, 386, 24, 202, WS_BORDER | WS_TABSTOP);
-    add(L"STATIC", L"Media limit (Mbps)", 16, 162, 180, 20);
-    add(L"STATIC", L"Send FPS", 220, 162, 180, 20);
-    mbps_edit = add(L"EDIT", L"", 16, 182, 182, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
-    fps_edit = add(L"EDIT", L"", 220, 182, 182, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
-    details = add(L"STATIC", L"", 16, 219, 386, 75, 0, SS_NOPREFIX);
-    auto apply = add(L"BUTTON", L"Save and listen", 264, 300, 138, 30, save_id,
+        16, 395, 492, 32);
+    auto apply = add(L"BUTTON", L"Save and listen", 370, 431, 138, 30, save_id,
                      WS_TABSTOP | BS_DEFPUSHBUTTON);
-    add(L"BUTTON", L"Exit", 16, 300, 82, 30, quit_id, WS_TABSTOP);
-    return local_edit && peer_edit && mbps_edit && fps_edit && details && apply;
+    add(L"BUTTON", L"Exit", 16, 431, 82, 30, quit_id, WS_TABSTOP);
+    return local_edit && peer_edit && mbps_edit && fps_edit && details && apply &&
+           monitor_text && playback_text;
 }
 
 LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -265,6 +312,14 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             menu(hwnd);
         else if (lp == WM_LBUTTONUP)
             settings(hwnd);
+        return 0;
+    case devices_ready:
+        if (inspecting && inspector.joinable()) {
+            inspector.join();
+            inspecting = false;
+            SetWindowTextW(monitor_text, monitor_result.c_str());
+            SetWindowTextW(playback_text, playback_result.c_str());
+        }
         return 0;
     case update_status:
         refresh(hwnd, NIM_MODIFY);
@@ -309,6 +364,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
             !Settings::decode(L"local peer 8000").local.empty() ||
             !Settings::decode(L"local peer 8000 60fps").local.empty())
             return 2;
+        try { check_device_labels(); }
+        catch (...) { return 3; }
         return self_test();
     }
 
@@ -333,7 +390,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (!RegisterClassW(&wc))
         return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_SYSMENU | WS_CAPTION;
-    RECT box{0, 0, 420, 348};
+    RECT box{0, 0, 524, 478};
     AdjustWindowRect(&box, style, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT,
                                 CW_USEDEFAULT, box.right-box.left, box.bottom-box.top,
@@ -366,6 +423,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         worker.request_stop();
         worker.join();
     }
+    if (inspector.joinable()) inspector.join();
     WSACleanup();
     CloseHandle(singleton);
     return 0;
