@@ -1,7 +1,51 @@
+#include "../common/media_stats.hpp"
+#include "../common/handshake.hpp"
 #include "../common/packed.hpp"
 #include <iostream>
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed at line " << __LINE__ << ": " #x "\n"; return 1; } } while(false)
 int main() {
+    // AC-012 media rates and sequence gaps
+    fr::MediaStats s;
+    CHECK(!s.ready);
+    CHECK(!s.publish(0));                       // invalid window
+    s.add(true, 100, 125000);                   // first video: no misses
+    s.add(true, 101, 125000);
+    s.add(true, 104, 125000);                   // gap: 102, 103 missed
+    s.add(true, 104, 125000);                   // repeat ignored
+    s.add(true, 102, 125000);                   // out of order ignored
+    s.add(false, 9000, 125000);                 // audio: bytes only, no gap check
+    CHECK(s.skipped == 2);
+    CHECK(s.publish(1'000'000'000));
+    CHECK(s.ready);
+    CHECK(s.fps == 5.0);
+    CHECK(s.mbps == 6.0);                       // 750000 B * 8 / 1 s / 1e6
+    CHECK(s.publish(500'000'000));              // idle window still publishes
+    CHECK(s.fps == 0.0);
+    CHECK(s.mbps == 0.0);
+    CHECK(s.skipped == 2);                      // cumulative, kept across windows
+    s.reset();
+    CHECK(!s.ready);
+    CHECK(s.skipped == 0);
+    s.add(true, 7, 10);                         // first video after reset: no misses
+    CHECK(s.skipped == 0);
+    // AC-013. Only exact greetings and padded identities are supported.
+    CHECK(fr::protocol("FrameRelay/3\n")==3 && fr::protocol("FrameRelay/4\n")==4);
+    CHECK(!fr::protocol("FrameRelay/5\n") && !fr::protocol("FrameRelay/4\r\n"));
+    std::string_view version,build;
+    auto msg=fr::identity("0.1.1","5");
+    CHECK(fr::parse_identity(msg,version,build) && version=="0.1.1" && build=="5");
+    msg[47]=1;
+    CHECK(!fr::parse_identity(msg,version,build));
+    msg=fr::identity("1.20.3","local");
+    CHECK(fr::parse_identity(msg,version,build));
+    msg[0]='?';
+    CHECK(!fr::parse_identity(msg,version,build));
+    for(auto vstr : {"","a.b.c","1..3","1.2","0.1.1.1","<b>","123456789123456789.1.2"}) {
+        msg=fr::identity(vstr,"5"); CHECK(!fr::parse_identity(msg,version,build));
+    }
+    for(auto bstr : {"0","","<tag>","12345678912345678912"}) {
+        msg=fr::identity("1.2.3",bstr); CHECK(!fr::parse_identity(msg,version,build));
+    }
     // AC-002 Reject wildcard, broadcast and public endpoints.
     CHECK(fr::private_ip(0x0a000001) && fr::private_ip(0xac1ffffe) && fr::private_ip(0xc0a80002));
     CHECK(!fr::private_ip(0) && !fr::private_ip(0xffffffff) && !fr::private_ip(0xac200001));

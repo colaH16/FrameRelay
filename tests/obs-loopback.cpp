@@ -1,6 +1,6 @@
 // AC-001..003, AC-006, AC-009. Exercise the actual plugin, libobs conversion and audio mixer.
 // Headless, loopback only. Never writes an OBS profile.
-#include "../common/wire.hpp"
+#include "../common/handshake.hpp"
 #include <obs.h>
 #include <util/platform.h>
 #include <arpa/inet.h>
@@ -89,6 +89,7 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false) {
     std::vector<float> tones(800*channels);
     for(unsigned i=0;i<channels;i++)for(int j=0;j<800;j++)
         tones[j*channels+i]=silent ? 0 : .02*(i+1)*sin(2*M_PI*(120+60*i)*j/48000.);
+    const bool gap = getenv("FR_ERRORS") && !silent;
     uint64_t start=os_gettime_ns();
     for(unsigned k=0;k<frames;k++){
         uint64_t stamp=start+uint64_t(k)*1000000000/60;
@@ -96,7 +97,7 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false) {
         frame[720*fr::stride(width)/4]=512|((128+(hdr?2:4)*k)<<10)|(512<<20);
         auto kind=packed?fr::Packed:fr::Video;
         if(packed) set(compact.data()+360*((width+15)/16)*60,0,128+(hdr?2:4)*k);
-        fr::Header v{fr::signature,kind,fr::bytes(kind,width,height),width,height,1,stamp,k,60,fr::profile(hdr,channels)};
+        fr::Header v{fr::signature,kind,fr::bytes(kind,width,height),width,height,1,stamp,k+(gap && k>=5 ? 2u : 0u),60,fr::profile(hdr,channels)};
         fr::Header a{fr::signature,fr::Audio,800*channels*4,0,0,800,stamp,k,0,v.profile};
         write_all(fd,&v,sizeof v); write_all(fd,packed?compact.data():static_cast<void*>(frame.data()),v.size);
         if(channels){ write_all(fd,&a,sizeof a); write_all(fd,tones.data(),a.size); }
@@ -136,8 +137,23 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
     uint64_t start=os_gettime_ns();
     for(int i=0;i<18200;i++){
         os_sleepto_ns(start+i*10000000ULL);
-        if(i==30 && !identity(src))return false;
-        if(cancel && i==50 && !click(src))return false;
+        if(i==30) {
+            auto *props=obs_source_properties(src);
+            auto *rate=obs_properties_get(props,"media_stats");
+            bool paused=rate && std::string(obs_property_description(rate))=="Media statistics unavailable";
+            obs_properties_destroy(props);
+            if(!paused || !identity(src))return false;
+        }
+        if(cancel && i==50) {
+            auto *editing=obs_source_properties(src);
+            auto *draft=obs_source_get_settings(src);
+            obs_data_set_string(draft,"local","127.");
+            obs_property_modified(obs_properties_get(editing,"local"),draft);
+            obs_data_release(draft);
+            bool cancelled=obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
+            obs_properties_destroy(editing);
+            if(!cancelled)return false;
+        }
         if(send(fd,data.data(),data.size(),0)<=0)break;
     }
     usleep(100000);
@@ -147,6 +163,34 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
     std::printf("Speed result: %s\n",msg.c_str());
     obs_properties_destroy(props);
     return cancel ? msg=="Incomplete. Test cancelled." : msg.starts_with("Complete (180/180 s)");
+}
+// AC-012/013. Emulate a legacy sender, a fragmented v4 identity and bad peers.
+static bool greeting(int fd,const char *expected) {
+    char request[sizeof(fr::hello)-1];
+    return recv(fd,request,sizeof request,MSG_WAITALL)==sizeof request &&
+           !memcmp(request,expected,sizeof request);
+}
+static int connect_client(int srv) {
+    int fd=accept(srv,nullptr,nullptr);
+    if(fd<0 || !greeting(fd,fr::hello4))return -1;
+    if(getenv("FR_LEGACY")) {
+        if(getenv("FR_RST")){
+            linger reset{1,0};
+            setsockopt(fd,SOL_SOCKET,SO_LINGER,&reset,sizeof reset);
+        }
+        close(fd);
+        fd=accept(srv,nullptr,nullptr);
+        return fd>=0 && greeting(fd,fr::hello) ? fd : -1;
+    }
+    auto id=fr::identity("0.1.1","5");
+    write_all(fd,id.data(),5);
+    usleep(10000);
+    write_all(fd,id.data()+5,id.size()-5);
+    return fd;
+}
+static std::string prop(obs_properties_t *props,const char *name) {
+    auto *item=obs_properties_get(props,name);
+    return item ? obs_property_description(item) : "";
 }
 int main(int argc,char **argv) {
     if(argc!=4)return 2;
@@ -184,41 +228,119 @@ int main(int argc,char **argv) {
     pollfd waiting{srv,POLLIN,0};
     if(poll(&waiting,1,200)!=0)return 9;
     obs_set_output_source(0,obs_scene_get_source(scene));
-    int fd=accept(srv,nullptr,nullptr);
-    char request[sizeof(fr::hello)-1];
-    if(recv(fd,request,sizeof request,MSG_WAITALL)!=sizeof request ||
-       memcmp(request,fr::hello,sizeof request))return 10;
+    bool errors=getenv("FR_ERRORS")!=nullptr;
+    if(errors) {
+        for (int fault=0;fault<3;fault++) {
+            int bad_fd=accept(srv,nullptr,nullptr);
+            if(bad_fd<0 || !greeting(bad_fd,fr::hello4))return 16;
+            auto bad_id=fr::identity("1.2.3","7");
+            bad_id[0]='?';
+            if(fault==2) {
+                // The client must time out even if no bytes arrive.
+                pollfd dropped{bad_fd,POLLIN,0};
+                if(poll(&dropped,1,6500)<=0)return 17;
+            } else write_all(bad_fd,bad_id.data(),fault==0?5:bad_id.size());
+            close(bad_fd);
+            usleep(180000);
+            auto *props=obs_source_properties(src);
+            auto diagnostic=prop(props,"diagnostics");
+            std::printf("Fault: %s\n",diagnostic.c_str());
+            if(diagnostic.find(fault==2?"timed out":"Invalid or incomplete")==std::string::npos ||
+               prop(props,"sender_version")!="Windows not connected")return 18;
+            obs_properties_destroy(props);
+        }
+    }
+    int fd=connect_client(srv);
+    if(fd<0)return 10;
+    if(errors){
+        inject(fd,packed,10,true);
+        usleep(100000);
+        close(fd);
+        fd=connect_client(srv);
+        if(fd<0)return 19;
+    }
     if(speed || cancel) {
         inject(fd,packed,15,true); // Peaks must come from the resumed stream.
         usleep(100000);
         if(!benchmark(src,fd,cancel))return 12;
         close(fd);
         if(poll(&waiting,1,4000)<=0)return 13;
-        fd=accept(srv,nullptr,nullptr);
-        if(recv(fd,request,sizeof request,MSG_WAITALL)!=sizeof request ||
-            memcmp(request,fr::hello,sizeof request))return 14;
+        fd=connect_client(srv);
+        if(fd<0)return 14;
     }
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
     good = visible = 0;
     inject(fd,packed,count);
     usleep(350000);
+    if(cancel) {
+        // Rebuild after Cancel with a still-uncommitted address and a live
+        // connection. Even a stale Start click must not hit the old address.
+        auto *rebuilt=obs_source_properties(src);
+        auto *button=obs_properties_get(rebuilt,"speed");
+        if(!button || obs_property_button_clicked(button,src))return 20;
+        auto *draft=obs_source_get_settings(src);
+        obs_data_set_string(draft,"local","127.0.0.1");
+        obs_property_modified(obs_properties_get(rebuilt,"local"),draft);
+        obs_data_release(draft);
+        obs_properties_destroy(rebuilt);
+    }
     auto *props=obs_source_properties(src);
     auto *status=obs_properties_get(props,"status");
     auto *speed_button=obs_properties_get(props,"speed");
     std::string msg=status?obs_property_description(status):"";
     bool controls=identity(src) && speed_button && obs_property_enabled(speed_button);
+    auto rates=prop(props,"media_stats");
+    auto sender=prop(props,"sender_version");
+    auto diag=prop(props,"diagnostics");
+    std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
+    controls &= sender==(getenv("FR_LEGACY") ? "Windows version unavailable · Protocol 3" :
+                          "Windows 0.1.1 · Build 5 · Protocol 4");
+    double hz=0,mbps=0;
+    unsigned long long gaps=999;
+    controls &= sscanf(rates.c_str(),"Target 60 fps · Received %lf fps · Media %lf Mbps · Skipped video ticks %llu",
+                       &hz,&mbps,&gaps)==3 && hz>0 && mbps>0 && gaps==(errors?2u:0u);
+    controls &= diag.starts_with(speed||cancel||errors ? "Reconnects 1 " : "Reconnects 0 ");
+    controls &= diag.find(errors?"Connection lost":"Last error: none")!=std::string::npos;
     controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
     controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
     if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;
     if (hdr && mismatch) controls &= msg.find("color space")!=std::string::npos;
     std::printf("Status: %s\n",msg.c_str());
     obs_properties_destroy(props);
+    if(errors) {
+        // An edited IP must not cause the statistics refresh to rebuild
+        // the dialog. The underlying rates must still decay during a stall.
+        auto *editing=obs_source_properties(src);
+        auto *draft=obs_data_create();
+        obs_data_set_string(draft,"local","127.0.0.1");
+        obs_data_set_string(draft,"sender","127.");
+        controls &= !obs_property_modified(obs_properties_get(editing,"sender"),draft);
+        obs_data_release(draft);
+        // Even a stale Start button must not send a test request to the old IP.
+        controls &= !obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
+        std::atomic_uint updates{0};
+        auto count_updates=+[](void *opaque,calldata_t *) { ++*static_cast<std::atomic_uint *>(opaque); };
+        auto *signals=obs_source_get_signal_handler(src);
+        signal_handler_connect(signals,"update_properties",count_updates,&updates);
+        usleep(2100000);
+        controls &= updates.load()==0;
+        obs_properties_destroy(editing);
+        usleep(200000);
+        controls &= updates.load()>0;
+        signal_handler_disconnect(signals,"update_properties",count_updates,&updates);
+        auto *idle=obs_source_properties(src);
+        auto stalled=prop(idle,"media_stats");
+        std::printf("Stalled: %s\n",stalled.c_str());
+        controls &= stalled.find("Received 0.0 fps · Media 0.00 Mbps · Skipped video ticks 2")!=std::string::npos;
+        obs_properties_destroy(idle);
+    }
     obs_remove_raw_video_callback(video,nullptr);
     obs_remove_raw_audio_callback(0,audio,nullptr);
     obs_set_output_source(0,nullptr);
     pollfd pending{fd,POLLIN,0};
-    bool closed=poll(&pending,1,1500)>0 && recv(fd,request,1,0)==0;
+    char extra{};
+    bool closed=poll(&pending,1,1500)>0 && recv(fd,&extra,1,0)==0;
     close(fd);close(srv);
     obs_sceneitem_remove(item);
     obs_scene_release(scene);

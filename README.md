@@ -15,7 +15,7 @@ Use only a trusted, isolated LAN. The stream includes the whole primary desktop 
 ## Try a build
 
 1. In **Actions → Windows sender**, download a successful run's Windows x64 artifact. Extract the EXE and launch it. Set **This Windows PC**, **Allowed Mac**, **Media limit (Mbps)** and **Target FPS**, then click **Save and listen**. The tray icon opens settings and status. To start at sign-in, place the EXE or its shortcut in the folder opened by `shell:startup`. Settings are saved for the current Windows account.
-2. With OBS closed, place the locally built `FrameRelay.plugin` in `~/Library/Application Support/obs-studio/plugins/`. Test bundles are ad-hoc signed and not notarized. Use a local build if macOS blocks a downloaded bundle.
+2. With OBS closed, place the locally built `FrameRelay.plugin` in `~/Library/Application Support/obs-studio/plugins/`. Local builds are ad-hoc signed. Check the release notes for the signature of distributed builds. Use a local build if macOS blocks a downloaded bundle.
 3. In OBS, add a **FrameRelay** source. Fill in the local Mac and Windows sender addresses. Put the source on the active program scene. A hidden source or a properties preview alone should not start capture. Check source properties for errors. The source reports incoming color and audio independently. Differences from OBS output settings trigger a warning without blocking the connection. OBS may convert color or remix audio. FrameRelay never changes your OBS settings.
 4. Play known material and a channel identification signal for the selected speaker layout. Verify the channel meters and a short local recording. Hiding the source should release desktop capture on Windows. DXGI may omit the hardware mouse pointer. The sender transmits static desktops at the stream cadence by repeating the most recent image.
 
@@ -27,11 +27,20 @@ Left-click the Windows tray icon to see the running version, build and wire prot
 
 Opening the window reads the primary display mode and the default playback mix once, even while waiting for OBS. This does not start capture. The **Transmission** section reports the active mode or a reason the sender is waiting. Display refresh rate (Hz) and target send rate (FPS) are separate. A device read failure leaves the sender and settings available. Click the tray icon again to refresh.
 
-The FrameRelay source properties in OBS show the version and build of the loaded Mac plugin, including while disconnected or running a speed test. Restart OBS after replacing a plugin. Build 4 keeps protocol 3 and works with build 3 on the other computer.
+The FrameRelay source properties in OBS show the version and build of the loaded Mac plugin, including while disconnected or running a speed test. Restart OBS after replacing a plugin. Build 5 (0.1.1) uses the same app build number on both platforms. The Actions run number identifies a CI job separately.
+
+## Connection diagnostics
+
+In the FrameRelay source properties, check the Windows version, receiver version and connection status. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. If an older sender closes the connection before replying, the receiver tries protocol 3 once on a new connection. **Windows version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
+
+- **Target** is the configured send rate. **Received** counts complete incoming video frames per elapsed second, including repeated images. Measure the game's FPS and OBS rendering separately.
+- **Media** is the combined video and audio receive rate in decimal Mbps, including media headers. It excludes connection setup, speed tests and network overhead. Arrival bursts can cross the sender's accounting windows.
+- **Skipped video ticks** counts gaps in the sender's video sequence during this connection. A gap can occur if a send deadline is missed. It cannot establish TCP packet loss.
+- Rates refresh about once per second. While an address edit is pending, the panel holds its text to protect your cursor. Counters continue in the background. Apply or discard edits before starting a speed test. An active test can still be cancelled. Media counters reset on disconnect, blocked media and speed tests. **Reconnects** counts successful returns after the first connection, including after a test. The latest connection error remains visible after recovery. Changing the endpoint pair resets both diagnostics.
 
 ## Stream settings and speed test
 
-Use matching sender and receiver builds (protocol version 3, starting with build 3). Windows keeps the primary display resolution and never changes its refresh rate. Choose 1–240 FPS and 1–100000 Mbps. The defaults are 60 FPS and 8000 Mbps. When a session starts, the sender tries 10-bit 4:2:2 (v210), then tightly packed 10-bit 4:2:0. If neither fits, the app reports the reason and stops media. The connection remains available for a speed test.
+Builds 4 and 5 can be updated in either order. Windows keeps the primary display resolution and never changes its refresh rate. Choose 1–240 FPS and 1–100000 Mbps. The defaults are 60 FPS and 8000 Mbps. When a session starts, the sender tries 10-bit 4:2:2 (v210), then tightly packed 10-bit 4:2:0. If neither fits, the app reports the reason and stops media. The connection remains available for a speed test.
 
 | Native resolution at 60 FPS | v210 video | Packed 4:2:0 video | Default selection |
 | --- | ---: | ---: | --- |
@@ -66,6 +75,8 @@ The loopback test uses TCP 52110 on localhost, creates its own libobs context an
 Set `FR_PACKED=1` before the loopback command to test packed 4:2:0. Add `FR_SPEED=1` for a 180-second throttled synthetic stream, or `FR_CANCEL=1` to exercise cancellation and reconnection. These runs do not measure LAN capacity.
 
 For the video and audio matrix, run the loopback script with `FR_CHANNELS=2`, `6`, `8` or `0` (no audio), with and without `FR_SDR=1`. Use `FR_OBS71=1 FR_CHANNELS=2` for stereo into a 7.1 profile. Use `FR_MISMATCH=1` for HDR and 7.1 into SDR stereo. The latter checks continued output and a warning, without asserting a particular tone map or downmix.
+
+Set `FR_LEGACY=1` for a protocol 3 sender and optionally `FR_RST=1` for a reset instead of an orderly close. Run `FR_ERRORS=1` separately to test a partial or malformed identity, a timeout and a successful reconnect. These cases use local synthetic media.
 
 ## Credits
 

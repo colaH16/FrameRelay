@@ -1,6 +1,7 @@
 // FrameRelay adapts xObsBeam's asynchronous media input model.
 // Copyright (c) 2023-2024 YorVeX. See LICENSE-Beam.
-#include "../common/wire.hpp"
+#include "../common/handshake.hpp"
+#include "../common/media_stats.hpp"
 #include "../common/packed.hpp"
 #include <obs-module.h>
 
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -22,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 OBS_DECLARE_MODULE()
@@ -66,35 +69,68 @@ unsigned interface_for(Endpoint ep)
     return 0;
 }
 
-bool dial(int fd, Endpoint ep, unsigned index)
+const char *dial(int fd, Endpoint ep, unsigned index)
 {
     int one = 1;
-    // The sender may need three seconds to diagnose a missing first frame.
     timeval timeout{5, 0};
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) ||
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) ||
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout))
-        return false;
+        return "Could not configure the dedicated socket.";
 
     sockaddr_in addr{};
     addr.sin_len = sizeof addr;
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(ep.local);
-    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr)) return false;
+    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr))
+        return "Could not bind the local address.";
     addr.sin_addr.s_addr = htonl(ep.sender);
     addr.sin_port = htons(fr::port);
-    if (fcntl(fd, F_SETFL, O_NONBLOCK)) return false;
+    if (fcntl(fd, F_SETFL, O_NONBLOCK)) return "Could not configure the socket.";
     if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr)) {
-        if (errno != EINPROGRESS) return false;
-        pollfd pfd{fd, POLLOUT, 0};
-        int error = 0;
-        socklen_t len = sizeof error;
-        if (poll(&pfd, 1, 1000) != 1 ||
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) || error)
-            return false;
+        int error = errno;
+        if (error == EINPROGRESS) {
+            pollfd pfd{fd, POLLOUT, 0};
+            socklen_t len = sizeof error;
+            int ready = poll(&pfd, 1, 1000);
+            if (!ready) return "Connection timed out. Check the sender address and LAN.";
+            if (ready < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len))
+                return "Connection interrupted.";
+        }
+        if (error == ECONNREFUSED) return "Connection refused. Check Save and listen on Windows.";
+        if (error == EHOSTUNREACH || error == ENETUNREACH) return "Sender unreachable on this interface.";
+        if (error) return "Connection failed. Check the sender and network.";
     }
-    return fcntl(fd, F_SETFL, 0) == 0;
+    return fcntl(fd, F_SETFL, 0) == 0 ? nullptr : "Could not restore blocking reads.";
+}
+
+// AC-013. A v3 sender closes the socket on an unfamiliar greeting. Never
+// interpret a partial identity, malformed response or timeout as legacy.
+enum class Reply { Complete, Legacy, Invalid, Timeout };
+Reply identify(int fd, std::string &label)
+{
+    fr::Identity msg{};
+    size_t used = 0;
+    auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (used < msg.size()) {
+        auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= 0s) return Reply::Timeout;
+        pollfd wait{fd, POLLIN, 0};
+        int rc = poll(&wait, 1, int(std::chrono::ceil<std::chrono::milliseconds>(left).count()));
+        if (!rc) return Reply::Timeout;
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc < 0) return Reply::Invalid;
+        auto n = recv(fd, msg.data()+used, msg.size()-used, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (!used && (!n || (n < 0 && errno == ECONNRESET))) return Reply::Legacy;
+        if (n <= 0) return Reply::Invalid;
+        used += size_t(n);
+    }
+    std::string_view version, build;
+    if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
+    label = "Windows " + std::string(version) + " · Build " + std::string(build) + " · Protocol 4";
+    return Reply::Complete;
 }
 
 bool read_all(int fd, void *buffer, size_t bytes)
@@ -183,19 +219,57 @@ struct SpeedStats {
     }
 };
 
+// OBS recreates every widget on update_properties. Pause that signal while
+// an address edit is pending, without pausing counters or using draft IPs.
+// Properties can outlive the source, so the guard owns no Receiver pointer.
+struct EditGuard {
+    std::shared_ptr<std::atomic_uint> count;
+    std::string local, sender;
+    bool dirty = false;
+    ~EditGuard() { if (dirty) --*count; }
+
+    static bool changed(void *data, obs_properties_t *, obs_property_t *, obs_data_t *settings)
+    {
+        auto &edit = *static_cast<EditGuard *>(data);
+        const auto *local = obs_data_get_string(settings, "local");
+        const auto *sender = obs_data_get_string(settings, "sender");
+        const bool pending = edit.local != local || edit.sender != sender;
+        if (pending != edit.dirty) {
+            if (pending) ++*edit.count;
+            else --*edit.count;
+            edit.dirty = pending;
+        }
+        return false;
+    }
+};
+
 class Receiver {
     obs_source_t *source;
     std::mutex lock;
     std::condition_variable changed;
     Endpoint ep;
+    std::string applied_local, applied_sender;
     bool shown = false, active = false, exiting = false, refresh = false;
     Output output;
     uint32_t input_profile = 0;
     std::string status;
-    enum class Phase { Offline, Receiving, Blocked, Requested, Running };
+    enum class Phase { Offline, Receiving, Blocked, Requested, Running, Finished };
     Phase phase = Phase::Offline;
     using Clock = std::chrono::steady_clock;
-    Clock::time_point requested{};
+    Clock::time_point requested{}, window{};
+    fr::MediaStats media;
+    std::string sender_label, last_error;
+    const std::shared_ptr<std::atomic_uint> edits = std::make_shared<std::atomic_uint>(0);
+    uint64_t reconnects = 0;
+    bool connected_once = false;
+    uint32_t target_fps = 0;
+
+    void clear_media_locked()
+    {
+        media.reset();
+        window = {};
+        target_fps = 0;
+    }
     std::string speed_result = "No speed test yet.";
     uint64_t generation = 0;
     int socket_fd = -1;
@@ -215,6 +289,8 @@ class Receiver {
     {
         if (testing_locked()) speed_result = "Incomplete. Test interrupted.";
         phase = Phase::Offline;
+        clear_media_locked();
+        sender_label.clear();
         refresh = true;
     }
 
@@ -270,7 +346,7 @@ class Receiver {
                 speed_result = stats.summary();
                 refresh = true;
                 if (stats.elapsed == stats.duration) {
-                    phase = Phase::Offline;
+                    phase = Phase::Finished;
                     blog(LOG_INFO, "[FrameRelay] %s", speed_result.c_str());
                     return "Speed test complete. Reconnecting.";
                 }
@@ -296,9 +372,11 @@ class Receiver {
         std::vector<uint16_t> p010;
         uint32_t fps = 0;
         uint32_t last_profile = UINT32_MAX;
+        bool first = true;
         for (;;) {
             fr::Header header{};
-            if (!read_all(fd, &header, sizeof header)) return "Connection lost. Retrying.";
+            if (!read_all(fd, &header, sizeof header))
+                return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
             if (!fr::valid(header)) return "Invalid media header. Connection closed.";
             if (header.type == fr::Speed) return measure(fd, session);
             if (data.size() < header.size) data.resize(header.size);
@@ -306,6 +384,19 @@ class Receiver {
             {
                 std::lock_guard guard(lock);
                 if (generation != session) return {};
+                if (first) {
+                    first = false;
+                    if (header.type != fr::Error) {
+                        if (connected_once) ++reconnects;
+                        connected_once = true;
+                    }
+                }
+                if (!testing_locked() && header.type != fr::Error && header.type != fr::Blocked) {
+                    if (window == Clock::time_point{}) window = Clock::now();
+                    const bool video_packet = header.type == fr::Video || header.type == fr::Packed;
+                    if (video_packet) target_fps = header.fps;
+                    media.add(video_packet, header.sequence, sizeof header + header.size);
+                }
                 if (phase == Phase::Requested && Clock::now() - requested > 5s)
                     return "Speed test not acknowledged. Reconnecting.";
             }
@@ -323,6 +414,7 @@ class Receiver {
                 std::lock_guard guard(lock);
                 if (generation != session) return {};
                 if (!testing_locked()) {
+                    clear_media_locked();
                     phase = Phase::Blocked;
                     report_locked("Connected. Media blocked: " + code);
                 }
@@ -358,7 +450,7 @@ class Receiver {
                     std::string message = "Receiving ";
                     if (fps) {
                         message += std::to_string(video.width) + "x" + std::to_string(video.height) +
-                            " " + std::to_string(fps) + " fps ";
+                            " target " + std::to_string(fps) + " fps ";
                         message += video.format == VIDEO_FORMAT_P010 ? "4:2:0 (P010) " : "4:2:2 (v210) ";
                     }
                     message += hdr ? "10-bit HDR PQ, " : "10-bit SDR Rec.709, ";
@@ -396,6 +488,43 @@ class Receiver {
         }
     }
 
+    // Called without the state lock. Only the worker owns and closes fd.
+    std::string start_session(int fd, Endpoint target, uint64_t session, bool legacy, bool &fallback)
+    {
+        if (fd < 0) return "Socket creation failed.";
+        const auto index = interface_for(target);
+        if (!index) return "Check local interface and sender subnet.";
+        if (auto error = dial(fd, target, index)) return error;
+        {
+            std::lock_guard guard(lock);
+            if (session != generation) return {};
+        }
+
+        constexpr size_t length = sizeof(fr::hello)-1;
+        if (send(fd, legacy ? fr::hello : fr::hello4, length, 0) != length)
+            return "Could not send the protocol greeting.";
+
+        std::string label = "Windows version unavailable · Protocol 3";
+        if (!legacy) {
+            switch (identify(fd, label)) {
+            case Reply::Legacy:
+                fallback = true;
+                return {};
+            case Reply::Timeout: return "Sender version timed out.";
+            case Reply::Invalid: return "Invalid or incomplete sender version.";
+            case Reply::Complete: break;
+            }
+        }
+        {
+            std::lock_guard guard(lock);
+            if (session != generation) return {};
+            sender_label = std::move(label);
+            status.clear();
+            refresh = true;
+        }
+        return receive(fd, session);
+    }
+
     void run()
     {
         std::unique_lock guard(lock);
@@ -404,31 +533,30 @@ class Receiver {
             if (exiting) return;
             const auto session = generation;
             const auto target = ep;
-            const int fd = socket_fd = socket(AF_INET, SOCK_STREAM, 0);
-            guard.unlock();
-            unsigned index = interface_for(target);
-            std::string result = index ? "Connection failed. Retrying." : "Check local interface and sender subnet.";
-            if (fd >= 0 && index && dial(fd, target, index)) {
-                guard.lock();
-                bool current = generation == session;
+            std::string result;
+            bool legacy = false;
+            for (;;) {
+                const int fd = socket_fd = socket(AF_INET, SOCK_STREAM, 0);
                 guard.unlock();
-                constexpr size_t length = sizeof(fr::hello) - 1;
-                if (current && send(fd, fr::hello, length, 0) == length) {
-                    try {
-                        result = receive(fd, session);
-                    } catch (const std::bad_alloc &) {
-                        result = "Insufficient memory for media.";
-                    }
+                bool fallback = false;
+                try {
+                    result = start_session(fd, target, session, legacy, fallback);
+                } catch (const std::bad_alloc &) {
+                    result = "Insufficient memory for media.";
                 }
+                guard.lock();
+                socket_fd = -1;
+                if (fd >= 0) close(fd);
+                if (!fallback || legacy || session != generation) break;
+                legacy = true;
             }
-            guard.lock();
-            socket_fd = -1;
+            const bool completed = phase == Phase::Finished;
             disconnected_locked();
-            if (fd >= 0) close(fd);
             guard.unlock();
             obs_source_output_video(source, nullptr);
             guard.lock();
             if (generation == session) {
+                if (!completed) last_error = result;
                 report_locked(result);
                 changed.wait_for(guard, 1s, [&] { return generation != session; });
             }
@@ -450,11 +578,19 @@ public:
 
     void update(obs_data_t *settings)
     {
-        Endpoint next{address(obs_data_get_string(settings, "local")),
-                      address(obs_data_get_string(settings, "sender"))};
+        std::string local = obs_data_get_string(settings, "local");
+        std::string sender = obs_data_get_string(settings, "sender");
+        Endpoint next{address(local.c_str()), address(sender.c_str())};
         std::lock_guard guard(lock);
+        // A deferred dialog may already have written drafts into the source
+        // settings when OBS rebuilds it. Only update() commits the addresses.
+        applied_local = std::move(local);
+        applied_sender = std::move(sender);
         if (ep != next) {
             ep = next;
+            connected_once = false;
+            reconnects = 0;
+            last_error.clear();
             reset_locked();
             speed_result = "No speed test yet.";
         }
@@ -477,6 +613,18 @@ public:
         reset_locked();
     }
 
+    void watch_edits(obs_properties_t *props, obs_property_t *local, obs_property_t *sender)
+    {
+        EditGuard *edit;
+        {
+            std::lock_guard guard(lock);
+            edit = new EditGuard{edits, applied_local, applied_sender};
+        }
+        obs_properties_set_param(props, edit, [](void *ptr) { delete static_cast<EditGuard *>(ptr); });
+        obs_property_set_modified_callback2(local, EditGuard::changed, edit);
+        obs_property_set_modified_callback2(sender, EditGuard::changed, edit);
+    }
+
     void tick()
     {
         {
@@ -487,7 +635,16 @@ public:
                     refresh = true;
                 }
             }
-            if (!refresh) return;
+            // AC-012. Tick also publishes zero rates on a stalled socket.
+            if (phase == Phase::Receiving && window != Clock::time_point{}) {
+                auto now = Clock::now();
+                if (now-window >= 1s) {
+                    media.publish(std::chrono::duration_cast<std::chrono::nanoseconds>(now-window).count());
+                    window = now;
+                    refresh = true;
+                }
+            }
+            if (!refresh || edits->load()) return;
             refresh = false;
         }
         obs_source_update_properties(source);
@@ -502,13 +659,15 @@ public:
             speed_result = "Incomplete. Test cancelled.";
             return true;
         }
-        if (!speed_available_locked() || socket_fd < 0) return false;
+        if (edits->load() || !speed_available_locked() || socket_fd < 0) return false;
         // One byte on the existing stream. Never block the OBS UI on I/O.
         if (send(socket_fd, "B", 1, MSG_DONTWAIT) != 1) {
             reset_locked();
+            last_error = "Could not request speed test.";
             speed_result = "Incomplete. Could not request speed test.";
             return false;
         }
+        clear_media_locked();
         phase = Phase::Requested;
         requested = Clock::now();
         speed_result = "Waiting for sender to pause media.";
@@ -523,12 +682,29 @@ public:
         bool testing = false;
         bool can_start = false;
         bool warning = false;
+        std::string sender = "Windows not connected";
+        std::string rates = "Media statistics unavailable";
+        std::string diagnostics = "Reconnects 0 · Last error: none";
     };
 
     Display display()
     {
         std::lock_guard guard(lock);
         Display out{status, speed_result, phase == Phase::Receiving, testing_locked(), speed_available_locked()};
+        if (!sender_label.empty()) out.sender = sender_label;
+        out.diagnostics = "Reconnects " + std::to_string(reconnects) +
+            " · Last error: " + (last_error.empty() ? "none" : last_error);
+        if (out.receiving) {
+            out.rates = "Measuring media…";
+            if (media.ready) {
+                char line[192];
+                std::snprintf(line, sizeof line,
+                    "Target %u fps · Received %.1f fps · Media %.2f Mbps · Skipped video ticks %llu",
+                    target_fps, media.fps, media.mbps, static_cast<unsigned long long>(media.skipped));
+                out.rates = line;
+            }
+        }
+        if (edits->load()) out.can_start = false;
         if (!ep.valid()) out.message = "Enter the two private IPv4 addresses on the dedicated network.";
         else if (!shown || !active) out.message = "Inactive. Connection stopped.";
         else if (status.empty()) out.message = "Connecting";
@@ -555,13 +731,20 @@ obs_properties_t *properties(void *context)
     auto *props = obs_properties_create();
     // Avoid connecting to an unintended, partially typed IPv4 address.
     obs_properties_set_flags(props, OBS_PROPERTIES_DEFER_UPDATE);
-    obs_properties_add_text(props, "local", "Local IPv4 (Mac)", OBS_TEXT_DEFAULT);
-    obs_properties_add_text(props, "sender", "Sender IPv4 (Windows)", OBS_TEXT_DEFAULT);
+    auto *local = obs_properties_add_text(props, "local", "Local IPv4 (Mac)", OBS_TEXT_DEFAULT);
+    auto *sender = obs_properties_add_text(props, "sender", "Sender IPv4 (Windows)", OBS_TEXT_DEFAULT);
+    if (context) static_cast<Receiver *>(context)->watch_edits(props, local, sender);
     auto state = context ? static_cast<Receiver *>(context)->display() : Receiver::Display{};
     auto *info = obs_properties_add_text(props, "status", state.message.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(info, true);
     if (state.warning || (!state.receiving && !state.testing))
         obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
+    for (const auto &[key, text] : {std::pair{"sender_version", state.sender.c_str()},
+                                    std::pair{"media_stats", state.rates.c_str()},
+                                    std::pair{"diagnostics", state.diagnostics.c_str()}}) {
+        auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
+        obs_property_text_set_info_word_wrap(label, true);
+    }
     auto *warning = obs_properties_add_text(props, "speed_warning",
         "The 180-second speed test interrupts video and audio, including in recordings. "
         "Test traffic may exceed the configured bandwidth limit.", OBS_TEXT_INFO);

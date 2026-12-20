@@ -6,7 +6,7 @@
     <key>CFBundleIdentifier</key><string>org.framerelay.obs.receiver</string>
     <key>CFBundleName</key><string>FrameRelay</string>
     <key>CFBundlePackageType</key><string>BNDL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.1.1</string>
+    <key>CFBundleVersion</key><string>5</string>
 </dict>
 </plist>

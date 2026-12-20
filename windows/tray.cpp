@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include "../common/wire.hpp"
+#include "../common/handshake.hpp"
 #include "devices.hpp"
 
 #include <atomic>
@@ -20,7 +21,8 @@ namespace {
 // AC-010. The label belongs to this running binary, even if the EXE on
 // disk was replaced. Keep the protocol label tied to the actual greeting.
 static_assert(std::string_view(fr::hello) == "FrameRelay/3\n");
-constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 3";
+static_assert(std::string_view(fr::hello4) == "FrameRelay/4\n");
+constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 4/3";
 constexpr wchar_t registry[] = L"Software\\FrameRelay";
 constexpr UINT tray_event = WM_APP + 1;
 constexpr UINT update_status = WM_APP + 2;

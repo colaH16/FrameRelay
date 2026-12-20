@@ -14,6 +14,7 @@
 #include "audio.hpp"
 #include "capture.hpp"
 #include "../common/wire.hpp"
+#include "negotiate.hpp"
 
 void status(std::string message);
 namespace {
@@ -207,11 +208,13 @@ void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,cons
     if (setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout)) ||
         setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout))) return;
     setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&one),sizeof(one));
-    char greeting[sizeof(fr::hello)-1];
-    if (recv(fd,greeting,sizeof(greeting),MSG_WAITALL)!=sizeof(greeting) ||
-        memcmp(greeting,fr::hello,sizeof(greeting))) return;
+    bool can_report = false;
     try {
-        check_route(local,peer);
+        if (!fr::negotiate(fd,[&](int protocol) {
+            can_report = protocol == 3;
+            check_route(local,peer);
+        },send_all)) return;
+        can_report = true;
         try { capture_loop(stop,fd,local,peer,mbps,fps); }
         catch (const SpeedRequested&) {
             // The test stream is raw. Never inject a framed error into it.
@@ -221,6 +224,7 @@ void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,cons
     } catch (const std::exception& e) {
         std::string error=std::string(e.what()).substr(0,1024);
         status(error);
+        if (!can_report) return;
         fr::Header msg{fr::signature,fr::Error,uint32_t(error.size()),0,0,0,0,0};
         try {
             send_all(fd,&msg,sizeof(msg));

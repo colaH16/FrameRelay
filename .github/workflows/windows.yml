@@ -14,13 +14,30 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Read shared app version and build
+        id: app
+        shell: pwsh
+        run: |
+          $plist = [System.Xml.XmlDocument]::new()
+          $plist.XmlResolver = $null
+          $plist.LoadXml((Get-Content -Raw -Encoding utf8 mac/Info.plist))
+          $version = $plist.SelectSingleNode("/plist/dict/key[.='CFBundleShortVersionString']/following-sibling::*[1][self::string]").InnerText
+          $build = $plist.SelectSingleNode("/plist/dict/key[.='CFBundleVersion']/following-sibling::*[1][self::string]").InnerText
+          if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or $build -notmatch '\A[1-9][0-9]*\z') {
+            throw 'Invalid app version or build in mac/Info.plist'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "build=$build" >> $env:GITHUB_OUTPUT
       - name: Configure MSVC x64
-        run: cmake -S . -B build -A x64 -DFR_BUILD_NUMBER=${{ github.run_number }}
+        run: cmake -S . -B build -A x64 -DFR_BUILD_NUMBER=${{ steps.app.outputs.build }}
       - name: Build standalone sender
         run: cmake --build build --config Release --parallel
       - name: Test packet bounds, budget and shader compilation
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: Check runtime imports
+      - name: Check runtime imports and app identity
+        env:
+          APP_VERSION: ${{ steps.app.outputs.version }}
+          APP_BUILD: ${{ steps.app.outputs.build }}
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -31,12 +48,12 @@ jobs:
           # AC-010. Check the label compiled into the shipped binary.
           $binary = [System.IO.File]::ReadAllBytes((Resolve-Path 'build\Release\FrameRelay.exe').Path)
           $label = [Text.Encoding]::Unicode.GetString($binary)
-          if (!$label.Contains("Build $env:GITHUB_RUN_NUMBER  ·  Protocol 3")) { throw 'Sender build label mismatch' }
+          if (!$label.Contains("FrameRelay  $env:APP_VERSION  ·  Build $env:APP_BUILD  ·  Protocol 4/3")) { throw 'Sender build label mismatch' }
           Get-FileHash build\Release\FrameRelay.exe
       - uses: actions/upload-artifact@v6
         if: github.event_name != 'pull_request'
         with:
-          name: FrameRelay-Windows-x64-${{ github.run_number }}
+          name: FrameRelay-Windows-x64-v${{ steps.app.outputs.version }}-build${{ steps.app.outputs.build }}-run${{ github.run_number }}
           path: build/Release/FrameRelay.exe
           if-no-files-found: error
           retention-days: 14
