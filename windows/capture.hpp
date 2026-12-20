@@ -20,6 +20,12 @@ public:
     uint32_t width() const;
     uint32_t height() const;
 
+    // Selects dense 10-bit 4:2:0 output instead of v210. Call before the first
+    // next(). Frames are row-major 16x2 tiles, ((width + 15) / 16) per row, with
+    // the right edge clamped. Each 60-byte tile holds 20 bytes of top-row Y, 20 of
+    // bottom-row Y and 20 of interleaved Cb/Cr. Throws if the height is odd.
+    void set_packed420(bool enabled);
+
     // Never waits for a desktop frame or for the GPU. Returns true and fills
     // out with the newest finished frame, or returns false leaving out untouched.
     // The first call allocates the duplication and per-frame GPU resources.
@@ -30,5 +36,5 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Compiles the conversion shader without a GPU; throws std::runtime_error on failure.
+// Compiles both conversion shaders without a GPU; throws std::runtime_error on failure.
 void check_shader();

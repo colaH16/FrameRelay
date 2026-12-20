@@ -104,6 +104,57 @@ void main(uint3 id : SV_DispatchThreadID)
     words.w = QuantY(p4) | (c4.y << 10)       | (QuantY(p5) << 20);
     Output.Store4((id.y * Blocks + id.x) * 16, words);
 }
+
+// Packs sixteen 10-bit codes into five little-endian words, first code lowest.
+void StorePacked(uint address, uint4 s[4])
+{
+    uint4 words;
+    words.x = s[0].x | (s[0].y << 10) | (s[0].z << 20) | (s[0].w << 30);
+    words.y = (s[0].w >> 2) | (s[1].x << 8) | (s[1].y << 18) | (s[1].z << 28);
+    words.z = (s[1].z >> 4) | (s[1].w << 6) | (s[2].x << 16) | (s[2].y << 26);
+    words.w = (s[2].y >> 6) | (s[2].z << 4) | (s[2].w << 14) | (s[3].x << 24);
+    Output.Store4(address, words);
+    Output.Store(address + 16,
+        (s[3].x >> 8) | (s[3].y << 2) | (s[3].z << 12) | (s[3].w << 22));
+}
+
+// One thread per 16x2 tile; here Blocks is the number of tiles per row.
+[numthreads(8, 8, 1)]
+void main420(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Blocks || id.y >= Height / 2)
+        return;
+
+    int x = (int)(id.x * 16);
+    int y = (int)(id.y * 2);
+    const uint4 zero = uint4(0, 0, 0, 0);
+    uint4 top[4] = { zero, zero, zero, zero };
+    uint4 bottom[4] = { zero, zero, zero, zero };
+    uint4 chroma[4] = { zero, zero, zero, zero };
+    [loop]
+    for (uint q = 0; q < 4; ++q)
+    {
+        int qx = x + (int)(q * 4);
+        float3 t0 = LoadPq(qx, y);
+        float3 t1 = LoadPq(qx + 1, y);
+        float3 t2 = LoadPq(qx + 2, y);
+        float3 t3 = LoadPq(qx + 3, y);
+        float3 b0 = LoadPq(qx, y + 1);
+        float3 b1 = LoadPq(qx + 1, y + 1);
+        float3 b2 = LoadPq(qx + 2, y + 1);
+        float3 b3 = LoadPq(qx + 3, y + 1);
+        float3 m0 = 0.25 * (t0 + t1 + b0 + b1);
+        float3 m1 = 0.25 * (t2 + t3 + b2 + b3);
+        top[q] = uint4(QuantY(t0), QuantY(t1), QuantY(t2), QuantY(t3));
+        bottom[q] = uint4(QuantY(b0), QuantY(b1), QuantY(b2), QuantY(b3));
+        chroma[q] = uint4(QuantC(m0, m0, m0), QuantC(m1, m1, m1));
+    }
+
+    uint address = (id.y * Blocks + id.x) * 60;
+    StorePacked(address, top);
+    StorePacked(address + 20, bottom);
+    StorePacked(address + 40, chroma);
+}
 )hlsl";
 
 [[noreturn]] void fail(const char* what, HRESULT hr)
@@ -119,15 +170,15 @@ void check(HRESULT hr, const char* what)
         fail(what, hr);
 }
 
-ComPtr<ID3DBlob> compile_shader()
+ComPtr<ID3DBlob> compile_shader(bool packed420)
 {
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> errors;
     const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "v210.hlsl", nullptr, nullptr,
-        "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+        packed420 ? "main420" : "main", "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
         code.GetAddressOf(), errors.GetAddressOf());
     if (FAILED(hr)) {
-        std::string message = "v210 shader compilation failed";
+        std::string message = std::string(packed420 ? "packed 4:2:0" : "v210") + " shader compilation failed";
         if (errors && errors->GetBufferSize() > 0) {
             message += ": ";
             message.append(static_cast<const char*>(errors->GetBufferPointer()),
@@ -209,6 +260,7 @@ struct Capture::Impl {
     uint32_t height = 0;
     uint32_t blocks = 0;
     uint32_t bytes = 0;
+    uint32_t rows = 0; // rows of blocks or tiles
 
     ComPtr<IDXGIOutput5> output;
     ComPtr<ID3D11Device> device;
@@ -253,18 +305,42 @@ struct Capture::Impl {
             throw std::runtime_error("Primary display has unsupported dimensions");
         width = static_cast<uint32_t>(w);
         height = static_cast<uint32_t>(h);
-        blocks = (width + 5) / 6;
-        bytes = blocks * 16 * height; // at most about 716 MB, fits uint32_t
 
         const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
         check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1,
                   D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, context.GetAddressOf()),
             "D3D11 device creation failed on the primary display adapter");
 
-        static const ComPtr<ID3DBlob> code = compile_shader();
+
+    }
+
+    void select_mode(bool packed420)
+    {
+        ID3DBlob* code = nullptr;
+        if (packed420) {
+            static const ComPtr<ID3DBlob> blob = compile_shader(true);
+            code = blob.Get();
+        } else {
+            static const ComPtr<ID3DBlob> blob = compile_shader(false);
+            code = blob.Get();
+        }
         check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
-                  nullptr, shader.GetAddressOf()),
+                  nullptr, shader.ReleaseAndGetAddressOf()),
             "CreateComputeShader failed");
+
+        // At most about 716 MB for v210 and 503 MB for 4:2:0, fits uint32_t.
+        blocks = packed420 ? (width + 15) / 16 : (width + 5) / 6;
+        rows = packed420 ? height / 2 : height;
+        bytes = blocks * rows * (packed420 ? 60u : 16u);
+    }
+
+    void set_packed420(bool enabled)
+    {
+        if (ready)
+            throw std::runtime_error("set_packed420 must be called before the first next()");
+        if (enabled && height % 2 != 0)
+            throw std::runtime_error("Packed 4:2:0 capture requires an even display height");
+        select_mode(enabled);
     }
 
     void find_primary(ComPtr<IDXGIAdapter1>& found)
@@ -417,7 +493,7 @@ struct Capture::Impl {
         context->CSSetConstantBuffers(0, 1, &constants);
         context->CSSetShaderResources(0, 1, &srv);
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-        context->Dispatch((blocks + 7) / 8, (height + 7) / 8, 1);
+        context->Dispatch((blocks + 7) / 8, (rows + 7) / 8, 1);
 
         srv = nullptr;
         uav = nullptr;
@@ -453,8 +529,10 @@ struct Capture::Impl {
 
     bool next(std::vector<uint8_t>& out)
     {
-        if (!ready)
+        if (!ready) {
+            if (!shader) select_mode(false);
             initialize();
+        }
         // With the ring full, leave the desktop frame queued; DXGI coalesces
         // updates, so a later call still gets the latest image.
         if (pending < kRingSize && acquire())
@@ -468,9 +546,11 @@ Capture::~Capture() = default;
 
 uint32_t Capture::width() const { return impl_->width; }
 uint32_t Capture::height() const { return impl_->height; }
+void Capture::set_packed420(bool enabled) { impl_->set_packed420(enabled); }
 bool Capture::next(std::vector<uint8_t>& out) { return impl_->next(out); }
 
 void check_shader()
 {
-    compile_shader();
+    compile_shader(false);
+    compile_shader(true);
 }

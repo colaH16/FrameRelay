@@ -1,4 +1,4 @@
-#include "../common/wire.hpp"
+#include "../common/packed.hpp"
 #include <iostream>
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed at line " << __LINE__ << ": " #x "\n"; return 1; } } while(false)
 int main() {
@@ -7,7 +7,7 @@ int main() {
     CHECK(!fr::private_ip(0) && !fr::private_ip(0xffffffff) && !fr::private_ip(0xac200001));
     // AC-003 Beam v210, tightly packed even at widths not divisible by six.
     static_assert(fr::stride(3440)==9184 && fr::stride(1920)==5120);
-    fr::Header v{fr::signature,fr::Video,9184*1440,3440,1440,1,1,0};
+    fr::Header v{fr::signature,fr::Video,9184*1440,3440,1440,1,1,0,60};
     CHECK(fr::valid(v));
     --v.size; CHECK(!fr::valid(v));
     v.width=0xffffffff; CHECK(!fr::valid(v));
@@ -17,17 +17,51 @@ int main() {
     a.frames=0x80000001; a.size=32; CHECK(!fr::valid(a));
     CHECK(!fr::valid({fr::signature,fr::Error,1025,0,0,0,0,0}));
     CHECK(!fr::valid({0,fr::Audio,32,0,0,1,1,0}));
-    // AC-004 Preserve native dimensions at 60 fps or explicitly reject.
-    CHECK(fr::supported(3440,1440) && fr::supported(2560,1440));
-    CHECK(!fr::supported(3840,2160) && !fr::supported(0,0));
-    CHECK(!fr::supported(3840,1600)); // 61 frames with jitter exceed the budget
-    fr::Budget budget;
+    // AC-004/006 Preserve native dimensions and configured rate, changing
+    // chroma only when the budget cannot hold 4:2:2.
+    CHECK(fr::choose(3440,1440,60,8000)==fr::Video);
+    CHECK(fr::choose(3840,2160,60,8000)==fr::Packed);
+    CHECK(fr::choose(3840,2160,60,7000)==fr::None);
+    CHECK(fr::choose(3840,2160,30,8000)==fr::Video);
+    CHECK(fr::choose(3840,1600,60,8000)==fr::Packed);
+    CHECK(fr::choose(0,0,0,0)==fr::None);
+    CHECK(fr::choose(3440,1440,60,5000)==fr::Packed);
+    CHECK(fr::choose(3440,1440,60,4000)==fr::None);
+    CHECK(fr::choose(3440,1440,0,8000)==fr::None);
+    CHECK(fr::choose(3440,1440,241,8000)==fr::None);
+    CHECK(fr::choose(3440,1440,120,8000)==fr::None);
+    CHECK(fr::choose(3440,1440,60,0)==fr::None);
+    CHECK(!fr::valid({fr::signature,fr::Packed,60,16,3,1,1,0,60}));
+    CHECK(!fr::valid({fr::signature,fr::Packed,60,16,2,1,1,0,0}));
+    CHECK(fr::valid({fr::signature,fr::Packed,60,16,2,1,1,0,60}));
+    // AC-006 Exercise every alignment and a partially filled right tile.
+    for (unsigned w : {2,6,14,16,18,32,50}) {
+        unsigned h=4;
+        std::vector<uint8_t> raw(fr::bytes(fr::Packed,w,h));
+        std::vector<uint16_t> expected(w*h*3/2), out;
+        for(unsigned y=0;y<h/2;++y) for(unsigned x=0;x<w;++x)
+            for(unsigned row=0;row<3;++row) {
+                unsigned code=(x*291+y*429+row*910+731)%1024;
+                unsigned lane=(y*((w+15)/16)+x/16)*60+row*20;
+                for(unsigned i=0;i<10;++i) {
+                    unsigned bit=x%16*10+i;
+                    raw[lane+bit/8]|=uint8_t(((code>>i)&1)<<(bit%8));
+                }
+                expected[(row==2?h+y:2*y+row)*w+x]=uint16_t(code<<6);
+            }
+        fr::unpack(raw.data(),w,h,out);
+        CHECK(out==expected);
+    }
+    // AC-007 Control frames never carry media.
+    CHECK(fr::valid({fr::signature,fr::Speed,0,0,0,0,0,0}));
+    CHECK(!fr::valid({fr::signature,fr::Speed,1,0,0,0,0,0}));
+    fr::Budget budget(8000);
     for (unsigned t=0;t<180*60;++t) {
         auto now=uint64_t(t)*1'000'000'000/60;
-        CHECK(budget.accept(now,9184*1440+40));
-        CHECK(budget.accept(now,800*32+40));
+        CHECK(budget.accept(now,9184*1440+48));
+        CHECK(budget.accept(now,800*32+48));
     }
-    fr::Budget peak;
+    fr::Budget peak(8000);
     CHECK(peak.accept(0,1'000'000'000));
     CHECK(!peak.accept(999'999'999,1));
     CHECK(peak.accept(1'000'000'000,1));

@@ -9,9 +9,10 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
-void serve(std::stop_token, std::string local, std::string peer) noexcept;
+void serve(std::stop_token, std::string local, std::string peer, uint32_t mbps, uint32_t fps) noexcept;
 int self_test();
 
 namespace {
@@ -27,7 +28,7 @@ std::atomic<HWND> window;
 std::mutex status_lock;
 std::wstring current = L"Configure both endpoints to enable capture.";
 std::jthread worker;
-HWND local_edit, peer_edit, details;
+HWND local_edit, peer_edit, mbps_edit, fps_edit, details;
 UINT taskbar_created;
 NOTIFYICONDATAW icon{};
 
@@ -37,8 +38,36 @@ std::wstring message()
     return current;
 }
 
-struct Addresses {
+// Parse complete ASCII decimal fields. Reject overflow before it can wrap,
+// including pasted data and edits made outside the application.
+uint32_t positive(std::wstring_view input, uint32_t limit)
+{
+    uint32_t result = 0;
+    for (const wchar_t c : input) {
+        if (c < L'0' || c > L'9')
+            return 0;
+        result = result * 10 + static_cast<uint32_t>(c - L'0');
+        if (result > limit)
+            return 0;
+    }
+    return result;
+}
+
+struct Settings {
     std::wstring local, peer;
+    uint32_t mbps = 8000;
+    uint32_t fps = 60;
+
+    bool rates(std::wstring_view bandwidth, std::wstring_view rate)
+    {
+        const auto new_mbps = positive(bandwidth, 100000);
+        const auto new_fps = positive(rate, 240);
+        if (!new_mbps || !new_fps)
+            return false;
+        mbps = new_mbps;
+        fps = new_fps;
+        return true;
+    }
 
     bool valid() const
     {
@@ -52,7 +81,8 @@ struct Addresses {
 
     bool save() const
     {
-        const auto joined = local + L" " + peer;
+        const auto joined = local + L" " + peer + L" " + std::to_wstring(mbps) +
+                            L" " + std::to_wstring(fps);
         // A single value prevents a partial update from mixing two pairs.
         HKEY key{};
         if (RegCreateKeyExW(HKEY_CURRENT_USER, registry, 0, nullptr, 0, KEY_SET_VALUE,
@@ -65,19 +95,36 @@ struct Addresses {
         return result == ERROR_SUCCESS;
     }
 
-    static Addresses load()
+    static Settings decode(std::wstring_view text)
     {
-        wchar_t buffer[32]{};
+        const auto first = text.find(L' ');
+        if (first == text.npos || !first)
+            return {};
+        Settings saved;
+        saved.local = text.substr(0, first);
+        text.remove_prefix(first + 1);
+        const auto second = text.find(L' ');
+        saved.peer = text.substr(0, second);
+        if (second == text.npos)
+            return saved; // Legacy address-only pair uses the defaults.
+        text.remove_prefix(second + 1);
+        const auto split = text.find(L' ');
+        if (split == text.npos || !saved.rates(text.substr(0, split), text.substr(split + 1)))
+            return {};
+        return saved;
+    }
+
+    static Settings load()
+    {
+        wchar_t buffer[64]{};
         DWORD bytes = sizeof buffer;
         if (RegGetValueW(HKEY_CURRENT_USER, registry, L"Endpoints", RRF_RT_REG_SZ,
                          nullptr, buffer, &bytes) != ERROR_SUCCESS)
             return {};
-        std::wstring pair(buffer);
-        const auto pos = pair.find(L' ');
-        if (pos == std::wstring::npos)
+        if (bytes != (std::wcslen(buffer) + 1) * sizeof(wchar_t))
             return {};
-        Addresses saved{pair.substr(0, pos), pair.substr(pos + 1)};
-        return saved.valid() ? saved : Addresses{};
+        const auto saved = decode(buffer);
+        return saved.valid() ? saved : Settings{};
     }
 };
 
@@ -93,15 +140,17 @@ void refresh(HWND hwnd, DWORD action)
 
 void settings(HWND hwnd)
 {
-    const auto saved = Addresses::load();
+    const auto saved = Settings::load();
     SetWindowTextW(local_edit, saved.local.c_str());
     SetWindowTextW(peer_edit, saved.peer.c_str());
+    SetWindowTextW(mbps_edit, std::to_wstring(saved.mbps).c_str());
+    SetWindowTextW(fps_edit, std::to_wstring(saved.fps).c_str());
     ShowWindow(hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(hwnd);
     SetFocus(local_edit);
 }
 
-void start(const Addresses& pair)
+void start(const Settings& pair)
 {
     if (worker.joinable()) {
         worker.request_stop();
@@ -119,18 +168,27 @@ void start(const Addresses& pair)
             out.push_back(static_cast<char>(c));
         return out;
     };
-    worker = std::jthread(serve, ascii(pair.local), ascii(pair.peer));
+    worker = std::jthread(serve, ascii(pair.local), ascii(pair.peer), pair.mbps, pair.fps);
 }
 
 void save(HWND hwnd)
 {
-    wchar_t a[16]{}, b[16]{};
-    GetWindowTextW(local_edit, a, 16);
-    GetWindowTextW(peer_edit, b, 16);
-    Addresses pair{a, b};
+    auto read = [](HWND field) {
+        wchar_t value[64]{};
+        const int length = GetWindowTextLengthW(field);
+        if (length <= 0 || length >= 64 || GetWindowTextW(field, value, 64) != length)
+            return std::wstring{};
+        return std::wstring(value);
+    };
+    Settings pair{read(local_edit), read(peer_edit)};
     if (!pair.valid()) {
         MessageBoxW(hwnd, L"Enter two different private LAN IPv4 addresses.", title,
                     MB_ICONWARNING);
+        return;
+    }
+    if (!pair.rates(read(mbps_edit), read(fps_edit))) {
+        MessageBoxW(hwnd, L"Use whole numbers from 1 to 100000 Mbps and 1 to 240 FPS.",
+                    title, MB_ICONWARNING);
         return;
     }
     if (!pair.save()) {
@@ -173,13 +231,15 @@ bool controls(HWND hwnd)
     add(L"STATIC", L"Allowed Mac (IPv4)", 16, 108, 174, 20);
     local_edit = add(L"EDIT", L"", 16, 74, 386, 24, 201, WS_BORDER | WS_TABSTOP);
     peer_edit = add(L"EDIT", L"", 16, 128, 386, 24, 202, WS_BORDER | WS_TABSTOP);
-    SendMessageW(local_edit, EM_SETLIMITTEXT, 15, 0);
-    SendMessageW(peer_edit, EM_SETLIMITTEXT, 15, 0);
-    details = add(L"STATIC", L"", 16, 165, 386, 75, 0, SS_NOPREFIX);
-    auto apply = add(L"BUTTON", L"Save and listen", 264, 246, 138, 30, save_id,
+    add(L"STATIC", L"Media limit (Mbps)", 16, 162, 180, 20);
+    add(L"STATIC", L"Send FPS", 220, 162, 180, 20);
+    mbps_edit = add(L"EDIT", L"", 16, 182, 182, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
+    fps_edit = add(L"EDIT", L"", 220, 182, 182, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
+    details = add(L"STATIC", L"", 16, 219, 386, 75, 0, SS_NOPREFIX);
+    auto apply = add(L"BUTTON", L"Save and listen", 264, 300, 138, 30, save_id,
                      WS_TABSTOP | BS_DEFPUSHBUTTON);
-    add(L"BUTTON", L"Exit", 16, 246, 82, 30, quit_id, WS_TABSTOP);
-    return local_edit && peer_edit && details && apply;
+    add(L"BUTTON", L"Exit", 16, 300, 82, 30, quit_id, WS_TABSTOP);
+    return local_edit && peer_edit && mbps_edit && fps_edit && details && apply;
 }
 
 LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -235,8 +295,22 @@ void status(std::string text)
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
-    if (std::wcscmp(args, L"--self-test") == 0)
+    if (std::wcscmp(args, L"--self-test") == 0) {
+        // AC-006. Exercise the settings decoder without touching HKCU.
+        const auto legacy = Settings::decode(L"local peer");
+        const auto custom = Settings::decode(L"local peer 100000 240");
+        if (legacy.local != L"local" || legacy.peer != L"peer" ||
+            legacy.mbps != 8000 || legacy.fps != 60 ||
+            custom.mbps != 100000 || custom.fps != 240 ||
+            Settings::decode(L"local peer 1 1").mbps != 1 ||
+            !Settings::decode(L"local peer 100001 60").local.empty() ||
+            !Settings::decode(L"local peer 8000 241").local.empty() ||
+            !Settings::decode(L"local peer 0 60").local.empty() ||
+            !Settings::decode(L"local peer 8000").local.empty() ||
+            !Settings::decode(L"local peer 8000 60fps").local.empty())
+            return 2;
         return self_test();
+    }
 
     HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\FrameRelay.Sender");
     if (!singleton || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -259,7 +333,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (!RegisterClassW(&wc))
         return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_SYSMENU | WS_CAPTION;
-    RECT box{0, 0, 420, 294};
+    RECT box{0, 0, 420, 348};
     AdjustWindowRect(&box, style, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT,
                                 CW_USEDEFAULT, box.right-box.left, box.bottom-box.top,
@@ -275,7 +349,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     icon.hIcon = wc.hIcon;
     refresh(hwnd, NIM_ADD);
 
-    const auto saved = Addresses::load();
+    const auto saved = Settings::load();
     if (saved.valid())
         start(saved);
     else

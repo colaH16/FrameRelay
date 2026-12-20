@@ -14,12 +14,25 @@ Use only a trusted, isolated LAN. The stream includes the whole primary desktop 
 
 ## Try a build
 
-1. In **Actions → Windows sender**, download a successful run's Windows x64 artifact. Extract the EXE and launch it. Set **This Windows PC** and **Allowed Mac**, then click **Save and listen**. The tray icon opens settings and status. To start at sign-in, place the EXE or its shortcut in the folder opened by `shell:startup`. Settings are saved for the current Windows account.
+1. In **Actions → Windows sender**, download a successful run's Windows x64 artifact. Extract the EXE and launch it. Set **This Windows PC**, **Allowed Mac**, **Media limit (Mbps)** and **Send FPS**, then click **Save and listen**. The tray icon opens settings and status. To start at sign-in, place the EXE or its shortcut in the folder opened by `shell:startup`. Settings are saved for the current Windows account.
 2. With OBS closed, place the locally built `FrameRelay.plugin` in `~/Library/Application Support/obs-studio/plugins/`. Test bundles are ad-hoc signed and not notarized. Use a local build if macOS blocks a downloaded bundle.
 3. In OBS, add a **FrameRelay** source. Fill in the local Mac and Windows sender addresses. Put the source on the active program scene. A hidden source or a properties preview alone should not start capture. Check source properties for errors. If HDR or 7.1 is unavailable, correct the indicated setting.
 4. Play known HDR material and an eight-channel test signal. Verify the channel meters and a short local recording. Hiding the source should release desktop capture on Windows. DXGI may omit the hardware mouse pointer. The sender transmits static desktops at the stream cadence by repeating the most recent image.
 
 To stop, choose **Exit** from the tray. To remove, delete the startup item and EXE, remove the source and quit OBS before removing the plugin. The Windows settings live in `HKCU\\Software\\FrameRelay`.
+
+## Stream settings and speed test
+
+Use matching sender and receiver builds (protocol version 2). Windows keeps the primary display resolution and never changes its refresh rate. Choose 1–240 FPS and 1–100000 Mbps. The defaults are 60 FPS and 8000 Mbps. When a session starts, the sender tries 10-bit 4:2:2 (v210), then tightly packed 10-bit 4:2:0. If neither fits, the app reports the reason and stops media. The connection remains available for a speed test.
+
+| Native resolution at 60 FPS | v210 video | Packed 4:2:0 video | Default selection |
+| --- | ---: | ---: | --- |
+| 3440 × 1440 | 6.35 Gbps | 4.46 Gbps | 4:2:2 |
+| 3840 × 2160 | 10.62 Gbps | 7.46 Gbps | 4:2:0 |
+
+The sender reserves room for a boundary frame, audio and headers. It checks media bytes against a rolling one-second budget before sending each packet. Leave room for TCP and link overhead. Each video packet must fit within 64 MiB. Both paths use a compute shader without a video codec. The Mac expands packed 16 × 2 tiles to P010 for OBS. A target FPS does not guarantee that many distinct frames.
+
+**Run the speed test outside recordings.** Open the active source properties and click **Start 180-second speed test**. Audio and video stop while the sender transmits uncapped test data on the same connection. The Mac shows the overall average, slowest second and lowest ten-second moving average (one-second steps). **Cancel speed test** ends the test early and marks it incomplete. On completion or cancellation, the source reconnects with the previous settings. No bandwidth setting is changed.
 
 ## Build and test
 
@@ -41,6 +54,8 @@ tests/obs-loopback.sh "$OBS_SOURCE" "$SIMDE_ROOT" "$OBS_APP" "$TMPDIR/FrameRelay
 ```
 
 The loopback test uses TCP 52110 on localhost, creates its own libobs context and checks PQ levels, independent channels and disconnect. It does not install a source into an existing OBS configuration. The reported unique-frame count distinguishes repeated pixels from actual frame updates.
+
+Set `FR_PACKED=1` before the loopback command to test packed 4:2:0. Add `FR_SPEED=1` for a 180-second throttled synthetic stream, or `FR_CANCEL=1` to exercise cancellation and reconnection. These runs do not measure LAN capacity.
 
 ## Credits
 
