@@ -44,6 +44,11 @@ public:
     // bottom-row Y and 20 of interleaved Cb/Cr. Throws if the height is odd.
     void set_packed420(bool enabled);
 
+    // Borrowed auto-reset event. A wake is only a hint. The capture thread
+    // can drain the pool once before the final check in next().
+    void* arrival_event() const noexcept;
+    void prepare_window() noexcept;
+
     // Never waits for a desktop frame or for the GPU. Returns true and fills
     // out with the newest finished frame, or returns false leaving out untouched.
     // The first call allocates the duplication and per-frame GPU resources.

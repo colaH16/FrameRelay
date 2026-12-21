@@ -121,7 +121,13 @@ Set `FR_LEGACY=1` for a protocol 3 sender and optionally `FR_RST=1` for a reset 
 
 The raw video plane layout and asynchronous delivery design are adapted from [YorVeX/xObsBeam](https://github.com/YorVeX/xObsBeam). See [the upstream MIT notice](LICENSE-Beam). FrameRelay uses its own sender, stream headers and native receiver. It is an independent project.
 
-## Optional sender profiling (Windows build 13)
+## Window capture and optional sender profiling (Windows build 14)
+
+With app capture active, an arrival can wake the final timer wait once. The
+capture thread keeps one candidate, checks for newer frames at the scheduled
+tick, and submits at most one image to the GPU. The deadline stays fixed.
+The callback only signals availability. If notifications cannot be registered
+the scheduled poll still runs. These rules also apply with profiling off.
 
 Exit any running sender, then launch `./FrameRelay.exe --profile` in PowerShell.
 The flag applies only to that process. Launch normally to turn profiling off.
@@ -135,7 +141,10 @@ Keep the file local and remove it after analysis if desired.
 - Rows cover approximately one second, split by actual output mode and stream.
   A reconnect, speed test or settings restart starts a new stream. Times are
   relative to that stream. A gap in the row index indicates discarded telemetry.
-  Transitions and the last row may be short. Only completed iterations contribute.
+  Transitions and the last row may be short. Each row holds at most one
+  contiguous missed range, so a second gap starts another row. Only completed
+  iterations contribute. `dropped_rows` reports discarded telemetry since
+  the last successful enqueue when a subsequent row is available.
 - `ticks` counts processed video slots and `missed_ticks` counts skipped scheduling
   slots. Waiting and blocked slots have no sent frame. `fresh_sent` counts a new
   readback and `repeat_sent` counts reuse of the last buffer. Neither compares
@@ -146,6 +155,30 @@ Keep the file local and remove it after analysis if desired.
   Video poll includes acquisition, submission, nonblocking map attempts and CPU
   copy. Do not sum nested timings. Video send includes socket backpressure and
   does not measure receiver delivery or CPU utilization.
+- Build 14 appends columns to the build 13 schema. `wgc_notifications` counts
+  signals. A zero `wgc_notification_polls` means no notification coverage.
+  `wgc_dequeued` includes superseded candidates. `wgc_early_hits` counts early
+  drains that obtained a candidate. An empty drain can still leave an earlier
+  candidate ready. `wgc_empty_ticks` counts ticks without a candidate across
+  both checks. `wgc_empty_run_max` includes consecutive empty ticks carried
+  across rows. Age and interval use the selected WGC frame timestamp.
+- `last_collected_id` and `last_sent_id` track selected copies through GPU
+  readback and successful socket writes. They restart for each capture device.
+  `repeat_pending` counts repeats with outstanding GPU or submission work.
+  `repeat_idle` counts the rest. These observations do not establish cause.
+- `audio_read` includes device reads, copies and release. `audio_send` and
+  `video_send` include both header and payload. `wake_late` measures overshoot.
+  For each skipped slot the sender examines its whole scheduled interval,
+  including intervening audio service and the previous tick. `miss_first`
+  through `miss_last` are inclusive. `miss_late_ns` is elapsed time since the
+  first missed slot was due. The eight `miss_*` phase counts sum to
+  `missed_ticks`. In `miss_trace` each run is phase number and length, e.g.
+  `4:2|7:1` for two slots spent in audio send followed by a mixed slot. Codes in
+  order are 1 control/checks, 2 video processing, 3 audio read, 4 audio send,
+  5 video send, 6 wake overshoot, 7 multiple measured stages, 8 unknown.
+  Runs beyond the first 16 still contribute to the counts. Their slot count
+  appears in `miss_trace_omitted`. Unmeasured gaps are never assigned to
+  the next socket write.
 - GPU timestamps sample one in six source copies. The three intervals cover the
   source copy, conversion and packing dispatch, and staging copy. They are counted
   in the row where results become available. They exclude the OS capture

@@ -59,6 +59,7 @@ struct Writer {
     std::atomic<uint64_t> published{0}, consumed{0};
     std::atomic<bool> running{false};
     std::thread thread;
+    uint64_t dropped=0; // Producer only.
 
     template<class Output>
     void start(Output sink)
@@ -88,9 +89,12 @@ struct Writer {
     void push(const Row& row) noexcept
     {
         const auto i = published.load();
-        if (i - consumed.load() >= rows.size())
+        if (i - consumed.load() >= rows.size()) {
+            ++dropped;
             return;
+        }
         rows[i % rows.size()] = row;
+        rows[i % rows.size()].dropped_rows=std::exchange(dropped,0);
         published.store(i + 1);
         published.notify_one();
     }

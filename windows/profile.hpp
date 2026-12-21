@@ -1,5 +1,6 @@
 #pragma once
 // AC-030. Numeric diagnostics only. The video thread never formats text or writes files.
+#include "timeline.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -27,6 +28,36 @@ struct Bucket {
     Duration gpu_copy, gpu_pack, gpu_readback;
     uint64_t acquired{}, submitted{}, collected{}, ring_full{}, map_busy{}, discarded{};
     uint64_t gpu_invalid{}, gpu_skipped{};
+    // AC-032/033. Append to the v13 schema, preserving all old column offsets.
+    Duration prepare, frame_age, frame_interval, audio_read, audio_send, wake_late, control;
+    uint64_t arrivals{}, notification_polls{}, dequeued{}, superseded{}, empty_polls{};
+    uint64_t early_polls{}, early_hits{}, drain_limit{}, empty_ticks{}, empty_run_max{};
+    uint64_t gpu_wait_ticks{}, submit_wait_ticks{}, nonadvancing{}, timestamp_missing{};
+    uint64_t collected_id{}, sent_id{};
+    template<class F> static void stages(F emit) {
+        emit("wgc_prepare",&Bucket::prepare);
+        emit("wgc_age",&Bucket::frame_age);
+        emit("wgc_interval",&Bucket::frame_interval);
+        emit("audio_read",&Bucket::audio_read);
+        emit("audio_send",&Bucket::audio_send);
+        emit("wake_late",&Bucket::wake_late);
+        emit("control",&Bucket::control);
+    }
+    template<class F> static void counters(F emit) {
+        emit("wgc_notifications",&Bucket::arrivals);
+        emit("wgc_notification_polls",&Bucket::notification_polls);
+        emit("wgc_dequeued",&Bucket::dequeued);
+        emit("wgc_superseded",&Bucket::superseded);
+        emit("wgc_empty_polls",&Bucket::empty_polls);
+        emit("wgc_early_polls",&Bucket::early_polls);
+        emit("wgc_early_hits",&Bucket::early_hits);
+        emit("wgc_drain_limit",&Bucket::drain_limit);
+        emit("wgc_empty_ticks",&Bucket::empty_ticks);
+        emit("gpu_wait_ticks",&Bucket::gpu_wait_ticks);
+        emit("submit_wait_ticks",&Bucket::submit_wait_ticks);
+        emit("wgc_nonadvancing",&Bucket::nonadvancing);
+        emit("wgc_timestamp_missing",&Bucket::timestamp_missing);
+    }
     // The same list drives aggregation and serialization.
     template<class F> static void durations(F emit) {
         emit("timer_wait",&Bucket::sleep);
@@ -44,6 +75,11 @@ struct Bucket {
     }
     void merge(const Bucket& b) noexcept {
         durations([&](const char*,auto field) { (this->*field).merge(b.*field); });
+        stages([&](const char*,auto field) { (this->*field).merge(b.*field); });
+        counters([&](const char*,auto field) { this->*field+=b.*field; });
+        empty_run_max=(std::max)(empty_run_max,b.empty_run_max);
+        if (b.collected_id) collected_id=b.collected_id;
+        if (b.sent_id) sent_id=b.sent_id;
         acquired+=b.acquired; submitted+=b.submitted; collected+=b.collected;
         ring_full+=b.ring_full; map_busy+=b.map_busy; discarded+=b.discarded;
         gpu_invalid+=b.gpu_invalid; gpu_skipped+=b.gpu_skipped;
@@ -70,6 +106,8 @@ struct Row {
     Mode mode{};
     uint64_t index{}, start_ns{}, end_ns{}, ticks{}, missed{}, fresh{}, repeats{}, video_bytes{};
     Bucket data{};
+    Gap gap{};
+    uint64_t dropped_rows{}, repeat_pending{}, repeat_idle{};
 };
 static_assert(std::is_trivially_copyable_v<Row>);
 
@@ -92,8 +130,9 @@ public:
     ~Recorder() { flush(clock_ns()); }
 
     // Bucket boundaries follow tick starts. Never mix different sources or connections.
-    void record(uint64_t at,uint64_t tick,Mode mode,const Bucket& b,uint64_t bytes) noexcept {
-        if (row.ticks && (mode!=row.mode || at-origin-row.start_ns>=1'000'000'000))
+    void record(uint64_t at,uint64_t tick,Mode mode,const Bucket& b,uint64_t bytes,Gap gap={}) noexcept {
+        // One contiguous missing range per row, including across timer buckets.
+        if (row.ticks && ((row.missed && tick>next) || mode!=row.mode || at-origin-row.start_ns>=1'000'000'000))
             flush(at);
         if (!row.ticks) {
             row.stream=stream;
@@ -102,11 +141,25 @@ public:
             row.start_ns=at-origin;
         }
         ++row.ticks;
-        if (tick>next) row.missed+=tick-next;
+        if (tick>next) {
+            row.missed=tick-next;
+            uint64_t total=0;
+            for (auto n:gap.counts) total+=n;
+            if (total!=row.missed || gap.first!=next || gap.last!=tick-1) {
+                gap={};
+                gap.first=next; gap.last=tick-1; gap.omitted=row.missed;
+                gap.counts[static_cast<size_t>(Phase::unknown)]=row.missed;
+            }
+            row.gap=gap;
+        }
         next=tick+1;
         if (bytes) {
             if (b.collected) ++row.fresh;
-            else ++row.repeats;
+            else {
+                ++row.repeats;
+                if (b.gpu_wait_ticks || b.submit_wait_ticks) ++row.repeat_pending;
+                else ++row.repeat_idle;
+            }
             row.video_bytes+=bytes;
         }
         row.data.merge(b);
@@ -117,9 +170,15 @@ inline std::string csv_header() {
     std::string s="stream,row,start_ns,end_ns,mode,width,height,target_fps,color,format,ticks,missed_ticks,"
                   "fresh_sent,repeat_sent,video_bytes,acquired,submitted,collected,ring_full,map_busy,"
                   "discarded,gpu_invalid,gpu_skipped";
-    Bucket::durations([&](const char* name,auto) {
+    auto header=[&](const char* name,auto) {
         for (const char* suffix:{"_n","_mean_ns","_max_ns"}) { s+=','; s+=name; s+=suffix; }
-    });
+    };
+    Bucket::durations(header);
+    Bucket::stages(header);
+    Bucket::counters([&](const char* name,auto) { s+=','; s+=name; });
+    s+=",wgc_empty_run_max,last_collected_id,last_sent_id,dropped_rows,miss_first,miss_last,miss_late_ns"
+       ",repeat_pending,repeat_idle,miss_trace,miss_trace_omitted"
+       ",miss_control,miss_video,miss_audio_read,miss_audio_send,miss_video_send,miss_wake,miss_mixed,miss_unknown";
     return s+'\n';
 }
 inline std::string csv_row(const Row& r) {
@@ -139,14 +198,36 @@ inline std::string csv_row(const Row& r) {
     value(r.ticks); value(r.missed); value(r.fresh); value(r.repeats); value(r.video_bytes);
     value(b.acquired); value(b.submitted); value(b.collected); value(b.ring_full);
     value(b.map_busy); value(b.discarded); value(b.gpu_invalid); value(b.gpu_skipped);
-    Bucket::durations([&](const char*,auto field) {
+    auto timing=[&](const char*,auto field) {
         const auto& duration=b.*field;
         value(duration.count);
         if (duration.count) {
             value(duration.total/duration.count);
             value(duration.peak);
         } else s+=",,";
-    });
+    };
+    Bucket::durations(timing);
+    Bucket::stages(timing);
+    Bucket::counters([&](const char*,auto field) { value(b.*field); });
+    value(b.empty_run_max);
+    if (b.collected_id) value(b.collected_id); else s+=',';
+    if (b.sent_id) value(b.sent_id); else s+=',';
+    value(r.dropped_rows);
+    if (r.missed) {
+        value(r.gap.first); value(r.gap.last); value(r.gap.late_ns);
+    } else s+=",,,";
+    value(r.repeat_pending);
+    value(r.repeat_idle);
+    s+=',';
+    for (std::size_t i=0;i<r.gap.used;++i) {
+        const auto& run=r.gap.trace[i];
+        if (i) s+='|';
+        s+=std::to_string(static_cast<unsigned>(run.phase)+1);
+        s+=':';
+        s+=std::to_string(run.slots);
+    }
+    value(r.gap.omitted);
+    for (auto n:r.gap.counts) value(n);
     return s+'\n';
 }
 } // namespace fr::perf

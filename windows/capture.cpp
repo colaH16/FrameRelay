@@ -8,6 +8,8 @@
 #include "capture.hpp"
 #include "capture_error.hpp"
 #include "client_box.hpp"
+#include "window_sample.hpp"
+#include <exception>
 
 // Win32 and classic COM first: unknwn.h must precede winrt/base.h so C++/WinRT
 // enables classic COM interop (com_ptr::as<> to IDirect3DDxgiInterfaceAccess).
@@ -425,6 +427,20 @@ struct Capture::Impl {
     winrt::event_token closedToken{};
     // Shared with the Closed handler, which may run on any thread.
     std::shared_ptr<std::atomic<bool>> closed = std::make_shared<std::atomic<bool>>(false);
+    // AC-031. A late callback owns only its own signal, never the driver,
+    // GPU context, pool, or stats. A new capture gets a different signal.
+    struct Signal {
+        HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        std::atomic<uint64_t> arrivals{0};
+        ~Signal() { if (event) CloseHandle(event); }
+    };
+    std::shared_ptr<Signal> signal;
+    winrt::event_token arrivedToken{};
+    fr::capture::Latest<wgc::Direct3D11CaptureFrame> candidate;
+    std::exception_ptr preparationError;
+    uint64_t previousTime=0, emptyRun=0;
+    uint64_t sourceId=0;
+    std::array<uint64_t,kRingSize> slotIds{};
     bool dirty = false; // source holds a window image not yet submitted
 
     Impl()
@@ -531,6 +547,10 @@ struct Capture::Impl {
 
     ~Impl()
     {
+        if (pool && signal) {
+            try { pool.FrameArrived(arrivedToken); } catch (...) {}
+        }
+        candidate.clear();
         if (item && closedToken.value != 0) {
             try {
                 item.Closed(closedToken);
@@ -705,6 +725,18 @@ struct Capture::Impl {
         pool = winrt_call("Creating the window frame pool failed", [&] {
             return wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice, pixel, 2, itemSize);
         });
+        try {
+            auto notify=std::make_shared<Signal>();
+            if (notify->event) {
+                arrivedToken=pool.FrameArrived([notify](const auto&, const auto&) noexcept {
+                    if (!notify->arrivals.fetch_add(1,std::memory_order_relaxed))
+                        SetEvent(notify->event);
+                });
+                signal=std::move(notify);
+            }
+        } catch (...) {
+            // The final nonblocking poll works even without notifications.
+        }
         session = winrt_call("Creating the window capture session failed",
             [&] { return pool.CreateCaptureSession(item); });
         winrt_call("Starting the window capture session failed", [&] { session.StartCapture(); });
@@ -840,27 +872,83 @@ struct Capture::Impl {
         return fresh;
     }
 
-    // Drains the free-threaded pool without waiting and copies only the newest
-    // frame into source. Returns false if no frame was available.
-    bool acquire_window()
+    void drain_window(bool early)
     {
         if (closed->load(std::memory_order_acquire))
             throw automatic::CaptureError("Captured window was closed; recreate the capture");
-
-        wgc::Direct3D11CaptureFrame newest{nullptr};
-        // The pool holds 2 buffers; the bound only guards against a stream of
-        // frames arriving faster than this loop.
-        for (int i = 0; i < 8; ++i) {
-            wgc::Direct3D11CaptureFrame frame = winrt_call(
-                "Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
-            if (!frame)
-                break;
-            const FrameGuard older(std::move(newest)); // returns the superseded buffer
-            newest = std::move(frame);
+        // Reset before exchanging. An arrival concurrent with this drain
+        // is either included here or leaves a signal for the next wait.
+        uint64_t arrivals=0;
+        if (signal) {
+            ResetEvent(signal->event);
+            arrivals=signal->arrivals.exchange(0,std::memory_order_relaxed);
         }
-        if (!newest)
+        uint64_t count=0, replaced=0;
+        candidate.drain([&] {
+            return winrt_call("Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
+        },count,replaced);
+        if (auto* stats=fr::perf::active) {
+            stats->arrivals+=arrivals;
+            stats->notification_polls+=signal ? 1 : 0;
+            stats->dequeued+=count;
+            stats->superseded+=replaced;
+            stats->empty_polls+=count==0;
+            stats->early_polls+=early;
+            stats->early_hits+=early && count!=0;
+            stats->drain_limit+=count==8;
+        }
+    }
+
+    void prepare_window() noexcept
+    {
+        if (!ready || !signal || preparationError) return;
+        try { drain_window(true); }
+        catch (...) {
+            candidate.clear();
+            // Report through the same blocked/retry path as a tick poll.
+            preparationError=std::current_exception();
+        }
+    }
+
+    // AC-032. SystemRelativeTime is a QPC timestamp in 100 ns units.
+    // Instrumentation failure must never invalidate the actual frame.
+    void measure_frame(const wgc::Direct3D11CaptureFrame& frame, fr::perf::Bucket& stats) noexcept
+    {
+        try {
+            const auto raw=frame.SystemRelativeTime().count();
+            LARGE_INTEGER q{}, f{};
+            if (raw>0 && QueryPerformanceFrequency(&f) && f.QuadPart>0 && QueryPerformanceCounter(&q)) {
+                const auto freq=uint64_t(f.QuadPart);
+                const auto counter=uint64_t(q.QuadPart);
+                const auto ns=counter/freq*1'000'000'000+(counter%freq)*1'000'000'000/freq;
+                if (uint64_t(raw)<=ns/100) {
+                    const auto stamp=uint64_t(raw)*100;
+                    stats.frame_age.add(ns-stamp);
+                    if (previousTime && stamp>previousTime) stats.frame_interval.add(stamp-previousTime);
+                    else if (previousTime) ++stats.nonadvancing;
+                    previousTime=stamp;
+                    return;
+                }
+            }
+        } catch (...) {}
+        previousTime=0;
+        ++stats.timestamp_missing;
+    }
+
+    bool acquire_window()
+    {
+        if (preparationError) std::rethrow_exception(preparationError);
+        drain_window(false);
+        const FrameGuard guard(candidate.take());
+        if (!guard.get()) {
+            if (auto* stats=fr::perf::active) {
+                ++stats->empty_ticks;
+                stats->empty_run_max=(std::max)(stats->empty_run_max,++emptyRun);
+            }
             return false;
-        const FrameGuard guard(std::move(newest));
+        }
+        emptyRun=0;
+        if (auto* stats=fr::perf::active) measure_frame(guard.get(),*stats);
 
         const winrt::Windows::Graphics::SizeInt32 content = winrt_call(
             "Reading the window frame failed", [&] { return guard.get().ContentSize(); });
@@ -903,7 +991,10 @@ struct Capture::Impl {
         const bool fresh = window ? acquire_window() : acquire();
         if (stats) {
             stats->acquire.add(fr::perf::clock_ns() - start);
-            if (fresh) ++stats->acquired;
+            if (fresh) {
+                ++stats->acquired;
+                ++sourceId;
+            }
         }
         return fresh;
     }
@@ -938,6 +1029,7 @@ struct Capture::Impl {
         ++pending;
         submittedAny = true;
         if (stats) {
+            slotIds[(oldest+pending-1)%kRingSize]=sourceId;
             stats->submit.add(fr::perf::clock_ns() - start);
             ++stats->submitted;
         }
@@ -965,6 +1057,7 @@ struct Capture::Impl {
             std::memcpy(out.data(), mapped.pData, bytes);
             if (stats) {
                 stats->memcpy_time.add(fr::perf::clock_ns() - copyStart);
+                stats->collected_id=slotIds[(oldest+i)%kRingSize];
                 ++stats->collected;
                 stats->discarded += i; // Older staging slots superseded by this one.
             }
@@ -1000,7 +1093,12 @@ struct Capture::Impl {
             // updates, so a later call still gets the latest image.
             submit();
         }
-        return collect(out);
+        const bool fresh=collect(out);
+        if (auto* stats=fr::perf::active) {
+            if (!fresh && pending) ++stats->gpu_wait_ticks;
+            if (dirty) ++stats->submit_wait_ticks;
+        }
+        return fresh;
     }
 };
 
@@ -1012,6 +1110,10 @@ Capture::Capture(void* window)
     impl_ = std::make_unique<Impl>(static_cast<HWND>(window));
 }
 Capture::~Capture() = default;
+void* Capture::arrival_event() const noexcept {
+    return impl_->signal ? impl_->signal->event : nullptr;
+}
+void Capture::prepare_window() noexcept { impl_->prepare_window(); }
 
 uint32_t Capture::width() const { return impl_->width; }
 uint32_t Capture::height() const { return impl_->height; }

@@ -16,6 +16,7 @@
 #include <thread>
 #include "audio.hpp"
 #include "capture.hpp"
+#include "window_sample.hpp"
 #include "../common/wire.hpp"
 #include "negotiate.hpp"
 #include "control.hpp"
@@ -44,13 +45,19 @@ struct Timer {
     HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                            TIMER_MODIFY_STATE | SYNCHRONIZE);
     ~Timer() { if (handle) CloseHandle(handle); }
-    void wait(uint64_t ns) {
+    bool wait(uint64_t ns,HANDLE arrival=nullptr) {
         if (!handle) throw std::runtime_error("High resolution timer unavailable.");
         LARGE_INTEGER delay{};
         delay.QuadPart = -static_cast<long long>(ns/100+1);
-        if (!SetWaitableTimer(handle,&delay,0,nullptr,nullptr,FALSE) ||
-            WaitForSingleObject(handle,500)!=WAIT_OBJECT_0)
+        if (!SetWaitableTimer(handle,&delay,0,nullptr,nullptr,FALSE))
             throw std::runtime_error("Capture timer failed.");
+        // Timer wins a tie. The borrowed event remains alive until return.
+        const HANDLE handles[]={handle,arrival};
+        const auto result=arrival ? WaitForMultipleObjects(2,handles,FALSE,500)
+                                  : WaitForSingleObject(handle,500);
+        if (result==WAIT_OBJECT_0) return false;
+        if (arrival && result==WAIT_OBJECT_0+1) return true;
+        throw std::runtime_error("Capture timer failed.");
     }
 };
 uint64_t now() {
@@ -315,56 +322,100 @@ bool capture_loop(Session& session) {
     if (perf::enabled())
         recorder.emplace(perf::Stream{++streams,w,h,fps,video.hdr,video.packed},
                          perf::clock_ns(),perf::enqueue);
-    auto wait_for_tick=[&](uint64_t ns) {
-        const auto begin=recorder ? perf::clock_ns() : 0;
-        timer.wait(ns);
-        if (recorder) sample.sleep.add(perf::clock_ns()-begin);
+    using perf::Phase;
+    perf::Timeline timeline(origin,fps);
+    // AC-033. Phase boundaries and deadlines share the same QPC clock.
+    // Close each interval once. Keep the timeline across low-FPS audio
+    // service passes, even when a CSV bucket rolls over at the next tick.
+    auto finish=[&](Phase phase,uint64_t begin,perf::Duration& metric) {
+        if (!recorder) return;
+        const auto end=now();
+        metric.add(end-begin);
+        timeline.span(phase,begin,end);
+    };
+    auto wait_until=[&](uint64_t due,HANDLE arrival=nullptr) {
+        const auto begin=now();
+        if (begin>=due) return false;
+        if (recorder) timeline.mark(Phase::unknown,begin);
+        const bool signalled=timer.wait(due-begin,arrival);
+        if (recorder) {
+            const auto end=now();
+            sample.sleep.add(end-begin);
+            timeline.mark(Phase::unknown,(std::min)(due,end));
+            if (end>due) {
+                timeline.mark(Phase::wake,end);
+                sample.wake_late.add(end-due);
+            }
+        }
+        return signalled;
     };
     auto drain_audio=[&]{
-        const auto begin=recorder ? perf::clock_ns() : 0;
+        const auto begin=recorder ? now() : 0;
         uint64_t stamp;
         for (int i=0;i<16 && audio;++i) {
-            try {
-                if (!audio->next(pcm,stamp)) break;
-            } catch (const std::runtime_error& e) { mute(e); break; }
+            const auto read=recorder ? now() : 0;
+            bool available=false;
+            try { available=audio->next(pcm,stamp); }
+            catch (const std::runtime_error& e) { mute(e); }
+            finish(Phase::audio_read,read,sample.audio_read);
+            if (!available) break;
+            const auto write=recorder ? now() : 0;
             send_packet(s,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
                         uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data());
+            finish(Phase::audio_send,write,sample.audio_send);
         }
-        if (recorder) sample.audio.add(perf::clock_ns()-begin);
+        if (recorder) sample.audio.add(now()-begin);
     };
+    uint64_t sentId=0;
     while (!stop.stop_requested()) {
+        const auto controlStart=recorder ? now() : 0;
         if (session.poll()) return true;
         if (recorder && !perf::enabled()) recorder.reset();
+        finish(Phase::control,controlStart,sample.control);
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
         uint64_t t=now();
         // Even at low user-selected video rates, service WASAPI frequently.
         if (deadline>t+20'000'000) {
             drain_audio();
-            wait_for_tick(10'000'000);
+            wait_until((std::min)(deadline,now()+uint64_t{10'000'000}));
             continue;
         }
-        if (t<deadline) wait_for_tick(deadline-t);
+        std::optional<perf::Bind> binding;
+        if (recorder) binding.emplace(&sample);
+        if (t<deadline) {
+            HANDLE arrival=video.driver && video.opened && fr::capture::can_prepare(t,deadline)
+                ? video.driver->arrival_event() : nullptr;
+            if (wait_until(deadline,arrival)) {
+                const auto early=now();
+                if (fr::capture::can_prepare(early,deadline)) {
+                    video.driver->prepare_window();
+                    finish(Phase::video,early,sample.prepare);
+                }
+                wait_until(deadline);
+            }
+        }
         t=now();
         const auto started=recorder ? perf::clock_ns() : 0;
         if (recorder) sample.late.add(t>deadline ? t-deadline : 0);
+        tick=(std::max)(tick, (t-origin)/1'000'000'000*fps+
+                                   (t-origin)%1'000'000'000*fps/1'000'000'000);
+        const auto gap=recorder ? timeline.start(tick,t) : perf::Gap{};
         const bool check_mode=t-last_check>=1'000'000'000;
         if (check_mode) {
+            const auto checkStart=recorder ? now() : 0;
             check_route(local,peer);
             last_check=t;
             if (!same_display(w,h)) return true;
+            finish(Phase::control,checkStart,sample.control);
         }
-        // Discard missed deadlines instead of burning GPU time to catch up.
-        tick=(std::max)(tick, (t-origin)/1'000'000'000*fps+
-                                   (t-origin)%1'000'000'000*fps/1'000'000'000);
-        std::optional<perf::Bind> binding;
-        if (recorder) binding.emplace(&sample);
-        const auto poll_start=recorder ? perf::clock_ns() : 0;
+        const auto poll_start=recorder ? now() : 0;
         const auto result=video.poll(selector,select_source,t,check_mode);
-        if (recorder) sample.video_poll.add(perf::clock_ns()-poll_start);
+        finish(Phase::video,poll_start,sample.video_poll);
         auto source_mode=perf::Mode::Waiting;
         uint64_t sent_bytes=0;
         if (result==automatic::Result::Reconfigure) return true;
         drain_audio();
+        const auto verifyStart=recorder ? now() : 0;
         if (result==automatic::Result::Blocked) {
             source_mode=perf::Mode::Blocked;
             session.capture_state(fr::Retrying);
@@ -378,23 +429,32 @@ bool capture_loop(Session& session) {
             }
         } else if (result==automatic::Result::Picture && video.matches(selector,select_source)) {
             // Event-driven capture repeats static images only within one source.
-            const auto send_start=recorder ? perf::clock_ns() : 0;
+            finish(Phase::control,verifyStart,sample.control);
+            const auto send_start=recorder ? now() : 0;
             send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
                         origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data());
             if (recorder) {
-                sample.send.add(perf::clock_ns()-send_start);
+                finish(Phase::video_send,send_start,sample.send);
+                if (sample.collected) sentId=sample.collected_id;
+                sample.sent_id=sentId;
                 sent_bytes=video.image.size();
                 source_mode=video.opened ? perf::Mode::WGC : perf::Mode::DXGI;
             }
+            const auto statusStart=recorder ? now() : 0;
             session.capture_state(video.opened ? fr::AppFrames : fr::DesktopFrames);
             notice_at=0;
             announce(std::string(video.opened?"Fullscreen app ":"Display ")+mode+" / "+sound);
+            finish(Phase::control,statusStart,sample.control);
         } else {
             session.capture_state(fr::Waiting);
             announce("Waiting for capture / "+sound);
         }
         if (recorder) {
-            recorder->record(started,tick,source_mode,sample,sent_bytes);
+            if (!sent_bytes) {
+                sentId=0;
+                finish(Phase::control,verifyStart,sample.control);
+            }
+            recorder->record(started,tick,source_mode,sample,sent_bytes,gap);
             sample={};
         }
         ++tick;

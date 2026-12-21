@@ -163,13 +163,14 @@ int main() {
     // AC-028. HRESULT survives the retry interval but never leaks to a new clip.
     automatic_capture=true;
     Fake::frame_error=true;
-    CHECK(poll(7000)==Result::Blocked && video.image.empty());
+    // AC-034. A failed WGC poll destroys any deferred error and candidate.
+    CHECK(poll(7000)==Result::Blocked && video.image.empty() && !video.driver);
     CHECK(video.reason=="first frame - Polling failed (HRESULT 0x80070005)");
     CHECK(poll(7999)==Result::Blocked && video.reason.find("80070005")!=std::string::npos);
     Fake::frame_error=false;
     CHECK(poll(8000)==Result::Picture && video.reason.empty() && video.image[0]==2);
     Fake::frame_error=true;
-    CHECK(poll(8100)==Result::Blocked && video.reason=="frame - Polling failed (HRESULT 0x80070005)");
+    CHECK(poll(8100)==Result::Blocked && !video.driver && video.reason=="frame - Polling failed (HRESULT 0x80070005)");
     Fake::frame_error=false;
     automatic_capture=false;
     CHECK(poll(8101)==Result::Picture && video.reason.empty() && video.image[0]==1);
