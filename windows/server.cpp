@@ -339,12 +339,12 @@ bool capture_loop(Session& session) {
         drain_audio();
         if (result==automatic::Result::Blocked) {
             session.capture_state(fr::Retrying);
-            constexpr char reason[]="Fullscreen app capture unavailable. Video paused, retrying.";
-            announce(std::string(reason)+" / "+sound);
             if (t>=notice_at) {
-                fr::Header msg{fr::signature,fr::Blocked,sizeof(reason)-1,0,0,0,0,0};
+                const auto reason=video.notice();
+                announce(reason+" / "+sound);
+                fr::Header msg{fr::signature,fr::Blocked,uint32_t(reason.size()),0,0,0,0,0};
                 send_all(s,&msg,sizeof(msg));
-                send_all(s,reason,sizeof(reason)-1);
+                send_all(s,reason.data(),int(reason.size()));
                 notice_at=t+1'000'000'000;
             }
         } else if (result==automatic::Result::Picture && video.matches(selector,select_source)) {

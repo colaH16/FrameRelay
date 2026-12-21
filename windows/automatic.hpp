@@ -1,8 +1,11 @@
 #pragma once
 
+#include "capture_error.hpp"
 #include "geometry.hpp"
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace automatic {
@@ -19,6 +22,13 @@ struct Video {
     Retry retry{};
     uint64_t started=0;
     std::vector<uint8_t> image;
+    // AC-028. Why the current app target is blocked; empty otherwise.
+    // Only fixed stage names and CaptureError::diagnostic() appear here,
+    // never an arbitrary what() string.
+    std::string reason;
+    // AC-028. Failure recorded for retry.failed, restored while the retry
+    // timer holds that same target. Cleared whenever the target changes.
+    std::string failure;
 
     Video(std::unique_ptr<Driver> initial,bool use420)
         : driver(std::move(initial)), width(driver->width()), height(driver->height()),
@@ -43,42 +53,77 @@ struct Video {
     Result poll(Selector& selector,Select& select,uint64_t ns,bool check_mode) {
         if (!select()) {
             discard();
-            return selector.target && !selector.leave_at ? Result::Blocked : Result::Pending;
+            if (selector.target && !selector.leave_at) {
+                // AC-028. The current target could not be verified.
+                reason="target lookup";
+                return Result::Blocked;
+            }
+            reason.clear();
+            return Result::Pending;
         }
         const Target wanted=selector.target;
         if (opened!=wanted) {
             discard();
             opened=wanted;
             retry={};
+            failure.clear();
         }
-        if (retry.waiting(wanted,ns)) return Result::Blocked;
+        if (retry.waiting(wanted,ns)) {
+            // AC-028. failure belongs to retry.failed, which equals wanted here.
+            if (reason!=failure) reason=failure;
+            return Result::Blocked;
+        }
+        const char* stage="open";
         try {
             if (!driver) {
                 if (wanted) driver=std::make_unique<Driver>(reinterpret_cast<void*>(wanted.handle));
                 else driver=std::make_unique<Driver>();
             }
             if (!started) {
+                stage="setup";
                 if (driver->hdr()!=hdr || (!wanted &&
-                    (driver->width()!=width || driver->height()!=height)))
+                    (driver->width()!=width || driver->height()!=height))) {
+                    reason.clear();
                     return Result::Reconfigure;
+                }
                 if (driver->width()!=width || driver->height()!=height)
-                    throw std::runtime_error("Fullscreen capture dimensions changed.");
+                    throw CaptureError("Item size",driver->width(),driver->height(),width,height);
                 driver->set_packed420(packed);
                 started=ns;
-                if (!matches(selector,select)) return Result::Pending;
-            } else if (check_mode && !driver->source_current()) {
-                throw std::runtime_error("Capture source changed.");
+                if (!matches(selector,select)) {
+                    reason.clear();
+                    return Result::Pending;
+                }
+            } else if (check_mode) {
+                stage="source check";
+                if (!driver->source_current())
+                    throw std::runtime_error("Capture source changed.");
             }
+            stage=image.empty() ? "first frame" : "frame";
             driver->next(image);
-            if (image.empty() && ns-started>=3'000'000'000ULL)
+            if (image.empty() && ns-started>=3'000'000'000ULL) {
+                stage="first frame timeout (3s)";
                 throw std::runtime_error("Waiting for the first frame.");
-        } catch (const std::runtime_error&) {
+            }
+        } catch (const std::exception& error) {
             discard();
-            if (!wanted) throw;
+            if (!wanted) {
+                reason.clear();
+                throw;
+            }
+            failure=stage;
+            if (const auto* capture=dynamic_cast<const CaptureError*>(&error))
+                failure+=" - "+capture->diagnostic();
+            reason=failure;
             retry.pause(wanted,ns);
             return Result::Blocked;
         }
+        // AC-028. clear() on an empty string does not allocate.
+        reason.clear();
         return image.empty() ? Result::Pending : Result::Picture;
+    }
+    std::string notice() const {
+        return "App capture paused - "+reason+". Retrying.";
     }
 };
 } // namespace automatic

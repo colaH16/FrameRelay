@@ -6,6 +6,7 @@
 #endif
 
 #include "capture.hpp"
+#include "capture_error.hpp"
 
 // Win32 and classic COM first: unknwn.h must precede winrt/base.h so C++/WinRT
 // enables classic COM interop (com_ptr::as<> to IDirect3DDxgiInterfaceAccess).
@@ -193,14 +194,12 @@ void main420(uint3 id : SV_DispatchThreadID)
 }
 )hlsl";
 
-[[noreturn]] void fail(const char* what, HRESULT hr)
+[[noreturn]] void fail(automatic::Label what, HRESULT hr)
 {
-    char code[32];
-    std::snprintf(code, sizeof(code), " (HRESULT 0x%08lX)", static_cast<unsigned long>(hr));
-    throw std::runtime_error(std::string(what) + code);
+    throw automatic::CaptureError(what, static_cast<uint32_t>(hr));
 }
 
-void check(HRESULT hr, const char* what)
+void check(HRESULT hr, automatic::Label what)
 {
     if (FAILED(hr))
         fail(what, hr);
@@ -210,7 +209,7 @@ void check(HRESULT hr, const char* what)
 // std::runtime_error with a fixed message plus the code; the WinRT message text
 // is deliberately dropped.
 template <class F>
-decltype(auto) winrt_call(const char* what, F&& f)
+decltype(auto) winrt_call(automatic::Label what, F&& f)
 {
     try {
         return std::forward<F>(f)();
@@ -258,7 +257,9 @@ ComPtr<ID3DBlob> compile_shader(bool hdr, bool packed420)
             while (!message.empty() && (message.back() == '\0' || message.back() == '\n'))
                 message.pop_back();
         }
-        fail(message.c_str(), hr);
+        // Compiler output stays local to this exception. App diagnostics
+        // expose only the fixed pipeline stage for arbitrary runtime errors.
+        throw std::runtime_error(message + automatic::CaptureError::code_string(static_cast<uint32_t>(hr)));
     }
     return code;
 }
@@ -408,15 +409,15 @@ struct Capture::Impl {
     {
         const DpiScope dpi;
         if (!window)
-            throw std::runtime_error("Window handle is null");
+            throw automatic::CaptureError("Window handle is null");
         if (!winrt_call("Window capture support query failed",
                 [] { return wgc::GraphicsCaptureSession::IsSupported(); }))
-            throw std::runtime_error("Window capture is not supported on this system");
+            throw automatic::CaptureError("Window capture is not supported on this system");
 
         // Color space of the window's monitor decides HDR; no desktop fallback.
         monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
         if (!monitor || monitor != MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY))
-            throw std::runtime_error("Window is not on the primary display");
+            throw automatic::CaptureError("Window is not on the primary display");
         ComPtr<IDXGIAdapter1> adapter;
         ComPtr<IDXGIOutput5> unused;
         const DXGI_OUTPUT_DESC1 desc =
@@ -424,7 +425,7 @@ struct Capture::Impl {
         if (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
             hdr = true;
         else if (desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
-            throw std::runtime_error("Window display color space is neither HDR10 nor standard SDR");
+            throw automatic::CaptureError("Window display color space is neither HDR10 nor standard SDR");
         format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
 
         // WGC requires BGRA support on the device.
@@ -452,14 +453,14 @@ struct Capture::Impl {
                   winrt::put_abi(item)),
             "Creating the window capture item failed");
         if (!item)
-            throw std::runtime_error("Creating the window capture item failed");
+            throw automatic::CaptureError("Creating the window capture item failed");
 
         const winrt::Windows::Graphics::SizeInt32 size =
             winrt_call("Querying the window capture size failed", [&] { return item.Size(); });
         if (size.Width <= 0 || size.Height <= 0 ||
             size.Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             size.Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
-            throw std::runtime_error("Window has unsupported dimensions");
+            throw automatic::CaptureError("Window has unsupported dimensions");
         width = static_cast<uint32_t>(size.Width);
         height = static_cast<uint32_t>(size.Height);
 
@@ -511,9 +512,9 @@ struct Capture::Impl {
         if (monitor != MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY)) return false;
         if (closed->load(std::memory_order_acquire) || !IsWindow(window))
             return false;
-        const winrt::Windows::Graphics::SizeInt32 size = item.Size();
+        const auto size = winrt_call("Rechecking window size failed", [&] { return item.Size(); });
         if (size.Width != static_cast<int32_t>(width) || size.Height != static_cast<int32_t>(height))
-            return false;
+            throw automatic::CaptureError("Rechecked size", size.Width, size.Height, width, height);
         if (MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor)
             return false;
         ComPtr<IDXGIAdapter1> adapter;
@@ -617,7 +618,7 @@ struct Capture::Impl {
         throw std::runtime_error(notFound);
     }
 
-    void check_gpu(HRESULT hr, const char* what) const
+    void check_gpu(HRESULT hr, automatic::Label what) const
     {
         if (SUCCEEDED(hr))
             return;
@@ -654,9 +655,8 @@ struct Capture::Impl {
 
         // Pool format and size are fixed now; a change since construction
         // would otherwise go unnoticed.
-        if (!source_current())
-            throw std::runtime_error(
-                "Window closed, resized, moved display or HDR mode changed before capture started; recreate the capture");
+        if (!window_current())
+            throw automatic::CaptureError("Window or display changed at capture start");
     }
 
     void start_duplication()
@@ -664,8 +664,8 @@ struct Capture::Impl {
         const DpiScope dpi;
         check_gpu(output->DuplicateOutput1(device.Get(), 0, 1, &format,
                       duplication.ReleaseAndGetAddressOf()),
-            hdr ? "DuplicateOutput1 with FP16 format failed"
-                : "DuplicateOutput1 with BGRA8 format failed");
+            hdr ? automatic::Label("DuplicateOutput1 with FP16 format failed")
+                : automatic::Label("DuplicateOutput1 with BGRA8 format failed"));
 
         // DXGI converts to the requested format, so an HDR toggle since
         // construction would go unnoticed. Later ones lose duplication access.
@@ -778,7 +778,7 @@ struct Capture::Impl {
     bool acquire_window()
     {
         if (closed->load(std::memory_order_acquire))
-            throw std::runtime_error("Captured window was closed; recreate the capture");
+            throw automatic::CaptureError("Captured window was closed; recreate the capture");
 
         wgc::Direct3D11CaptureFrame newest{nullptr};
         // The pool holds 2 buffers; the bound only guards against a stream of
@@ -799,7 +799,7 @@ struct Capture::Impl {
             "Reading the window frame failed", [&] { return guard.get().ContentSize(); });
         if (content.Width != static_cast<int32_t>(width) ||
             content.Height != static_cast<int32_t>(height))
-            throw std::runtime_error("Captured window size changed; recreate the capture");
+            throw automatic::CaptureError("Frame size", content.Width, content.Height, width, height);
 
         const auto access = winrt_call("Reading the window frame failed", [&] {
             return guard.get()
@@ -812,11 +812,11 @@ struct Capture::Impl {
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
         if (desc.Format != format)
-            throw std::runtime_error(hdr
-                    ? "Captured window frame is not FP16; recreate the capture"
-                    : "Captured window frame is not BGRA8; recreate the capture");
-        if (desc.SampleDesc.Count != 1 || desc.Width < width || desc.Height < height)
-            throw std::runtime_error("Captured window frame dimensions changed; recreate the capture");
+            throw automatic::CaptureError("Window texture format mismatch");
+        if (desc.SampleDesc.Count != 1)
+            throw automatic::CaptureError("Unexpected multisampled window texture");
+        if (desc.Width < width || desc.Height < height)
+            throw automatic::CaptureError("Texture size", desc.Width, desc.Height, width, height);
 
         // Only the content rectangle is defined; never copy beyond it.
         const D3D11_BOX box{0, 0, 0, width, height, 1};

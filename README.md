@@ -21,13 +21,15 @@ Use only a trusted, isolated LAN. The stream includes the whole primary desktop 
 
 To stop, choose **Exit** from the tray. To remove, delete the startup item and EXE, remove the source and quit OBS before removing the plugin. The Windows settings live in `HKCU\\Software\\FrameRelay`.
 
-## Compare capture modes (build 10)
+## Compare capture modes (build 10 and later)
 
 In the Windows tray, set **Use app capture for fullscreen and borderless windows** and click **Save and listen**. On a connected Mac with both ends updated, use **Edit Windows settings** in the FrameRelay source properties and **Save and apply to Windows**. This changes the same saved Windows preference. Existing installations start with the option on. Saving a new record migrates Windows settings. Downgrading the EXE may require entering the addresses and rates again.
 
 - **On** uses app capture for fullscreen and borderless windows filling the primary monitor.
 - **Off** always sends the primary display, including other windows, notifications and separate overlays.
 - **Capture mode** reports the actual source independently of the preference. Look for **Display (DXGI)** or **Application (WGC)**. Waiting and Retrying indicate a transition or failure. Unavailable means no current report, including on older senders and during speed tests. Panel updates pause while editing to preserve drafts.
+
+Windows build 11 reports the failure stage under **Transmission** and in the existing macOS build 10 source status. For example, **setup - Item size** compares the window capture size with the stream size. **First frame timeout** means no completed frame was ready within three seconds. If Windows returns an HRESULT during capture setup or polling, include the code when reporting the problem. The diagnostic uses fixed labels and numbers and can appear in the OBS log. It omits window titles, paths, and process IDs. Retrying keeps the desktop hidden while app capture is unavailable. Switching the option off explicitly shares your display.
 
 For comparison, use the same game replay, display settings, send FPS and format. Wait for the reported source to settle after each change. Compare game frame times and GPU and CPU load alongside received FPS and skipped video ticks. Both fullscreen modes follow the switch in this test build.
 

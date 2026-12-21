@@ -214,7 +214,7 @@ static int connect_client(int srv) {
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=v6 ? fr::identity("0.1.5","10") : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
+    auto id=v6 ? fr::identity("0.1.6","11") : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -340,11 +340,12 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     // AC-023. A failed window capture clears video, leaves the connection
     // usable and can resume the very same format without another handshake.
     if (!build7) {
-        constexpr char pause[]="Fullscreen app capture unavailable. Video paused, retrying.";
+        // AC-028. The released #10 receiver should show the sender's diagnostic.
+        constexpr char pause[]="App capture paused - open - Creating the window capture item failed (HRESULT 0x80070005). Retrying.";
         blocked.size=sizeof(pause)-1;
         write_all(fd,&blocked,sizeof blocked);
         write_all(fd,pause,sizeof(pause)-1);
-        expect_label(src,"status","Fullscreen app capture unavailable");
+        expect_label(src,"status",pause);
         inject(fd,false,8,true);
         expect_label(src,"status","Receiving");
     }
@@ -534,7 +535,7 @@ int main(int argc,char **argv) {
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(v6 ? "Windows Sender 0.1.5 · Build 10 · Protocol 6" : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
+    controls &= sender==(v6 ? "Windows Sender 0.1.6 · Build 11 · Protocol 6" : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
                                      "Windows Sender 0.1.4 · Build 9 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");

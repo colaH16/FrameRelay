@@ -6,11 +6,12 @@
 struct Fake {
     static inline int desktops=0, windows=0;
     static inline bool fail=false, stalled=false, wrong_size=false;
+    static inline bool frame_error=false, logic_error=false;
     bool app=false, packed=false;
     Fake() { ++desktops; }
     explicit Fake(void*) : app(true) {
         ++windows;
-        if (fail) throw std::runtime_error("Open failed");
+        if (fail) throw std::runtime_error("Private Title C:/secret/app.exe");
     }
     uint32_t width() const { return app && wrong_size ? 320 : 3440; }
     uint32_t height() const { return 1440; }
@@ -18,6 +19,9 @@ struct Fake {
     bool source_current() const { return !fail; }
     void set_packed420(bool value) { packed=value; }
     void next(std::vector<uint8_t>& pixels) {
+        if (logic_error) throw std::logic_error("Private Title C:/secret/app.exe");
+        if (frame_error)
+            throw automatic::CaptureError("Polling failed",0x80070005u);
         if (!stalled) pixels.assign(1,uint8_t(app?2:1));
     }
 };
@@ -77,19 +81,29 @@ int main() {
     CHECK(!video.matches(live,select) && !video.driver && video.image.empty());
     Fake::fail=true;
     CHECK(poll(5)==Result::Blocked && video.image.empty() && Fake::windows==1);
+    // AC-028. Ordinary exception text must never enter the tray or OBS log.
+    CHECK(video.notice()=="App capture paused - open. Retrying.");
+    auto unknown=[] { return false; };
+    CHECK(video.poll(live,unknown,6*ms,false)==Result::Blocked);
+    CHECK(video.reason=="target lookup");
     CHECK(poll(1004)==Result::Blocked && Fake::windows==1 && Fake::desktops==1);
+    CHECK(video.reason=="open");
     Fake::fail=false;
     CHECK(poll(1005)==Result::Picture && video.image[0]==2 && video.driver->packed);
+    CHECK(video.reason.empty());
     Fake::fail=true;
     CHECK(poll(1050)==Result::Blocked && video.image.empty());
+    CHECK(video.reason=="source check");
     Fake::fail=false;
     focus=b;
     Fake::wrong_size=true;
     CHECK(poll(1100)==Result::Blocked && !video.driver);
+    CHECK(video.reason=="setup - Item size 320x1440, expected 3440x1440");
     Fake::wrong_size=false;
     Fake::stalled=true;
     CHECK(poll(2100)==Result::Pending && video.image.empty());
     CHECK(poll(5100)==Result::Blocked && Fake::desktops==1);
+    CHECK(video.reason=="first frame timeout (3s)");
     Fake::stalled=false;
     CHECK(poll(6100)==Result::Picture && video.image[0]==2);
     focus={};
@@ -109,5 +123,25 @@ int main() {
     automatic_capture=false;
     CHECK(!video.matches(live,select) && video.image.empty());
     CHECK(poll(6720)==Result::Picture && video.image[0]==1);
+    // AC-028. HRESULT survives the retry interval but never leaks to a new clip.
+    automatic_capture=true;
+    Fake::frame_error=true;
+    CHECK(poll(7000)==Result::Blocked && video.image.empty());
+    CHECK(video.reason=="first frame - Polling failed (HRESULT 0x80070005)");
+    CHECK(poll(7999)==Result::Blocked && video.reason.find("80070005")!=std::string::npos);
+    Fake::frame_error=false;
+    CHECK(poll(8000)==Result::Picture && video.reason.empty() && video.image[0]==2);
+    Fake::frame_error=true;
+    CHECK(poll(8100)==Result::Blocked && video.reason=="frame - Polling failed (HRESULT 0x80070005)");
+    Fake::frame_error=false;
+    automatic_capture=false;
+    CHECK(poll(8101)==Result::Picture && video.reason.empty() && video.image[0]==1);
+    automatic_capture=true;
+    Fake::logic_error=true;
+    CHECK(poll(8200)==Result::Blocked && video.image.empty());
+    CHECK(video.notice()=="App capture paused - first frame. Retrying.");
+    Fake::logic_error=false;
+    CHECK(poll(9199)==Result::Blocked && video.reason=="first frame");
+    CHECK(poll(9200)==Result::Picture && video.reason.empty() && video.image[0]==2);
     std::cout<<"Auto capture checks passed\n";
 }
