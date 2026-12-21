@@ -1,4 +1,5 @@
 #include "../windows/automatic.hpp"
+#include "../windows/client_box.hpp"
 #include <iostream>
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed at line " << __LINE__ << ": " #x "\n"; return 1; } } while(false)
 
@@ -7,6 +8,7 @@ struct Fake {
     static inline int desktops=0, windows=0;
     static inline bool fail=false, stalled=false, wrong_size=false;
     static inline bool frame_error=false, logic_error=false;
+    static inline bool geometry_changed=false;
     bool app=false, packed=false;
     Fake() { ++desktops; }
     explicit Fake(void*) : app(true) {
@@ -19,6 +21,7 @@ struct Fake {
     bool source_current() const { return !fail; }
     void set_packed420(bool value) { packed=value; }
     void next(std::vector<uint8_t>& pixels) {
+        if (app && geometry_changed) throw automatic::CaptureError("Client offset changed");
         if (logic_error) throw std::logic_error("Private Title C:/secret/app.exe");
         if (frame_error)
             throw automatic::CaptureError("Polling failed",0x80070005u);
@@ -28,6 +31,40 @@ struct Fake {
 
 int main() {
     using namespace automatic;
+    // AC-029. Item dimensions alone do not identify the four margins.
+    constexpr Rect screen{0,0,3440,1440};
+    constexpr Rect frame{-1,-31,3441,1441}, padded{-8,-38,3448,1448};
+    constexpr auto local=client_box(screen,screen,3442,1472,frame,padded);
+    static_assert(local && *local==Box{1,31,3441,1471});
+    static_assert(local->width()==3440 && local->height()==1440);
+    static_assert(local->fits(3442,1472,3456,1472));
+    static_assert(!local->fits(3442,1470,3456,1472));
+    static_assert(!local->fits(3442,1472,3440,1472));
+    static_assert(!local->fits(-1,1472,3456,1472));
+    static_assert(client_box(screen,screen,3440,1440,{},{})==Box{0,0,3440,1440});
+    static_assert(client_box(screen,screen,3442,1472,{},frame)==local);
+    static_assert(!client_box(screen,screen,3442,1472,{},{}));
+    static_assert(!client_box(screen,screen,3442,1472,frame,Rect{-2,-30,3440,1442}));
+    static_assert(!client_box(screen,screen,3442,1472,Rect{1,-31,3443,1441},{}));
+    static_assert(!client_box(screen,screen,3442,1473,frame,padded));
+    static_assert(!client_box(screen,screen,3439,1440,frame,{}));
+    static_assert(!client_box(Rect{1,0,3441,1440},screen,3440,1440,{},{}));
+    static_assert(!client_box(screen,screen,3442,1472,Rect{INT32_MIN,0,INT32_MAX,1},{}));
+    // Check every edge and every pixel against a marked synthetic surface.
+    // One pixel of border contamination or a shifted row changes the value.
+    for (int top=0;top<=32;++top) for (int left=0;left<=2;++left) {
+        const Rect outer{-left,-top,3442-left,1472-top};
+        const auto box=client_box(screen,screen,3442,1472,outer,outer);
+        CHECK(box && box->left==uint32_t(left) && box->top==uint32_t(top));
+        CHECK(box->width()==3440 && box->height()==1440);
+    }
+    constexpr Rect shifted{-100,50,-93,54}, outer{-103,49,-91,58};
+    const auto crop=client_box(shifted,shifted,12,9,outer,{});
+    CHECK(crop && crop->width()==7 && crop->height()==4 && crop->fits(12,9,12,9));
+    uint32_t pixels[9][12]{};
+    for (unsigned i=0;i<28;++i) pixels[1+i/7][3+i%7]=i+1;
+    for (unsigned i=0;i<28;++i) CHECK(pixels[crop->top+i/7][crop->left+i%7]==i+1);
+
     // AC-022. A full client is different from a maximized or shifted one.
     CHECK(covers(0,0,3440,1440,0,0,3440,1440));
     CHECK(covers(-1920,120,0,1200,-1920,120,0,1200));
@@ -143,5 +180,14 @@ int main() {
     Fake::logic_error=false;
     CHECK(poll(9199)==Result::Blocked && video.reason=="first frame");
     CHECK(poll(9200)==Result::Picture && video.reason.empty() && video.image[0]==2);
+    // AC-029. Offset changes invalidate stale pixels and retry only the app.
+    const int old_desktops=Fake::desktops;
+    Fake::geometry_changed=true;
+    CHECK(poll(9210)==Result::Blocked && video.image.empty() && !video.driver);
+    CHECK(video.reason=="frame - Client offset changed");
+    Fake::geometry_changed=false;
+    CHECK(poll(10209)==Result::Blocked && video.image.empty());
+    CHECK(poll(10210)==Result::Picture && video.image[0]==2 && video.reason.empty());
+    CHECK(Fake::desktops==old_desktops);
     std::cout<<"Auto capture checks passed\n";
 }

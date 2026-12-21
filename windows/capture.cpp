@@ -7,12 +7,14 @@
 
 #include "capture.hpp"
 #include "capture_error.hpp"
+#include "client_box.hpp"
 
 // Win32 and classic COM first: unknwn.h must precede winrt/base.h so C++/WinRT
 // enables classic COM interop (com_ptr::as<> to IDirect3DDxgiInterfaceAccess).
 #include <windows.h>
 #include <unknwn.h>
 #include <inspectable.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -28,6 +30,7 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -290,6 +293,50 @@ private:
     DPI_AWARENESS_CONTEXT old_;
 };
 
+// AC-029. All rectangles must use physical pixels. Only a decorated item
+// needs a DWM query. Never infer the client origin from symmetric padding.
+automatic::Box measure_client(HWND window, HMONITOR monitor, int32_t item_w, int32_t item_h)
+{
+    const DpiScope dpi;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof mi;
+    RECT local{};
+    if (!AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) ||
+        !GetMonitorInfoW(monitor, &mi) || !(mi.dwFlags & MONITORINFOF_PRIMARY) ||
+        IsIconic(window) || !GetClientRect(window, &local))
+        throw automatic::CaptureError("Cannot verify fullscreen client");
+
+    POINT a{local.left, local.top}, b{local.right, local.bottom};
+    if (!ClientToScreen(window, &a) || !ClientToScreen(window, &b) || IsIconic(window))
+        throw automatic::CaptureError("Cannot map fullscreen client");
+    const automatic::Rect client{std::min(a.x,b.x), std::min(a.y,b.y),
+                                 std::max(a.x,b.x), std::max(a.y,b.y)};
+    const auto rect = [](const RECT& r) -> automatic::Rect {
+        return {r.left, r.top, r.right, r.bottom};
+    };
+    const auto screen = rect(mi.rcMonitor);
+    if (client != screen)
+        throw automatic::CaptureError("Client no longer fills primary display");
+    const auto extent = automatic::detail::extent(client);
+    if (!extent)
+        throw automatic::CaptureError("Invalid client dimensions");
+    std::optional<automatic::Rect> frame, outer;
+    if (extent->w != item_w || extent->h != item_h) {
+        RECT bounds{};
+        if (DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                  &bounds, sizeof bounds) == S_OK)
+            frame = rect(bounds);
+        if (GetWindowRect(window, &bounds))
+            outer = rect(bounds);
+    }
+    const auto box = automatic::client_box(client, screen, item_w, item_h, frame, outer);
+    if (!box)
+        throw automatic::CaptureError("Unverified item bounds", item_w, item_h,
+            uint32_t(extent->w), uint32_t(extent->h));
+    return *box;
+}
+
 class AcquiredFrame {
 public:
     explicit AcquiredFrame(IDXGIOutputDuplication* duplication) : duplication_(duplication) {}
@@ -365,6 +412,9 @@ struct Capture::Impl {
 
     // Window capture (Windows.Graphics.Capture); window is null for the desktop.
     HWND window = nullptr;
+    // WGC owns the complete item. The shader and wire only see the client.
+    winrt::Windows::Graphics::SizeInt32 itemSize{};
+    automatic::Box clientBox{};
     wdx::Direct3D11::IDirect3DDevice winrtDevice{nullptr};
     wgc::GraphicsCaptureItem item{nullptr};
     wgc::Direct3D11CaptureFramePool pool{nullptr};
@@ -461,8 +511,10 @@ struct Capture::Impl {
             size.Width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
             size.Height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
             throw automatic::CaptureError("Window has unsupported dimensions");
-        width = static_cast<uint32_t>(size.Width);
-        height = static_cast<uint32_t>(size.Height);
+        itemSize = size;
+        clientBox = measure_client(window, monitor, size.Width, size.Height);
+        width = clientBox.width();
+        height = clientBox.height();
 
         // Last step, so a throw above never leaves a registered handler.
         const std::shared_ptr<std::atomic<bool>> flag = closed;
@@ -513,8 +565,11 @@ struct Capture::Impl {
         if (closed->load(std::memory_order_acquire) || !IsWindow(window))
             return false;
         const auto size = winrt_call("Rechecking window size failed", [&] { return item.Size(); });
-        if (size.Width != static_cast<int32_t>(width) || size.Height != static_cast<int32_t>(height))
-            throw automatic::CaptureError("Rechecked size", size.Width, size.Height, width, height);
+        if (size.Width != itemSize.Width || size.Height != itemSize.Height)
+            throw automatic::CaptureError("Rechecked size", size.Width, size.Height,
+                uint32_t(itemSize.Width), uint32_t(itemSize.Height));
+        if (measure_client(window, monitor, size.Width, size.Height) != clientBox)
+            throw automatic::CaptureError("Client offset changed");
         if (MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor)
             return false;
         ComPtr<IDXGIAdapter1> adapter;
@@ -644,10 +699,8 @@ struct Capture::Impl {
     {
         const wdx::DirectXPixelFormat pixel = hdr ? wdx::DirectXPixelFormat::R16G16B16A16Float
                                                   : wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
-        const winrt::Windows::Graphics::SizeInt32 size{
-            static_cast<int32_t>(width), static_cast<int32_t>(height)};
         pool = winrt_call("Creating the window frame pool failed", [&] {
-            return wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice, pixel, 2, size);
+            return wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice, pixel, 2, itemSize);
         });
         session = winrt_call("Creating the window capture session failed",
             [&] { return pool.CreateCaptureSession(item); });
@@ -797,9 +850,9 @@ struct Capture::Impl {
 
         const winrt::Windows::Graphics::SizeInt32 content = winrt_call(
             "Reading the window frame failed", [&] { return guard.get().ContentSize(); });
-        if (content.Width != static_cast<int32_t>(width) ||
-            content.Height != static_cast<int32_t>(height))
-            throw automatic::CaptureError("Frame size", content.Width, content.Height, width, height);
+        if (content.Width != itemSize.Width || content.Height != itemSize.Height)
+            throw automatic::CaptureError("Frame size", content.Width, content.Height,
+                uint32_t(itemSize.Width), uint32_t(itemSize.Height));
 
         const auto access = winrt_call("Reading the window frame failed", [&] {
             return guard.get()
@@ -815,11 +868,16 @@ struct Capture::Impl {
             throw automatic::CaptureError("Window texture format mismatch");
         if (desc.SampleDesc.Count != 1)
             throw automatic::CaptureError("Unexpected multisampled window texture");
-        if (desc.Width < width || desc.Height < height)
-            throw automatic::CaptureError("Texture size", desc.Width, desc.Height, width, height);
+        if (!clientBox.fits(content.Width, content.Height, desc.Width, desc.Height))
+            throw automatic::CaptureError("Texture size", desc.Width, desc.Height,
+                clientBox.right, clientBox.bottom);
 
-        // Only the content rectangle is defined; never copy beyond it.
-        const D3D11_BOX box{0, 0, 0, width, height, 1};
+        // A style change can move the client even if the item size stays
+        // constant. Invalidate the old readbacks instead of shifting the crop.
+        if ((width != uint32_t(content.Width) || height != uint32_t(content.Height)) &&
+            measure_client(window, monitor, content.Width, content.Height) != clientBox)
+            throw automatic::CaptureError("Client offset changed");
+        const D3D11_BOX box{clientBox.left, clientBox.top, 0, clientBox.right, clientBox.bottom, 1};
         context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
         return true;
     }

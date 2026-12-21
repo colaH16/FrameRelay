@@ -23,8 +23,8 @@ public:
     // falls back to the desktop. The caller is responsible for choosing a
     // permitted, capturable window, keeping the handle valid, handling
     // minimize and source switches, and initializing the WinRT apartment
-    // (MTA) on the calling thread beforehand. Size is the capture item size at
-    // construction; HDR follows the color space of the window's monitor.
+    // (MTA) on the calling thread beforehand. Size is the fullscreen client area. The
+    // capture item can include extra borders. HDR follows the monitor.
     // Cursor and border settings are left at system defaults.
     explicit Capture(void* window);
 
