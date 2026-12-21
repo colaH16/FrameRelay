@@ -8,6 +8,7 @@
 #include "devices.hpp"
 #include "rates.hpp"
 #include "startup.hpp"
+#include "profile_writer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -972,6 +973,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
             return 4;
         if (!startup_self_test())
             return 5;
+        if (!fr::perf::writer_self_test()) return 6;
         return self_test();
     }
 
@@ -1012,6 +1014,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     icon.hIcon = wc.hIcon;
     refresh(hwnd, NIM_ADD);
 
+    if (std::wcscmp(args, L"--profile") == 0) fr::perf::start_writer();
     const auto saved = store.load();
     if (saved.valid()) {
         {
@@ -1035,6 +1038,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         worker.join();
     }
     if (inspector.joinable()) inspector.join();
+    fr::perf::stop_writer();
     WSACleanup();
     CloseHandle(singleton);
     return 0;

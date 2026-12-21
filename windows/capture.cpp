@@ -30,6 +30,8 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
+#include "gpu_profile.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -409,6 +411,7 @@ struct Capture::Impl {
     std::size_t pending = 0;
     bool ready = false;
     bool submittedAny = false;
+    fr::perf::GpuProfile gpu;
 
     // Window capture (Windows.Graphics.Capture); window is null for the desktop.
     HWND window = nullptr;
@@ -794,6 +797,14 @@ struct Capture::Impl {
             "Creating the shader constants failed");
     }
 
+    void copy_source(ID3D11Texture2D* texture, const D3D11_BOX* box)
+    {
+        auto* stats = fr::perf::active;
+        if (stats) gpu.begin_copy(context.Get(), *stats, pending < kRingSize);
+        context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture, 0, box);
+        if (stats) gpu.stamp(context.Get(), 1);
+    }
+
     // Copies a new desktop image, if any, so the frame can be released at once.
     bool acquire()
     {
@@ -819,10 +830,13 @@ struct Capture::Impl {
                         : "Captured frame is not BGRA8; recreate the capture");
             if (desc.Width != width || desc.Height != height || desc.SampleDesc.Count != 1)
                 throw std::runtime_error("Captured frame dimensions changed; recreate the capture");
-            context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture.Get(), 0, nullptr);
+            copy_source(texture.Get(), nullptr);
         }
         resource.Reset();
-        check_gpu(frame.release(), "ReleaseFrame failed");
+        const HRESULT released = frame.release();
+        if (FAILED(released) && fr::perf::active)
+            gpu.finish(context.Get(), false);
+        check_gpu(released, "ReleaseFrame failed");
         return fresh;
     }
 
@@ -878,12 +892,26 @@ struct Capture::Impl {
             measure_client(window, monitor, content.Width, content.Height) != clientBox)
             throw automatic::CaptureError("Client offset changed");
         const D3D11_BOX box{clientBox.left, clientBox.top, 0, clientBox.right, clientBox.bottom, 1};
-        context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture.Get(), 0, &box);
+        copy_source(texture.Get(), &box);
         return true;
+    }
+
+    bool acquire_source()
+    {
+        auto* stats = fr::perf::active;
+        const auto start = stats ? fr::perf::clock_ns() : 0;
+        const bool fresh = window ? acquire_window() : acquire();
+        if (stats) {
+            stats->acquire.add(fr::perf::clock_ns() - start);
+            if (fresh) ++stats->acquired;
+        }
+        return fresh;
     }
 
     void submit()
     {
+        auto* stats = fr::perf::active;
+        const auto start = stats ? fr::perf::clock_ns() : 0;
         ID3D11ShaderResourceView* srv = sourceView.Get();
         ID3D11UnorderedAccessView* uav = packedView.Get();
         ID3D11Buffer* constants = params.Get();
@@ -891,33 +919,55 @@ struct Capture::Impl {
         context->CSSetConstantBuffers(0, 1, &constants);
         context->CSSetShaderResources(0, 1, &srv);
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        if (stats) gpu.stamp(context.Get(), 2);
         context->Dispatch((blocks + 7) / 8, (rows + 7) / 8, 1);
+        if (stats) gpu.stamp(context.Get(), 3);
 
         srv = nullptr;
         uav = nullptr;
         context->CSSetShaderResources(0, 1, &srv);
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 
+        if (stats) gpu.stamp(context.Get(), 4);
         context->CopyResource(staging[(oldest + pending) % kRingSize].Get(), packed.Get());
+        if (stats) {
+            gpu.stamp(context.Get(), 5);
+            gpu.finish(context.Get(), true);
+        }
         context->Flush(); // DO_NOT_WAIT polling does not guarantee submission
         ++pending;
         submittedAny = true;
+        if (stats) {
+            stats->submit.add(fr::perf::clock_ns() - start);
+            ++stats->submitted;
+        }
     }
 
     // Delivers the newest finished slot and drops anything older.
     bool collect(std::vector<uint8_t>& out)
     {
+        auto* stats = fr::perf::active;
         for (std::size_t i = pending; i-- > 0;) {
             ID3D11Buffer* buffer = staging[(oldest + i) % kRingSize].Get();
             D3D11_MAPPED_SUBRESOURCE mapped{};
+            const auto mapStart = stats ? fr::perf::clock_ns() : 0;
             const HRESULT hr =
                 context->Map(buffer, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-            if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+            if (stats) stats->map.add(fr::perf::clock_ns() - mapStart);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                if (stats) ++stats->map_busy;
                 continue;
+            }
             check_gpu(hr, "Mapping a readback buffer failed");
             const MappedBuffer guard(context.Get(), buffer);
             out.resize(bytes);
+            const auto copyStart = stats ? fr::perf::clock_ns() : 0;
             std::memcpy(out.data(), mapped.pData, bytes);
+            if (stats) {
+                stats->memcpy_time.add(fr::perf::clock_ns() - copyStart);
+                ++stats->collected;
+                stats->discarded += i; // Older staging slots superseded by this one.
+            }
             oldest = (oldest + i + 1) % kRingSize;
             pending -= i + 1;
             return true;
@@ -931,17 +981,21 @@ struct Capture::Impl {
             if (!shader) select_mode(false);
             initialize();
         }
+        if (auto* stats = fr::perf::active) {
+            gpu.poll(device.Get(), context.Get(), *stats);
+            if (pending == kRingSize) ++stats->ring_full;
+        }
         if (window) {
             // WGC does not coalesce: a full pool stalls on stale frames, so
             // always drain and keep the newest image until the ring has room.
             // source is only submitted after a full content-sized copy.
-            if (acquire_window())
+            if (acquire_source())
                 dirty = true;
             if (dirty && pending < kRingSize) {
                 submit();
                 dirty = false;
             }
-        } else if (pending < kRingSize && acquire()) {
+        } else if (pending < kRingSize && acquire_source()) {
             // With the ring full, leave the desktop frame queued; DXGI coalesces
             // updates, so a later call still gets the latest image.
             submit();
@@ -968,6 +1022,8 @@ bool Capture::source_current() const { return impl_->source_current(); }
 
 void check_shader()
 {
+    if (!fr::perf::GpuProfile::check_timing())
+        throw std::runtime_error("GPU timing validation failed");
     for (const bool hdr : {false, true})
         for (const bool packed420 : {false, true})
             compile_shader(hdr, packed420);

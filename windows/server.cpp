@@ -21,6 +21,10 @@
 #include "control.hpp"
 #include "devices.hpp"
 #include "rates.hpp"
+#include "profile.hpp"
+#include "profile_writer.hpp"
+#include <atomic>
+#include <optional>
 
 void status(std::string message);
 namespace {
@@ -303,7 +307,21 @@ bool capture_loop(Session& session) {
     };
     uint64_t notice_at=0;
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
+    // AC-030. One stream id per capture loop, including restarts after a speed test.
+    namespace perf=fr::perf;
+    static std::atomic<uint64_t> streams{0};
+    std::optional<perf::Recorder> recorder;
+    perf::Bucket sample{};
+    if (perf::enabled())
+        recorder.emplace(perf::Stream{++streams,w,h,fps,video.hdr,video.packed},
+                         perf::clock_ns(),perf::enqueue);
+    auto wait_for_tick=[&](uint64_t ns) {
+        const auto begin=recorder ? perf::clock_ns() : 0;
+        timer.wait(ns);
+        if (recorder) sample.sleep.add(perf::clock_ns()-begin);
+    };
     auto drain_audio=[&]{
+        const auto begin=recorder ? perf::clock_ns() : 0;
         uint64_t stamp;
         for (int i=0;i<16 && audio;++i) {
             try {
@@ -312,19 +330,23 @@ bool capture_loop(Session& session) {
             send_packet(s,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
                         uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data());
         }
+        if (recorder) sample.audio.add(perf::clock_ns()-begin);
     };
     while (!stop.stop_requested()) {
         if (session.poll()) return true;
+        if (recorder && !perf::enabled()) recorder.reset();
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
         uint64_t t=now();
         // Even at low user-selected video rates, service WASAPI frequently.
         if (deadline>t+20'000'000) {
             drain_audio();
-            timer.wait(10'000'000);
+            wait_for_tick(10'000'000);
             continue;
         }
-        if (t<deadline) timer.wait(deadline-t);
+        if (t<deadline) wait_for_tick(deadline-t);
         t=now();
+        const auto started=recorder ? perf::clock_ns() : 0;
+        if (recorder) sample.late.add(t>deadline ? t-deadline : 0);
         const bool check_mode=t-last_check>=1'000'000'000;
         if (check_mode) {
             check_route(local,peer);
@@ -334,10 +356,17 @@ bool capture_loop(Session& session) {
         // Discard missed deadlines instead of burning GPU time to catch up.
         tick=(std::max)(tick, (t-origin)/1'000'000'000*fps+
                                    (t-origin)%1'000'000'000*fps/1'000'000'000);
+        std::optional<perf::Bind> binding;
+        if (recorder) binding.emplace(&sample);
+        const auto poll_start=recorder ? perf::clock_ns() : 0;
         const auto result=video.poll(selector,select_source,t,check_mode);
+        if (recorder) sample.video_poll.add(perf::clock_ns()-poll_start);
+        auto source_mode=perf::Mode::Waiting;
+        uint64_t sent_bytes=0;
         if (result==automatic::Result::Reconfigure) return true;
         drain_audio();
         if (result==automatic::Result::Blocked) {
+            source_mode=perf::Mode::Blocked;
             session.capture_state(fr::Retrying);
             if (t>=notice_at) {
                 const auto reason=video.notice();
@@ -349,14 +378,24 @@ bool capture_loop(Session& session) {
             }
         } else if (result==automatic::Result::Picture && video.matches(selector,select_source)) {
             // Event-driven capture repeats static images only within one source.
+            const auto send_start=recorder ? perf::clock_ns() : 0;
             send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
                         origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data());
+            if (recorder) {
+                sample.send.add(perf::clock_ns()-send_start);
+                sent_bytes=video.image.size();
+                source_mode=video.opened ? perf::Mode::WGC : perf::Mode::DXGI;
+            }
             session.capture_state(video.opened ? fr::AppFrames : fr::DesktopFrames);
             notice_at=0;
             announce(std::string(video.opened?"Fullscreen app ":"Display ")+mode+" / "+sound);
         } else {
             session.capture_state(fr::Waiting);
             announce("Waiting for capture / "+sound);
+        }
+        if (recorder) {
+            recorder->record(started,tick,source_mode,sample,sent_bytes);
+            sample={};
         }
         ++tick;
     }

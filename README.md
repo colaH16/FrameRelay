@@ -120,3 +120,38 @@ Set `FR_LEGACY=1` for a protocol 3 sender and optionally `FR_RST=1` for a reset 
 ## Credits
 
 The raw video plane layout and asynchronous delivery design are adapted from [YorVeX/xObsBeam](https://github.com/YorVeX/xObsBeam). See [the upstream MIT notice](LICENSE-Beam). FrameRelay uses its own sender, stream headers and native receiver. It is an independent project.
+
+## Optional sender profiling (Windows build 13)
+
+Exit any running sender, then launch `./FrameRelay.exe --profile` in PowerShell.
+The flag applies only to that process. Launch normally to turn profiling off.
+Use the same settings and OBS receiver. No OBS update or game hook is needed.
+Each profiled launch attempts to create a separate CSV under
+`%LOCALAPPDATA%\FrameRelay\Diagnostics`. Exit via the tray to drain pending rows.
+If the writer cannot create or write the file, streaming continues. Check for a
+new CSV before testing. The file grows during profiling, so exit when finished.
+Keep the file local and remove it after analysis if desired.
+
+- Rows cover approximately one second, split by actual output mode and stream.
+  A reconnect, speed test or settings restart starts a new stream. Times are
+  relative to that stream. A gap in the row index indicates discarded telemetry.
+  Transitions and the last row may be short. Only completed iterations contribute.
+- `ticks` counts processed video slots and `missed_ticks` counts skipped scheduling
+  slots. Waiting and blocked slots have no sent frame. `fresh_sent` counts a new
+  readback and `repeat_sent` counts reuse of the last buffer. Neither compares
+  pixel content. These are sender counts, independent of OBS reception.
+- CPU timings are elapsed nanoseconds. Each stage reports count, mean and peak.
+  Missing samples have count zero and blank times. Timer waits are intentional,
+  lateness is relative to the next scheduled slot. Audio includes its socket writes.
+  Video poll includes acquisition, submission, nonblocking map attempts and CPU
+  copy. Do not sum nested timings. Video send includes socket backpressure and
+  does not measure receiver delivery or CPU utilization.
+- GPU timestamps sample one in six source copies. The three intervals cover the
+  source copy, conversion and packing dispatch, and staging copy. They are counted
+  in the row where results become available. They exclude the OS capture
+  producer. Invalid or skipped samples are counted and pending results can be
+  lost on teardown. A busy map can be normal while an older slot is available.
+  Discarded slots are older readbacks superseded by a newer completed image.
+- Compare normal and profiled runs using the same scene. Use a separate game
+  frame trace for FPS and display timing. Sender measurements alone cannot
+  attribute game frame loss or establish end-to-end latency.
