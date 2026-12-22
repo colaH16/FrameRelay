@@ -5,6 +5,7 @@
 
 #include "../common/wire.hpp"
 #include "../common/handshake.hpp"
+#include "app_icon.hpp"
 #include "devices.hpp"
 #include "rates.hpp"
 #include "startup.hpp"
@@ -988,14 +989,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (WSAStartup(MAKEWORD(2,2), &data))
         return 1;
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
-    WNDCLASSW wc{};
+    // Keep both sizes alive for the window and any TaskbarCreated re-registration.
+    const auto large_icon = fr::load_app_icon(instance, SM_CXICON, SM_CYICON);
+    const auto small_icon = fr::load_app_icon(instance, SM_CXSMICON, SM_CYSMICON);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof wc;
     wc.hInstance = instance;
     wc.lpfnWndProc = proc;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = large_icon ? large_icon.get() : LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = small_icon ? small_icon.get() : wc.hIcon;
     wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
     wc.lpszClassName = L"FrameRelay.Sender";
-    if (!RegisterClassW(&wc))
+    if (!RegisterClassExW(&wc))
         return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_SYSMENU | WS_CAPTION;
     RECT box{0, 0, 524, 560};
@@ -1003,15 +1009,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT,
                                 CW_USEDEFAULT, box.right-box.left, box.bottom-box.top,
                                 nullptr, nullptr, instance, nullptr);
-    if (!hwnd)
+    if (!hwnd) {
+        UnregisterClassW(wc.lpszClassName, instance);
         return 1;
+    }
     window.store(hwnd);
     icon.cbSize = sizeof icon;
     icon.hWnd = hwnd;
     icon.uID = 1;
     icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     icon.uCallbackMessage = tray_event;
-    icon.hIcon = wc.hIcon;
+    icon.hIcon = wc.hIconSm;
     refresh(hwnd, NIM_ADD);
 
     if (std::wcscmp(args, L"--profile") == 0) fr::perf::start_writer();
@@ -1038,6 +1046,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         worker.join();
     }
     if (inspector.joinable()) inspector.join();
+    UnregisterClassW(wc.lpszClassName, instance);
     fr::perf::stop_writer();
     WSACleanup();
     CloseHandle(singleton);
