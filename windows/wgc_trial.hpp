@@ -1,0 +1,76 @@
+#pragma once
+// AC-037. Process-local. Set once in wWinMain before starting any worker.
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+#include <utility>
+
+namespace fr::trial {
+enum class Mode { normal, interval8, pool3 };
+inline Mode requested = Mode::normal;
+
+struct Options {
+    bool profile{}, invalid{};
+    Mode mode{};
+};
+constexpr Options parse(std::wstring_view args) noexcept {
+    if (args == L"--profile") return {true, false, Mode::normal};
+    if (args == L"--profile --wgc-8ms") return {true, false, Mode::interval8};
+    if (args == L"--profile --wgc-pool3") return {true, false, Mode::pool3};
+    // Never silently run an ambiguous trial as a valid measurement.
+    return {false, args.find(L"--wgc") != args.npos || args.find(L"--profile") != args.npos, Mode::normal};
+}
+enum class Status : unsigned {
+    absent, baseline, applied, unsupported, mismatch, failed
+};
+struct Config {
+    Mode mode{};
+    Status status{};
+    unsigned pool{};
+    int64_t interval = -1; // Readback, 100 ns units. Negative means unknown.
+    bool operator==(const Config&) const = default;
+};
+constexpr int64_t interval8 = 80'000;
+
+// setup builds a fresh pool and session. A failed trial must never be reused
+// for the control. Let ordinary startup errors reach existing capture guards.
+template<class Setup, class Reset>
+Config start(Mode mode, Setup setup, Reset reset) {
+    Config c{mode, Status::baseline, 2};
+    if (mode != Mode::normal) {
+        c.pool = mode == Mode::pool3 ? 3 : 2;
+        try {
+            c.status = setup(mode, c);
+            if (c.status == Status::applied) return c;
+        } catch (...) { c.status = Status::failed; }
+        reset();
+        c.pool = 2;
+        c.interval = -1;
+    }
+    setup(Mode::normal, c);
+    return c;
+}
+
+// AC-038. The callback never holds a reference to a row, capture or writer.
+constexpr std::size_t bins = 6;
+using Counts = std::array<uint64_t, bins>;
+constexpr std::size_t bin(uint64_t ns) noexcept {
+    return ns < 5'000'000 ? 0 : ns < 10'000'000 ? 1 : ns < 15'000'000 ? 2 :
+           ns < 17'000'000 ? 3 : ns < 20'000'000 ? 4 : 5;
+}
+struct Arrivals {
+    std::atomic<uint64_t> previous{};
+    std::array<std::atomic<uint64_t>, bins> counts{};
+    void add(uint64_t now) noexcept {
+        const auto last=previous.exchange(now,std::memory_order_relaxed);
+        if (last && now>last)
+            counts[bin(now-last)].fetch_add(1,std::memory_order_relaxed);
+    }
+    void drain(Counts& dst) noexcept {
+        for (std::size_t i=0;i<bins;++i)
+            dst[i]+=counts[i].exchange(0,std::memory_order_relaxed);
+    }
+};
+} // namespace fr::trial

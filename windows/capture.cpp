@@ -27,12 +27,15 @@
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include "gpu_profile.hpp"
+#include "profile_writer.hpp"
+#include "wgc_trial.hpp"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +61,30 @@ namespace {
 
 namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wdx = winrt::Windows::Graphics::DirectX;
+
+// AC-037. Older projections can still build the control and pool trials.
+template<class Session>
+fr::trial::Status configure_interval(const Session& s, bool change, fr::trial::Config& config)
+{
+    using namespace fr::trial;
+    using winrt::Windows::Foundation::TimeSpan;
+    constexpr bool projected=requires { s.MinUpdateInterval(); s.MinUpdateInterval(TimeSpan{}); };
+#ifdef FR_REQUIRE_WGC_INTERVAL
+    static_assert(projected, "Build 16 needs the Windows SDK 26100+ MinUpdateInterval projection");
+#endif
+    if constexpr (projected) {
+        using winrt::Windows::Foundation::Metadata::ApiInformation;
+        try {
+            if (!ApiInformation::IsPropertyPresent(
+                    L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval"))
+                return Status::unsupported;
+            if (change) s.MinUpdateInterval(TimeSpan{interval8});
+            config.interval = s.MinUpdateInterval().count();
+            return change && config.interval != interval8 ? Status::mismatch : Status::applied;
+        } catch (...) { return Status::failed; }
+    }
+    return Status::unsupported;
+}
 
 constexpr char kShader[] = R"hlsl(
 Texture2D<float4> Source : register(t0);
@@ -432,6 +459,7 @@ struct Capture::Impl {
     struct Signal {
         HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         std::atomic<uint64_t> arrivals{0};
+        fr::trial::Arrivals gaps;
         ~Signal() { if (event) CloseHandle(event); }
     };
     std::shared_ptr<Signal> signal;
@@ -439,6 +467,8 @@ struct Capture::Impl {
     fr::capture::Latest<wgc::Direct3D11CaptureFrame> candidate;
     std::exception_ptr preparationError;
     uint64_t previousTime=0, emptyRun=0;
+    fr::trial::Config trialConfig{};
+    uint64_t heldSince=0;
     uint64_t sourceId=0;
     std::array<uint64_t,kRingSize> slotIds{};
     bool dirty = false; // source holds a window image not yet submitted
@@ -547,27 +577,35 @@ struct Capture::Impl {
 
     ~Impl()
     {
-        if (pool && signal) {
-            try { pool.FrameArrived(arrivedToken); } catch (...) {}
-        }
-        candidate.clear();
+        close_window_session();
         if (item && closedToken.value != 0) {
             try {
                 item.Closed(closedToken);
             } catch (...) {
             }
         }
+    }
+
+    void close_window_session() noexcept
+    {
+        if (pool && signal) {
+            try { pool.FrameArrived(arrivedToken); } catch (...) {}
+        }
+        signal.reset();
+        candidate.clear();
         if (session) {
             try {
                 session.Close();
             } catch (...) {
             }
+            session=nullptr;
         }
         if (pool) {
             try {
                 pool.Close();
             } catch (...) {
             }
+            pool=nullptr;
         }
     }
 
@@ -720,15 +758,28 @@ struct Capture::Impl {
 
     void start_window()
     {
+        trialConfig = fr::trial::start(fr::trial::requested,
+            [this](auto mode, auto& config) { return open_window_session(mode, config); },
+            [this]() noexcept { close_window_session(); });
+
+        if (!window_current())
+            throw automatic::CaptureError("Window or display changed at capture start");
+    }
+
+    fr::trial::Status open_window_session(fr::trial::Mode mode, fr::trial::Config& config)
+    {
         const wdx::DirectXPixelFormat pixel = hdr ? wdx::DirectXPixelFormat::R16G16B16A16Float
                                                   : wdx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
         pool = winrt_call("Creating the window frame pool failed", [&] {
-            return wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(winrtDevice, pixel, 2, itemSize);
+            return wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                winrtDevice, pixel, static_cast<int32_t>(config.pool), itemSize);
         });
         try {
             auto notify=std::make_shared<Signal>();
             if (notify->event) {
-                arrivedToken=pool.FrameArrived([notify](const auto&, const auto&) noexcept {
+                const bool measure=fr::perf::enabled();
+                arrivedToken=pool.FrameArrived([notify,measure](const auto&, const auto&) noexcept {
+                    if (measure) notify->gaps.add(fr::perf::clock_ns());
                     if (!notify->arrivals.fetch_add(1,std::memory_order_relaxed))
                         SetEvent(notify->event);
                 });
@@ -739,12 +790,13 @@ struct Capture::Impl {
         }
         session = winrt_call("Creating the window capture session failed",
             [&] { return pool.CreateCaptureSession(item); });
+        const bool change = mode==fr::trial::Mode::interval8;
+        if (change || fr::perf::enabled()) {
+            const auto state=configure_interval(session, change, config);
+            if (change && state!=fr::trial::Status::applied) return state;
+        }
         winrt_call("Starting the window capture session failed", [&] { session.StartCapture(); });
-
-        // Pool format and size are fixed now; a change since construction
-        // would otherwise go unnoticed.
-        if (!window_current())
-            throw automatic::CaptureError("Window or display changed at capture start");
+        return fr::trial::Status::applied;
     }
 
     void start_duplication()
@@ -885,9 +937,13 @@ struct Capture::Impl {
         }
         uint64_t count=0, replaced=0;
         candidate.drain([&] {
-            return winrt_call("Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
+            auto next=winrt_call("Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
+            if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
+            return next;
         },count,replaced);
         if (auto* stats=fr::perf::active) {
+            stats->config=trialConfig;
+            if (signal) signal->gaps.drain(stats->callback_intervals);
             stats->arrivals+=arrivals;
             stats->notification_polls+=signal ? 1 : 0;
             stats->dequeued+=count;
@@ -917,20 +973,14 @@ struct Capture::Impl {
         try {
             const auto raw=frame.SystemRelativeTime().count();
             LARGE_INTEGER q{}, f{};
-            if (raw>0 && QueryPerformanceFrequency(&f) && f.QuadPart>0 && QueryPerformanceCounter(&q)) {
+            if (QueryPerformanceFrequency(&f) && f.QuadPart>0 && QueryPerformanceCounter(&q) && q.QuadPart>=0) {
                 const auto freq=uint64_t(f.QuadPart);
                 const auto counter=uint64_t(q.QuadPart);
                 const auto ns=counter/freq*1'000'000'000+(counter%freq)*1'000'000'000/freq;
-                if (uint64_t(raw)<=ns/100) {
-                    const auto stamp=uint64_t(raw)*100;
-                    stats.frame_age.add(ns-stamp);
-                    if (previousTime && stamp>previousTime) stats.frame_interval.add(stamp-previousTime);
-                    else if (previousTime) ++stats.nonadvancing;
-                    previousTime=stamp;
-                    return;
-                }
-            }
-        } catch (...) {}
+                stats.observe_stamp(raw,ns,previousTime);
+                return;
+            } else ++stats.clock_error;
+        } catch (...) { ++stats.stamp_error; }
         previousTime=0;
         ++stats.timestamp_missing;
     }
@@ -948,7 +998,11 @@ struct Capture::Impl {
             return false;
         }
         emptyRun=0;
-        if (auto* stats=fr::perf::active) measure_frame(guard.get(),*stats);
+        if (auto* stats=fr::perf::active) {
+            if (heldSince) stats->held.add(fr::perf::clock_ns()-heldSince);
+            heldSince=0;
+            measure_frame(guard.get(),*stats);
+        }
 
         const winrt::Windows::Graphics::SizeInt32 content = winrt_call(
             "Reading the window frame failed", [&] { return guard.get().ContentSize(); });

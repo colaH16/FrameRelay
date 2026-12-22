@@ -10,6 +10,7 @@
 #include "rates.hpp"
 #include "startup.hpp"
 #include "profile_writer.hpp"
+#include "wgc_trial.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -938,6 +939,9 @@ bool startup_self_test()
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
+    const auto options = fr::trial::parse(args);
+    if (options.invalid) return ERROR_INVALID_PARAMETER;
+    fr::trial::requested = options.mode;
     if (std::wcscmp(args, L"--self-test") == 0) {
         // AC-006. Exercise the settings decoder without touching HKCU.
         const auto legacy = Settings::decode(L"local peer");
@@ -1022,7 +1026,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     icon.hIcon = wc.hIconSm;
     refresh(hwnd, NIM_ADD);
 
-    if (std::wcscmp(args, L"--profile") == 0) fr::perf::start_writer();
+    if (options.profile) fr::perf::start_writer();
     const auto saved = store.load();
     if (saved.valid()) {
         {

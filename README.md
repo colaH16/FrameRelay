@@ -126,7 +126,8 @@ The raw video plane layout and asynchronous delivery design are adapted from [Yo
 With app capture active, an arrival can wake the final timer wait once. The
 capture thread keeps one candidate, checks for newer frames at the scheduled
 tick, and submits at most one image to the GPU. The deadline stays fixed.
-The callback only signals availability. If notifications cannot be registered
+The callback signals availability and, while profiling, counts arrival intervals.
+If notifications cannot be registered
 the scheduled poll still runs. These rules also apply with profiling off.
 
 Exit any running sender, then launch `./FrameRelay.exe --profile` in PowerShell.
@@ -137,6 +138,40 @@ Each profiled launch attempts to create a separate CSV under
 If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
+
+### Windows build 16 WGC trials
+
+Use one command per launch. Exit the previous sender first. Keep target FPS,
+format, scene and receiver settings fixed. Check that the active mode is WGC.
+
+| Command | One-process setting | Expected CSV trial / status / pool |
+|---|---|---|
+| `./FrameRelay.exe --profile` | System interval, two buffers | 0 / 1 / 2 |
+| `./FrameRelay.exe --profile --wgc-8ms` | Request an 8 ms minimum update interval | 1 / 2 / 2 |
+| `./FrameRelay.exe --profile --wgc-pool3` | System interval, three buffers | 2 / 2 / 3 |
+
+Use the exact options and order above. Combined trials exit with code 87.
+To inspect an invalid invocation in PowerShell, check the ExitCode of the
+process returned by `Start-Process -Wait -PassThru`.
+The options never persist or change the send rate. The third buffer uses
+additional GPU memory. Shorter intervals may increase capture and GPU work.
+Use a recent Windows SDK (26100 or later) for the interval trial.
+
+The original CSV columns retain their positions. Additional WGC columns are
+blank outside WGC. `wgc_trial` identifies the request. `wgc_status` is 1 for
+control, 2 for applied, 3 for unsupported, 4 for a readback mismatch, and 5 for
+other trial failure. With 3–5 a fresh default session is attempted once.
+Exclude these rows from trial comparisons. Check `wgc_pool` and
+`wgc_min_100ns` (interval readback in 100 ns units, blank if unknown,
+80000 for an applied 8 ms request). Readback does not guarantee a frame rate.
+
+`wgc_cb_*` counts time between callbacks in millisecond ranges with inclusive
+lower bounds at 0, 5, 10, 15, 17 and 20. Check `wgc_notification_polls` for
+coverage. `wgc_held_*` measures dequeue to selection of the chosen candidate.
+`wgc_future_*` measures how far selected timestamps lead the sample clock.
+Those frames still contribute to `wgc_timestamp_missing`, along with
+`wgc_stamp_nonpositive`, `wgc_clock_error` and `wgc_stamp_error`.
+Timing fields use count, mean and maximum in nanoseconds.
 
 - Rows cover approximately one second, split by actual output mode and stream.
   A reconnect, speed test or settings restart starts a new stream. Times are

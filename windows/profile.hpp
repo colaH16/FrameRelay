@@ -1,6 +1,7 @@
 #pragma once
 // AC-030. Numeric diagnostics only. The video thread never formats text or writes files.
 #include "timeline.hpp"
+#include "wgc_trial.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -24,6 +25,10 @@ struct Duration {
 };
 
 struct Bucket {
+    trial::Config config{};
+    trial::Counts callback_intervals{};
+    Duration held, future;
+    uint64_t zero_stamp{}, clock_error{}, stamp_error{};
     Duration sleep, late, video_poll, acquire, submit, map, memcpy_time, audio, send;
     Duration gpu_copy, gpu_pack, gpu_readback;
     uint64_t acquired{}, submitted{}, collected{}, ring_full{}, map_busy{}, discarded{};
@@ -34,6 +39,25 @@ struct Bucket {
     uint64_t early_polls{}, early_hits{}, drain_limit{}, empty_ticks{}, empty_run_max{};
     uint64_t gpu_wait_ticks{}, submit_wait_ticks{}, nonadvancing{}, timestamp_missing{};
     uint64_t collected_id{}, sent_id{};
+    // AC-038. Preserve the old age/interval population. A future timestamp
+    // contributes its magnitude to a separate series, never an unsigned age.
+    void observe_stamp(int64_t raw, uint64_t ns, uint64_t& previous) noexcept {
+        if (raw<=0) ++zero_stamp;
+        else if (static_cast<uint64_t>(raw)<=ns/100) {
+            const auto stamp=static_cast<uint64_t>(raw)*100;
+            frame_age.add(ns-stamp);
+            if (previous && stamp>previous) frame_interval.add(stamp-previous);
+            else if (previous) ++nonadvancing;
+            previous=stamp;
+            return;
+        } else {
+            const auto delta=static_cast<uint64_t>(raw)-ns/100;
+            if (delta<=UINT64_MAX/100) future.add(delta*100-ns%100);
+            else ++stamp_error;
+        }
+        previous=0;
+        ++timestamp_missing;
+    }
     template<class F> static void stages(F emit) {
         emit("wgc_prepare",&Bucket::prepare);
         emit("wgc_age",&Bucket::frame_age);
@@ -74,6 +98,10 @@ struct Bucket {
         emit("gpu_readback",&Bucket::gpu_readback);
     }
     void merge(const Bucket& b) noexcept {
+        if (b.config.status!=trial::Status::absent) config=b.config;
+        for (size_t i=0;i<trial::bins;++i) callback_intervals[i]+=b.callback_intervals[i];
+        held.merge(b.held); future.merge(b.future);
+        zero_stamp+=b.zero_stamp; clock_error+=b.clock_error; stamp_error+=b.stamp_error;
         durations([&](const char*,auto field) { (this->*field).merge(b.*field); });
         stages([&](const char*,auto field) { (this->*field).merge(b.*field); });
         counters([&](const char*,auto field) { this->*field+=b.*field; });
@@ -132,7 +160,8 @@ public:
     // Bucket boundaries follow tick starts. Never mix different sources or connections.
     void record(uint64_t at,uint64_t tick,Mode mode,const Bucket& b,uint64_t bytes,Gap gap={}) noexcept {
         // One contiguous missing range per row, including across timer buckets.
-        if (row.ticks && ((row.missed && tick>next) || mode!=row.mode || at-origin-row.start_ns>=1'000'000'000))
+        if (row.ticks && ((row.missed && tick>next) || mode!=row.mode ||
+            (mode==Mode::WGC && row.data.config!=b.config) || at-origin-row.start_ns>=1'000'000'000))
             flush(at);
         if (!row.ticks) {
             row.stream=stream;
@@ -179,6 +208,10 @@ inline std::string csv_header() {
     s+=",wgc_empty_run_max,last_collected_id,last_sent_id,dropped_rows,miss_first,miss_last,miss_late_ns"
        ",repeat_pending,repeat_idle,miss_trace,miss_trace_omitted"
        ",miss_control,miss_video,miss_audio_read,miss_audio_send,miss_video_send,miss_wake,miss_mixed,miss_unknown";
+    s+=",wgc_trial,wgc_status,wgc_pool,wgc_min_100ns"
+       ",wgc_cb_lt5,wgc_cb_5_10,wgc_cb_10_15,wgc_cb_15_17,wgc_cb_17_20,wgc_cb_ge20"
+       ",wgc_held_n,wgc_held_mean_ns,wgc_held_max_ns,wgc_future_n,wgc_future_mean_ns,wgc_future_max_ns"
+       ",wgc_stamp_nonpositive,wgc_clock_error,wgc_stamp_error";
     return s+'\n';
 }
 inline std::string csv_row(const Row& r) {
@@ -228,6 +261,16 @@ inline std::string csv_row(const Row& r) {
     }
     value(r.gap.omitted);
     for (auto n:r.gap.counts) value(n);
+    if (r.mode==Mode::WGC && b.config.status!=trial::Status::absent) {
+        value(static_cast<unsigned>(b.config.mode));
+        value(static_cast<unsigned>(b.config.status));
+        value(b.config.pool);
+        if (b.config.interval>=0) value(static_cast<uint64_t>(b.config.interval)); else s+=',';
+        for (auto n:b.callback_intervals) value(n);
+        timing("wgc_held",&Bucket::held);
+        timing("wgc_future",&Bucket::future);
+        value(b.zero_stamp); value(b.clock_error); value(b.stamp_error);
+    } else s.append(19,',');
     return s+'\n';
 }
 } // namespace fr::perf
