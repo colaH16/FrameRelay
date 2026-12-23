@@ -2,6 +2,7 @@
 // Copyright (c) 2023-2024 YorVeX. See LICENSE-Beam.
 #include "../common/handshake.hpp"
 #include "remote.hpp"
+#include "receive_trace.hpp"
 #include "../common/media_stats.hpp"
 #include "../common/packed.hpp"
 #include <obs-module.h>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -138,19 +140,6 @@ Reply identify(int fd, int protocol, std::string &label, bool &selection_only)
     return Reply::Complete;
 }
 
-bool read_all(int fd, void *buffer, size_t bytes)
-{
-    auto *p = static_cast<uint8_t *>(buffer);
-    while (bytes) {
-        auto n = recv(fd, p, bytes, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        bytes -= n;
-        p += n;
-    }
-    return true;
-}
-
 speaker_layout speakers(uint32_t channels)
 {
     switch (channels) {
@@ -230,7 +219,7 @@ struct SpeedStats {
 struct EditGuard {
     std::shared_ptr<std::atomic_uint> count;
     std::string local, sender;
-    bool dirty = false;
+    bool dirty = false, trace_available = false;
     uint64_t session = 0;
     fr::Report saved{};
     int protocol = 5;
@@ -260,7 +249,11 @@ struct EditGuard {
         obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
             enabled && editing && !address_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
-        if (enabled) obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
+        if (enabled) {
+            obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
+            if (auto *p = obs_properties_get(props, "rx_start"))
+                obs_property_set_enabled(p, !dirty && trace_available);
+        }
     }
 
     static bool changed(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
@@ -271,6 +264,8 @@ struct EditGuard {
                          e.sender != obs_data_get_string(settings, "sender");
         if (!e.saved.revision) {
             e.hold(e.address_edit);
+            if (auto *p = obs_properties_get(props, "rx_start"))
+                obs_property_set_enabled(p, !e.dirty && e.trace_available);
             return false;
         }
         // OBS applies source settings once while constructing each dialog.
@@ -334,6 +329,8 @@ class Receiver {
     std::string speed_result = "No speed test yet.";
     uint64_t generation = 0;
     int socket_fd = -1;
+    fr::rx::Writer trace;
+    bool traced = false, trace_busy = false;
     std::thread worker;
 
     bool testing_locked() const
@@ -425,8 +422,9 @@ class Receiver {
         }
     }
 
-    std::string receive(int fd, uint64_t session, int protocol)
+    std::string receive(int fd, uint64_t session, int protocol, fr::rx::Cursor &cursor)
     {
+        using fr::rx::read_all;
         obs_source_frame video{};
         obs_source_audio audio{};
         audio.samples_per_sec = fr::sample_rate;
@@ -438,7 +436,8 @@ class Receiver {
         bool first = true;
         for (;;) {
             fr::Header header{};
-            if (!read_all(fd, &header, sizeof header))
+            auto *row = cursor.begin();
+            if (!read_all(fd, &header, sizeof header, row ? &row->header : nullptr))
                 return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
             if (protocol >= 5 && fr::valid_control(header, protocol)) {
                 // Protocol 5 reports omit the trailing capture fields, which stay zero.
@@ -448,7 +447,11 @@ class Receiver {
                 {
                     std::lock_guard guard(lock);
                     if (generation != session) return {};
+                    const auto previous_revision = remote.current.revision;
+                    const auto previous_mode = remote.current.active;
                     if (!remote.accept(report, restart)) return "Invalid Windows report.";
+                    if (restart || previous_revision != report.revision || previous_mode != report.active)
+                        cursor.boundary();
                     refresh = true;
                     if (restart) {
                         clear_media_locked();
@@ -465,10 +468,19 @@ class Receiver {
             }
             if (!fr::valid(header)) return "Invalid media header. Connection closed.";
             if (header.type == fr::Speed) return measure(fd, session);
-            if (data.size() < header.size) data.resize(header.size);
-            if (!read_all(fd, data.data(), header.size)) return "Incomplete packet. Retrying.";
+            if (data.size() < header.size) {
+                const auto start = row ? fr::rx::now() : 0;
+                data.resize(header.size);
+                if (row) row->grow = fr::rx::now() - start;
+            }
+            if (!read_all(fd, data.data(), header.size, row ? &row->body : nullptr))
+                return "Incomplete packet. Retrying.";
+            if (header.type == fr::Blocked || header.type == fr::Error)
+                cursor.boundary();
+            else if (row)
+                cursor.complete(header, fd);
             {
-                std::lock_guard guard(lock);
+                fr::rx::MeasuredLock guard(lock, row);
                 if (generation != session) return {};
                 if (first) {
                     first = false;
@@ -528,7 +540,7 @@ class Receiver {
             }
             if (changed_video || header.profile != last_profile) {
                 last_profile = header.profile;
-                std::lock_guard guard(lock);
+                fr::rx::MeasuredLock guard(lock, row);
                 if (generation != session) return {};
                 if (!testing_locked()) {
                     phase = Phase::Receiving;
@@ -547,7 +559,9 @@ class Receiver {
             // on the same sender clock so packet arrival jitter cannot skew A/V.
             if (picture) {
                 if (packed) {
+                    const auto begin = row ? fr::rx::now() : 0;
                     fr::unpack(data.data(), video.width, video.height, p010);
+                    if (row) row->convert = fr::rx::now() - begin;
                     size_t pixels = size_t(video.width) * video.height;
                     if (p010.size() != pixels + pixels / 2) return "Invalid packed video.";
                     video.data[0] = reinterpret_cast<uint8_t *>(p010.data());
@@ -560,7 +574,9 @@ class Receiver {
                     video.linesize[1] = 0;
                 }
                 video.timestamp = header.timestamp;
+                if (row) row->obs_begin = fr::rx::now();
                 obs_source_output_video(source, &video);
+                if (row) row->obs_end = fr::rx::now();
             } else {
                 audio.speakers = speakers(channels);
                 if (audio.speakers == SPEAKERS_UNKNOWN ||
@@ -569,13 +585,15 @@ class Receiver {
                 audio.data[0] = data.data();
                 audio.frames = header.frames;
                 audio.timestamp = header.timestamp;
+                if (row) row->obs_begin = fr::rx::now();
                 obs_source_output_audio(source, &audio);
+                if (row) row->obs_end = fr::rx::now();
             }
         }
     }
 
     // Called without the state lock. Only the worker owns and closes fd.
-    std::string start_session(int fd, Endpoint target, uint64_t session, int protocol, bool &fallback)
+    std::string start_session(int fd, Endpoint target, uint64_t session, int protocol, bool &fallback, fr::rx::Cursor &cursor)
     {
         if (fd < 0) return "Socket creation failed.";
         const auto index = interface_for(target);
@@ -613,11 +631,12 @@ class Receiver {
             status.clear();
             refresh = true;
         }
-        return receive(fd, session, protocol);
+        return receive(fd, session, protocol, cursor);
     }
 
     void run()
     {
+        fr::rx::Cursor cursor(trace);
         std::unique_lock guard(lock);
         while (true) {
             changed.wait(guard, [&] { return exiting || (shown && active && ep.valid()); });
@@ -631,10 +650,11 @@ class Receiver {
                 guard.unlock();
                 bool fallback = false;
                 try {
-                    result = start_session(fd, target, session, protocol, fallback);
+                    result = start_session(fd, target, session, protocol, fallback, cursor);
                 } catch (const std::bad_alloc &) {
                     result = "Insufficient memory for media.";
                 }
+                cursor.boundary();
                 guard.lock();
                 socket_fd = -1;
                 if (fd >= 0) close(fd);
@@ -740,11 +760,33 @@ public:
                 reset_locked();
                 last_error = "Windows settings reply timed out.";
             }
+            if (const bool busy = trace.busy(); trace_busy != busy) {
+                trace_busy = busy;
+                refresh = true;
+            }
             if (!refresh || (edits->load() && !force_refresh)) return;
             force_refresh = false;
             refresh = false;
         }
         obs_source_update_properties(source);
+    }
+
+    // Local actions only. Never persist a trace request in the scene.
+    bool trace_clicked(bool start)
+    {
+        std::lock_guard guard(lock);
+        if (start) {
+            if (trace.busy() || phase != Phase::Receiving || remote.pending.id || edits->load())
+                return false;
+            traced = true;
+            trace.start();
+        } else {
+            if (!trace.active()) return false;
+            trace.stop();
+        }
+        trace_busy = trace.busy();
+        refresh = true;
+        return true;
     }
 
     bool speed_clicked(bool cancel)
@@ -841,12 +883,23 @@ public:
         std::string sender = "Windows Sender not connected";
         std::string rates = "Media statistics unavailable";
         std::string diagnostics = "Reconnects 0 · Last error: none";
+        bool recording = false, can_trace = false;
+        std::string trace_status = "Off";
     };
 
     Display display()
     {
         std::lock_guard guard(lock);
         Display out{status, speed_result, phase == Phase::Receiving, testing_locked(), speed_available_locked()};
+        const bool busy = trace.busy();
+        out.recording = trace.active() != 0;
+        out.can_trace = !busy && out.receiving && !remote.pending.id && !edits->load();
+        if (traced) {
+            out.trace_status = trace.failed() ? "Failed to save" : out.recording ? "Recording" :
+                               busy ? "Saving" : "Saved";
+            out.trace_status += " · Rows " + std::to_string(trace.written()) +
+                                " · Lost " + std::to_string(trace.lost());
+        }
         if (!sender_label.empty()) out.sender = sender_label;
         out.selection_only = remote.selection_only;
         out.saved = remote.current;
@@ -918,6 +971,19 @@ obs_properties_t *properties(void *context)
         auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(label, true);
     }
+    auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
+        return data && static_cast<Receiver *>(data)->trace_clicked(
+            std::string_view(obs_property_name(button)) == "rx_start");
+    };
+    auto *trace = obs_properties_add_button2(props, state.recording ? "rx_stop" : "rx_start",
+        state.recording ? "Stop receiver diagnostics" : "Start receiver diagnostics (5 min)",
+        trace_button, context);
+    obs_property_set_enabled(trace, state.recording || state.can_trace);
+    if (context)
+        static_cast<EditGuard *>(obs_properties_get_param(props))->trace_available = state.can_trace;
+    auto trace_text = state.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay";
+    auto *trace_info = obs_properties_add_text(props, "rx_status", trace_text.c_str(), OBS_TEXT_INFO);
+    obs_property_text_set_info_word_wrap(trace_info, true);
     if (state.saved.revision) {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         edit.saved = state.saved;

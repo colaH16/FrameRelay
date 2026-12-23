@@ -17,14 +17,24 @@
 #include <cstring>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <string_view>
 #include <vector>
+
+static void trace_click(obs_source_t *, bool);
 
 namespace {
 constexpr unsigned width=3440, height=1440;
 const bool hdr=!getenv("FR_SDR");
 const bool mismatch=getenv("FR_MISMATCH")!=nullptr;
+const bool build17=getenv("FR_BUILD17")!=nullptr;
 const bool build7=getenv("FR_BUILD7")!=nullptr;
 const bool control=getenv("FR_CONTROL")!=nullptr;
+const bool trace=getenv("FR_TRACE") && !std::strcmp(getenv("FR_TRACE"),"1");
+const bool trace_fail=trace && getenv("FR_TRACE_FAIL") && !std::strcmp(getenv("FR_TRACE_FAIL"),"1");
+std::vector<fr::Header> sent;
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
 const int wire_version=v6?6:5;
 const bool sdr_output=!hdr || mismatch;
@@ -78,7 +88,7 @@ void write_all(int fd,const void *data,size_t bytes) {
         bytes-=n;p+=n;
     }
 }
-void inject(int fd, bool packed, unsigned frames, bool silent=false) {
+void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_t *arm=nullptr) {
     std::vector<uint32_t> frame(fr::stride(width)/4*height);
     for(unsigned row=0;row<height;row++){
         auto p=frame.data()+row*fr::stride(width)/4;
@@ -112,11 +122,21 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false) {
     for(unsigned k=0;k<frames;k++){
         uint64_t stamp=start+uint64_t(k)*1000000000/60;
         os_sleepto_ns(stamp);
+        if (arm && k==12) {
+            // Start within the continuous stream. A standalone warmup would
+            // insert a timestamp discontinuity into the OBS output test.
+            sent.clear();
+            trace_click(arm,true);
+        }
         frame[720*fr::stride(width)/4]=512|((128+(hdr?2:4)*k)<<10)|(512<<20);
         auto kind=packed?fr::Packed:fr::Video;
         if(packed) set(compact.data()+360*((width+15)/16)*60,0,128+(hdr?2:4)*k);
         fr::Header v{fr::signature,kind,fr::bytes(kind,width,height),width,height,1,stamp,k+(gap && k>=5 ? 2u : 0u),60,fr::profile(hdr,channels)};
         fr::Header a{fr::signature,fr::Audio,800*channels*4,0,0,800,stamp,k,0,v.profile};
+        if(trace && !trace_fail) {
+            sent.push_back(v);
+            if(channels)sent.push_back(a);
+        }
         write_all(fd,&v,sizeof v); write_all(fd,packed?compact.data():static_cast<void*>(frame.data()),v.size);
         if(channels){ write_all(fd,&a,sizeof a); write_all(fd,tones.data(),a.size); }
     }
@@ -214,7 +234,7 @@ static int connect_client(int srv) {
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=v6 ? fr::identity("0.1.7","12") : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
+    auto id=v6 ? (build17 ? fr::identity("0.1.12","17") : fr::identity("0.1.13","18")) : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -229,7 +249,7 @@ static std::string prop(obs_properties_t *props,const char *name) {
 // outbound request. Neither the preview nor a stale click may cause a write.
 static void require(bool ok,const char *what) {
     if(!ok) {
-        std::fprintf(stderr,"Control test failed: %s\n",what);
+        std::fprintf(stderr,"Loopback test failed: %s\n",what);
         std::exit(21);
     }
 }
@@ -242,6 +262,114 @@ static void expect_label(obs_source_t *src,const char *key,const char *expected)
         usleep(10000);
     }
     require(false,key);
+}
+
+namespace fs=std::filesystem;
+static fs::path trace_directory(const char *module) {
+    auto *root=getenv("FR_LOOPBACK_HOME");
+    if(!root && !trace)return {};
+    // A direct invocation must never arm the recorder in an ordinary HOME.
+    auto output=fs::canonical(module).parent_path().parent_path().parent_path().parent_path();
+    require(root && getenv("HOME") && !std::strcmp(root,getenv("HOME")) &&
+            fs::path(root).filename().string().starts_with("loopback-home.") &&
+            fs::canonical(root).parent_path()==output &&
+            fs::canonical(fs::path(root)/"Library/Logs")==fs::path(root)/"Library/Logs",
+            "use obs-loopback.sh to create an isolated trace home");
+    auto dir=fs::path(root)/"Library/Logs/FrameRelay";
+    require(trace_fail ? fs::is_regular_file(fs::symlink_status(dir)) :
+                         !fs::exists(fs::symlink_status(dir)), "unexpected trace destination");
+    return dir;
+}
+static void trace_click(obs_source_t *src,bool start) {
+    auto *props=obs_source_properties(src);
+    auto *status=obs_properties_get(props,"rx_status");
+    require(status && obs_property_get_type(status)==OBS_PROPERTY_TEXT &&
+            obs_property_text_type(status)==OBS_TEXT_INFO,"trace status property");
+    const char *key=start?"rx_start":"rx_stop";
+    auto *button=obs_properties_get(props,key);
+    require(button && obs_property_get_type(button)==OBS_PROPERTY_BUTTON && enabled(props,key) &&
+            !enabled(props,start?"rx_stop":"rx_start"),"trace button interlock");
+    require(obs_property_button_clicked(button,src),"trace button rejected");
+    obs_properties_destroy(props);
+    expect_label(src,"rx_status",trace_fail?"Failed":start?"Recording":"Saved");
+}
+static std::vector<std::string_view> columns(std::string_view line) {
+    std::vector<std::string_view> result;
+    for(;;) {
+        auto pos=line.find('\t');
+        result.push_back(line.substr(0,pos));
+        if(pos==line.npos)return result;
+        line.remove_prefix(pos+1);
+    }
+}
+static void verify_trace(const fs::path &dir,bool reconnect) {
+    if(dir.empty())return;
+    if(trace_fail) {
+        require(fs::is_regular_file(dir) && !fs::file_size(dir),"failure fixture changed");
+        return;
+    }
+    if(!trace) {
+        require(!fs::exists(dir) || (fs::is_directory(dir) && fs::is_empty(dir)),
+                "trace written without opt-in");
+        return;
+    }
+    fs::path file;
+    for(auto &entry:fs::directory_iterator(dir)) {
+        auto name=entry.path().filename().string();
+        auto status=entry.symlink_status();
+        require(file.empty() && name.starts_with("receiver-") && name.ends_with(".packets.tsv") &&
+                fs::is_regular_file(status) && (status.permissions() & fs::perms::mask)==
+                    (fs::perms::owner_read | fs::perms::owner_write),
+                "expected one private receiver trace");
+        file=entry.path();
+    }
+    std::ifstream input(file);
+    std::string header,line;
+    require(std::getline(input,header) && header.starts_with(
+            "stream\tordinal\tmedia_end\tkind\tsequence\ttimestamp\tbody_bytes\tstart_ns\theader_ns\tbody_ns"
+            "\theader_calls\tbody_calls\theader_partial\tbody_partial\t") &&
+            header.ends_with("\tlost_before"),"trace schema");
+    const auto names=columns(header);
+    auto obs=std::find(names.begin(),names.end(),"obs_ns");
+    require(obs!=names.end(),"missing OBS timing");
+    size_t next=0,rows=0,streams=0;
+    uint64_t stream=0,ordinal=0,end=0,obs_total=0;
+    while(std::getline(input,line) && line!="#end\t0") {
+        auto fields=columns(line);
+        require(fields.size()==names.size(),"trace field count");
+        auto value=[&](size_t i) {
+            uint64_t n{};
+            auto field=fields.at(i);
+            auto stop=field.data()+field.size();
+            auto [p,ec]=std::from_chars(field.data(),stop,n);
+            require(ec==std::errc{} && p==stop,"non-numeric trace field");
+            return n;
+        };
+        for(auto field:fields)
+            require(field.find_first_not_of("0123456789")==field.npos,"unexpected trace content");
+        require(value(7) && value(8)>0 && value(9)>0 && value(10)>value(12) && value(11)>value(13) &&
+                !value(fields.size()-1),"trace receive calls or packet loss");
+        obs_total+=value(obs-names.begin());
+        // Recording can begin while the next header read is already waiting.
+        if(!rows && !sent.empty() && (sent.front().timestamp!=value(5) || sent.front().type!=value(3)))++next;
+        require(next<sent.size(),"unexpected trace packet");
+        const auto &h=sent[next++];
+        require(value(3)==h.type && value(4)==h.sequence && value(5)==h.timestamp &&
+                value(6)==h.size,"wire header mismatch");
+        if(!rows || stream!=value(0)) {
+            require(value(0)>stream,"stream reused");
+            stream=value(0);
+            ordinal=end=0;
+            ++streams;
+        }
+        end+=sizeof(fr::Header)+h.size;
+        require(value(1)==++ordinal && value(2)==end,"trace media cursor");
+        ++rows;
+    }
+    require(line=="#end\t0" && input.peek()==EOF && next==sent.size() &&
+            obs_total && (!reconnect || streams>1),
+            "incomplete trace, OBS timings or reconnect");
+    std::printf("Receiver trace: %zu packets, %zu streams\n",rows,streams);
 }
 static void report(int fd,fr::Report r) {
     if (v6 && !r.capture) r.capture=2;
@@ -427,6 +555,7 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
 }
 int main(int argc,char **argv) {
     if(argc!=4)return 2;
+    const auto trace_dir=trace_directory(argv[1]);
     signal(SIGPIPE,SIG_IGN);bool speed=getenv("FR_SPEED")!=nullptr;
     bool cancel=control || getenv("FR_CANCEL")!=nullptr;
     bool packed=getenv("FR_PACKED")!=nullptr;
@@ -457,6 +586,12 @@ int main(int argc,char **argv) {
     auto *src=obs_source_create("framerelay","Test",d,nullptr);
     obs_data_release(d);
     if(!src || !identity(src))return 7;
+    if(trace) {
+        auto *props=obs_source_properties(src);
+        require(prop(props,"rx_status").starts_with("Off") && !enabled(props,"rx_start") &&
+                !enabled(props,"rx_stop"),"trace enabled before reception");
+        obs_properties_destroy(props);
+    }
     auto *scene=obs_scene_create("Loopback");
     auto *item=obs_scene_add(scene,src);
     obs_source_set_audio_mixers(src,1);
@@ -491,6 +626,14 @@ int main(int argc,char **argv) {
     }
     int fd=connect_client(srv);
     if(fd<0)return 10;
+    const bool arm_during_stream = trace && !cancel && !speed && !errors;
+    if(trace && !arm_during_stream) {
+        inject(fd,packed,15,true);
+        expect_label(src,"status","Receiving");
+        usleep(100000); // Drain warmup media before arming the recorder.
+        sent.clear();
+        trace_click(src,true);
+    }
     if(control)fd=exercise_control(src,srv,fd);
     if(errors){
         inject(fd,packed,10,true);
@@ -512,7 +655,7 @@ int main(int argc,char **argv) {
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
     good = visible = 0;
-    inject(fd,packed,count);
+    inject(fd,packed,count,false,arm_during_stream ? src : nullptr);
     usleep(350000);
     if(cancel) {
         // Rebuild after Cancel with a still-uncommitted address and a live
@@ -535,7 +678,8 @@ int main(int argc,char **argv) {
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(v6 ? "Windows Sender 0.1.7 · Build 12 · Protocol 6" : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
+    controls &= sender==(v6 ? (build17 ? "Windows Sender 0.1.12 · Build 17 · Protocol 6" :
+                                    "Windows Sender 0.1.13 · Build 18 · Protocol 6") : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
                                      "Windows Sender 0.1.4 · Build 9 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");
@@ -553,6 +697,7 @@ int main(int argc,char **argv) {
     if (hdr && mismatch) controls &= msg.find("color space")!=std::string::npos;
     std::printf("Status: %s\n",msg.c_str());
     obs_properties_destroy(props);
+    if(trace && !trace_fail)trace_click(src,false);
     if(errors) {
         // An edited IP must not cause the statistics refresh to rebuild
         // the dialog. The underlying rates must still decay during a stall.
@@ -592,6 +737,7 @@ int main(int argc,char **argv) {
     obs_source_release(src);
     obs_wait_for_destroy_queue();
     obs_shutdown();
+    verify_trace(trace_dir,speed || cancel || errors);
     if(control)require(!device_logged,"device metadata in libobs logs");
     std::printf("%s %s=%d/%u mismatches=%d disconnected=%d peaks:",hdr?"PQ":"SDR",
                 mismatch?"visible":"unique",mismatch?visible.load():good.load(),count,bad.load(),closed);

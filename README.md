@@ -139,6 +139,22 @@ If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
 
+### Mac receiver diagnostics (plugin build 18)
+
+1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
+2. Check **Recording**, then close the properties window to avoid the extra preview. Open it again to **Stop receiver diagnostics**, or let the five-minute timer expire. The button takes effect immediately, even if you later cancel the dialog. The choice is never saved in a scene.
+3. After **Saved**, use the newest `receiver-*.packets.tsv` in `~/Library/Logs/FrameRelay/`. **Lost** counts missing diagnostic records. **Failed to save** means the trace is unreliable. The receiver continues on a full queue or file error. No trace is written by default. Source destruction waits for the final disk flush.
+4. For matching, start Windows build 18 with `--profile` before the Mac trace and exit the sender normally after the trace. Keep the Windows summary CSV to distinguish synthetic trials. An older sender can still stream. It cannot provide the matching packet file.
+
+The file contains numeric packet metadata including original sender timestamps and local timing, without addresses, names or media. Keep these logs private. The next header read after starting arms the first row. A packet already being read can be absent at either edge. Only complete media bodies count. Each connection, changed settings revision or capture mode, blocked interval and speed-test restart separates media segments. Control packets and speed-test bytes do not enter the media totals.
+
+- `start_ns` marks entry into the local header reader. The first successful header call ends at `header_first_end_ns`. Header end, body start/end and OBS entry are local monotonic times. Header/body durations include the time between calls. The corresponding `*_recv_ns` and `*_max_ns` measure total and longest time inside recv, including data waits, copying and descheduling. Calls and short successful reads exclude interrupted calls.
+- `read_gap_ns` runs from body completion to entry into the very next header read, even if that header carries control data. It includes lock wait and hold times, packed conversion, synchronous OBS output and `post_obs_ns` after that output. These durations overlap. Buffer growth before reading the body is separate. OBS return does not confirm display or recording. Blank means unknown or unsampled. A skipped conversion or resize takes zero time.
+- Approximately once a second the receiver samples `SO_RCVBUF` and unread bytes after a body. Neither is the live advertised TCP window. These queries and the file writer are disabled during normal use.
+- Run `python3 mac/pair_traces.py WINDOWS.packets.tsv MAC.packets.tsv` for a JSON summary. It checks consecutive unique header keys and consistent relative byte and packet counts. It skips ambiguous matches and breaks at lost records. Inspect warnings, span coverage and the preceding packets before interpreting long writes. Local clocks are independent. Timing associations cannot establish causality or one-way latency.
+
+For local testing, set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
+
 ### Windows build 18 WGC and TCP diagnostics
 
 Normal launches and `--profile` now request an 8 ms minimum update interval
