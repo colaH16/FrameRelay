@@ -83,3 +83,44 @@ with TemporaryDirectory() as folder:
     invalid = subprocess.run([sys.executable, str(cli), str(receiver_path), str(receiver_path)],
                              capture_output=True, text=True)
     assert invalid.returncode and "rwin_ms" in invalid.stderr
+
+    # AC-055. Mixed video formats and audio. First-call data is never substituted
+    # for missing longest-call data. A real zero must survive serialization.
+    cols = ("body_cpu_ns body_detail body_max_cpu_ns body_max_unread_before_bytes "
+            "body_max_unread_after_bytes body_end_ns obs_start_ns body_calls body_ns")
+    def with_video(rows):
+        result = rows[:1]
+        for row, kind, seq in zip(rows[1:], (1, 4, 2, 1, 1, 1), (1, 4, 2, 5, 6, 7)):
+            bits = row.split("\t")
+            bits[3:5] = [str(kind), str(seq)]
+            result.append("\t".join(bits))
+        return result
+
+    w20 = with_video(sender[0:1] + sender[3:-1]) + [sender[-1]]
+    m20 = with_video(extended)
+    assert run(folder, w20, m20 + [receiver[-1]])["receiver"]["video_sampling"]["inline"]["unknown"]["complete_samples"] is None
+    m20[0] += "\t" + cols.replace(" ", "\t")
+    for i, probes in enumerate(("0 1 0 0 0", "20 0 - - 0", "- - - - -",
+                               "200 1 100 - 0", "300 1 200 3 4", "- 0 - - -"), 1):
+        row = m20[i].split("\t")
+        row[m20[0].split("\t").index("body_recv_ns")] = "16666667" if i < 5 else "16666666"
+        m20[i] = "\t".join(row + ["" if v == "-" else v for v in probes.split()] +
+                           ["1000", "3000", "3", "17000000"])
+    m20.append(receiver[-1])
+    result = run(folder, w20, m20)
+    assert result["pairing"]["matched"] == 6 and not result["warnings"]
+    groups = result["receiver"]["video_sampling"]
+    sel = groups["inline"]["sampled"]
+    assert sel["complete_samples"] == sel["slow_complete_samples"] == 1
+    assert sel["skipped_to_next_video"] == 2 and sel["body_max_cpu_ms"]["max"] == 0
+    assert groups["inline"]["unsampled"]["body_max_unread_after_bytes"]["max"] == 0
+    sel = groups["split"]["sampled"]
+    assert sel["packets"] == 2 and sel["complete_samples"] == 1 and sel["slow_complete_samples"] == 0
+    assert sel["body_to_obs_ms"]["max"] == 0.002 and sel["body_calls"]["p50"] == 3
+    assert groups["split"]["unsampled"]["body_cpu_ms"]["known"] == 0
+    assert groups["split"]["unsampled"]["skipped_to_next_video"] is None
+    assert result["slow_packets"][0]["body_max_unread_before_bytes"] is None
+    assert result["slow_packets"][0]["body_max_cpu_ms"] == 0.0001
+    broken = m20[:]
+    broken[1] = broken[1].replace("\t0\t1\t0\t0\t0\t1000", "\t0\t2\t0\t0\t0\t1000")
+    assert run(folder, w20, broken)["pairing"]["matched"] == 5

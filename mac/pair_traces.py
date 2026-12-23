@@ -11,6 +11,7 @@ import sys
 from collections import Counter, defaultdict
 
 SLOW_NS = 16_670_000
+VIDEO_KINDS = (1, 4)  # wire enum: Video, Packed
 IDENT = ("stream", "ordinal", "media_end", "kind", "sequence", "timestamp", "body_bytes")
 WIN = ("header_ns", "body_ns", "rwin_ms")
 MAC = ("read_gap_ns", "obs_ns", "lock_wait_ns", "lock_hold_ns", "grow_ns",
@@ -21,6 +22,9 @@ MAC_COUNTS = ("queue_depth", "body_max_call", "body_max_offset_bytes", "body_max
               "body_sample_unread_before_bytes", "body_sample_unread_after_bytes")
 MAC_FLAGS = ("split", "delivered")
 MAC_OPTIONAL = MAC_DURATIONS + MAC_COUNTS + MAC_FLAGS + ("body_max_return_bytes", "body_sample_call")
+# These probes belong to body_max_call, independent of the legacy first-call sample.
+MAC_MAX_CALL = ("body_max_cpu_ns", "body_max_unread_before_bytes", "body_max_unread_after_bytes")
+MAC_VIDEO = ("body_cpu_ns", "body_detail") + MAC_MAX_CALL + ("body_end_ns", "obs_start_ns", "body_calls", "body_ns")
 
 
 def load(path, side, extra, optional=()):
@@ -63,7 +67,7 @@ def load(path, side, extra, optional=()):
                         any(v is not None and v < 0 for c, v in row.items()
                             if c != "body_max_return_bytes") or
                         (row.get("body_max_return_bytes") or 0) < -1 or
-                        any(row.get(c) not in (None, 0, 1) for c in MAC_FLAGS)):
+                        any(row.get(c) not in (None, 0, 1) for c in MAC_FLAGS + ("body_detail",))):
                     raise ValueError("invalid media metadata")
             except ValueError:
                 prev = None
@@ -135,26 +139,93 @@ def ms(ns):
     return None if ns is None else round(ns / 1e6, 4)
 
 
+def summarize(values, duration):
+    """Known/unknown counts, nearest-rank percentiles and max of a list."""
+    vals = sorted(v for v in values if v is not None)
+    value = ms if duration else lambda n: n
+    entry = {"known": len(vals), "unknown": len(values) - len(vals)}
+    for p in (50, 95, 99):
+        entry[f"p{p}"] = value(vals[math.ceil(p * len(vals) / 100) - 1]) if vals else None
+    entry["max"] = value(vals[-1]) if vals else None
+    return entry
+
+
 def stats(rows):
     out = {"packets": len(rows)}
     for field in MAC + MAC_DURATIONS + MAC_COUNTS:
-        vals = sorted(r[field] for r in rows if r[field] is not None)
         duration = field.endswith("_ns")
-        value = ms if duration else lambda n: n
-        entry = {"known": len(vals), "unknown": len(rows) - len(vals)}
-        for p in (50, 95, 99):  # nearest-rank percentiles
-            entry[f"p{p}"] = value(vals[math.ceil(p * len(vals) / 100) - 1]) if vals else None
-        entry["max"] = value(vals[-1]) if vals else None
-        out[field[:-3] + "_ms" if duration else field] = entry
+        out[field[:-3] + "_ms" if duration else field] = summarize([r[field] for r in rows], duration)
     out["delivery"] = {name: sum(r["delivered"] == code for r in rows)
                        for name, code in (("cancelled", 0), ("delivered", 1), ("unknown", None))}
     return out
+
+
+def body_to_obs_ns(row):
+    if None in (row["obs_start_ns"], row["body_end_ns"]):
+        return None
+    delay = row["obs_start_ns"] - row["body_end_ns"]
+    return delay if delay >= 0 else None  # negative means OBS start was not recorded
+
+
+def complete_sample(row):
+    return (row["body_detail"] == 1 and (row["body_max_call"] or 0) > 0 and
+            all(row[c] is not None for c in MAC_MAX_CALL + ("body_max_ns", "body_max_return_bytes")))
+
+
+def sampling_stats(rows, selection_known):
+    known = [r for r in rows if r["body_recv_ns"] is not None]
+    slow = [r for r in known if r["body_recv_ns"] * 60 > 1_000_000_000]  # exactly > 1/60 s
+    complete = sum(map(complete_sample, rows)) if selection_known else None
+    slow_complete = sum(map(complete_sample, slow)) if selection_known and known else None
+    gaps = [r["next_skipped"] for r in rows if r["next_skipped"] is not None]
+    out = {"packets": len(rows), "body_recv_known": len(known),
+           "next_video_intervals": len(gaps), "skipped_to_next_video": sum(gaps) if gaps else None,
+           "next_write_ms": summarize([r["next_write"] for r in rows], True),
+           "next_rwin_ms": summarize([r["next_rwin"] for r in rows], False),
+           "slow_bodies": len(slow) if known else None,
+           "complete_samples": complete, "slow_complete_samples": slow_complete,
+           "slow_complete_fraction": (round(slow_complete / len(slow), 4)
+                                      if slow and slow_complete is not None else None),
+           "body_to_obs_ms": summarize([body_to_obs_ns(r) for r in rows], True)}
+    for field in ("body_recv_ns", "body_ns", "body_calls", "body_cpu_ns", "body_max_ns",
+                  "body_max_return_bytes", "read_gap_ns") + MAC_MAX_CALL:
+        duration = field.endswith("_ns")
+        out[field[:-3] + "_ms" if duration else field] = summarize([r[field] for r in rows], duration)
+    return out
+
+
+def video_sampling(runs):
+    """Matched video by mode and selection; unsampled unread-after covers slow calls only."""
+    groups = defaultdict(list)
+    for run in runs:
+        previous = None
+        pairs = run["pairs"]
+        for i, (_, r) in enumerate(pairs):
+            if r["kind"] not in VIDEO_KINDS:
+                continue
+            following = pairs[i+1][0] if i+1 < len(pairs) else None
+            video = dict(r, next_skipped=None,
+                         next_write=write_ns(following) if following else None,
+                         next_rwin=following["rwin_ms"] if following else None)
+            # Attribute gaps to the preceding frame, never across pairing boundaries.
+            if previous and previous["split"] == r["split"] and r["sequence"] > previous["sequence"]:
+                previous["next_skipped"] = r["sequence"] - previous["sequence"] - 1
+            groups[r["split"], r["body_detail"]].append(video)
+            previous = video
+    return {mode: {name: sampling_stats(groups[split, detail], detail is not None)
+                   for name, detail in (("sampled", 1), ("unsampled", 0), ("unknown", None))}
+            for mode, split in (("inline", 0), ("split", 1), ("unknown", None))}
 
 
 def receive_detail(row):
     out = {c: row[c] for c in MAC_OPTIONAL if not c.endswith("_ns")}
     out.update({c[:-3] + "_ms": ms(row[c]) for c in MAC_DURATIONS})
     out["post_obs_ms"] = ms(row["post_obs_ns"])
+    for c in ("body_detail", "body_cpu_ns") + MAC_MAX_CALL:
+        if c.endswith("_ns"):
+            out[c[:-3] + "_ms"] = ms(row[c])
+        else:
+            out[c] = row[c]
     return out
 
 
@@ -172,7 +243,7 @@ def main():
     if len(sys.argv) != 3:
         sys.exit("usage: pair_traces.py WINDOWS.tsv MAC.tsv")
     win, win_keys, win_info, win_warn = load(sys.argv[1], "windows", WIN)
-    mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC, MAC_OPTIONAL)
+    mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC, MAC_OPTIONAL + MAC_VIDEO)
     runs, rejected = pair(win, win_keys, mac, mac_keys)
     matched = [p for r in runs for p in r["pairs"]]
     slow, details, previous = [], [], {}
@@ -208,6 +279,7 @@ def main():
                      "previous_3_of_slow": stats(list(previous.values())),
                      "by_mode": {name: stats([m for _, m in matched if m["split"] == code])
                                  for name, code in (("inline", 0), ("split", 1), ("unknown", None))},
+                     "video_sampling": video_sampling(runs),
                      "recv_samples": [{"mac_stream": m["stream"], "mac_ordinal": m["ordinal"],
                                        **receive_detail(m)} for m in mac if m["body_sample_call"]]},
         "slow_packets": details}, sys.stdout, indent=2)

@@ -17,6 +17,9 @@ struct Read {
     uint32_t attempts{}, longest_call{};
     uint64_t longest_offset{}, longest_request{};
     int64_t longest_return{};
+    bool video{}, detail{};
+    int64_t cpu = -1, longest_cpu = -1;
+    int longest_before = -1, longest_after = -1;
     bool sample_first{};
     uint64_t sample_wall{};
     int64_t sample_cpu = -1;
@@ -45,7 +48,9 @@ inline std::string columns()
            "\tsplit\tqueue_wait_ns\tqueue_depth\tbackpressure_ns\tdelivered"
            "\tbody_max_call\tbody_max_offset_bytes\tbody_max_request_bytes\tbody_max_return_bytes"
            "\tbody_sample_call\tbody_sample_recv_ns\tbody_sample_cpu_ns"
-           "\tbody_sample_unread_before_bytes\tbody_sample_unread_after_bytes\n";
+           "\tbody_sample_unread_before_bytes\tbody_sample_unread_after_bytes"
+           "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns"
+           "\tbody_max_unread_before_bytes\tbody_max_unread_after_bytes\n";
 }
 
 inline std::string line(const Row &r, uint64_t lost)
@@ -81,6 +86,11 @@ inline std::string line(const Row &r, uint64_t lost)
     field(b.sample_cpu, b.sample_cpu >= 0);
     field(b.unread_before, b.unread_before >= 0);
     field(b.unread_after, b.unread_after >= 0);
+    field(b.cpu, b.video && b.cpu >= 0);
+    field(b.detail, b.video);
+    field(b.longest_cpu, b.video && b.detail && b.longest_cpu >= 0);
+    field(b.longest_before, b.video && b.detail && b.longest_before >= 0);
+    field(b.longest_after, b.video && b.longest_after >= 0);
     s += '\n';
     return s;
 }

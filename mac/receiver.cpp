@@ -23,6 +23,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -552,12 +553,13 @@ class Receiver {
         for (;;) {
             fr::Header header{};
             auto *row = cursor.begin();
+            const fr::rx::ProbeGate gate{&trace, cursor.token()};
             if (row) row->split = split;
             if (finish_gap) {
                 pipe->header_started(row ? row->header.start : fr::rx::now());
                 finish_gap = false;
             }
-            if (!read_all(fd, &header, sizeof header, row ? &row->header : nullptr))
+            if (!read_all(fd, &header, sizeof header, row ? &row->header : nullptr, gate))
                 return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
             if (protocol >= 5 && fr::valid_control(header, protocol)) {
                 // Protocol 5 reports omit the trailing capture fields, which stay zero.
@@ -610,8 +612,14 @@ class Receiver {
                 data.resize(header.size);
                 if (row) row->grow = fr::rx::now() - start;
             }
-            if (!read_all(fd, data.data(), header.size, row ? &row->body : nullptr))
+            if (row && !gate.open()) row = nullptr;
+            if (row && picture) {
+                row->body.video = true;
+                row->body.detail = arc4random_uniform(8) == 0;
+            }
+            if (!read_all(fd, data.data(), header.size, row ? &row->body : nullptr, gate))
                 return "Incomplete packet. Retrying.";
+            if (row && !gate.open()) row = nullptr;
             if (header.type == fr::Blocked || header.type == fr::Error)
                 cursor.boundary();
             else if (row)

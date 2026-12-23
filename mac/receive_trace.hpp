@@ -22,41 +22,62 @@ inline int unread_bytes(int fd) noexcept
     return ioctl(fd, FIONREAD, &unread) == 0 ? unread : -1;
 }
 
+// A blocking read or a wait for a free slot can outlive a diagnostic session.
+struct ProbeGate {
+    Writer *writer{};
+    uint64_t token{};
+    bool open() const noexcept { return !writer || (token && writer->active() == token); }
+};
+
 // The same recv loop is used with tracing off. Time inside recv includes
 // copying and scheduling as well as waiting for bytes.
-inline bool read_all(int fd, void *buffer, size_t bytes, Read *part = nullptr)
+template<class Ops>
+inline bool read_measured(int fd, void *buffer, size_t bytes, Read *part, Ops &ops,
+                          ProbeGate gate = {}) noexcept
 {
     auto *p = static_cast<uint8_t *>(buffer);
     const auto total = bytes;
-    if (part && !part->start) part->start = now();
+    if (part && !gate.open()) part = nullptr;
+    const bool video = part && part->video;
+    if (part && !part->start) part->start = ops.now();
+    const auto cpu_start = video ? ops.cpu() : -1;
     while (bytes) {
+        if (part && !gate.open()) part = nullptr;
+        const bool detail = part && video && part->detail;
         const bool sample = part && part->sample_first && !part->attempts;
-        int64_t cpu_before = -1;
-        if (sample) {
-            part->unread_before = unread_bytes(fd);
-            cpu_before = thread_cpu_time();
-        }
-        const auto begin = part ? now() : 0;
-        auto n = recv(fd, p, bytes, 0);
+        const auto before = (detail || sample) ? ops.unread(fd) : -1;
+        const auto cpu_before = (detail || sample) ? ops.cpu() : -1;
+        const auto begin = part ? ops.now() : 0;
+        const auto n = ops.receive(fd, p, bytes);
         const bool interrupted = n < 0 && errno == EINTR;
+        const auto end = part ? ops.now() : 0;
+        if (part && !gate.open()) part = nullptr;
         if (part) {
-            part->end = now();
+            part->end = end;
+            const auto cpu_after = (detail || sample) ? ops.cpu() : -1;
             const auto ns = part->end - begin;
+            const bool longest = !part->longest_call || ns > part->longest;
+            // Only a new maximum can still be the retained call at body end.
+            const bool probe = longest && video && (detail || ns >= 4'000'000);
+            const auto after = (sample || probe) ? ops.unread(fd) : -1;
+            const auto cpu = cpu_before >= 0 && cpu_after >= cpu_before ? cpu_after - cpu_before : -1;
             part->inside += ns;
             ++part->attempts;
-            if (!part->longest_call || ns > part->longest) {
+            if (longest) {
                 part->longest = ns;
                 part->longest_call = part->attempts;
                 part->longest_offset = total - bytes;
                 part->longest_request = bytes;
                 part->longest_return = n;
+                part->longest_cpu = detail ? cpu : -1;
+                part->longest_before = detail ? before : -1;
+                part->longest_after = probe ? after : -1;
             }
             if (sample) {
-                const auto cpu_after = thread_cpu_time();
                 part->sample_wall = ns;
-                if (cpu_before >= 0 && cpu_after >= cpu_before)
-                    part->sample_cpu = cpu_after - cpu_before;
-                part->unread_after = unread_bytes(fd);
+                part->sample_cpu = cpu;
+                part->unread_before = before;
+                part->unread_after = after;
             }
             if (interrupted) ++part->interrupts;
             if (n > 0) {
@@ -69,7 +90,23 @@ inline bool read_all(int fd, void *buffer, size_t bytes, Read *part = nullptr)
         bytes -= n;
         p += n;
     }
+    if (part && video) {
+        const auto cpu_end = ops.cpu();
+        if (cpu_start >= 0 && cpu_end >= cpu_start) part->cpu = cpu_end - cpu_start;
+    }
     return true;
+}
+
+inline bool read_all(int fd, void *buffer, size_t bytes, Read *part = nullptr,
+                     ProbeGate gate = {}) noexcept
+{
+    struct SocketOps {
+        uint64_t now() const { return fr::rx::now(); }
+        int64_t cpu() const { return thread_cpu_time(); }
+        int unread(int socket) const { return unread_bytes(socket); }
+        ssize_t receive(int socket, uint8_t *p, size_t n) const { return recv(socket, p, n, 0); }
+    } ops;
+    return read_measured(fd, buffer, bytes, part, ops, gate);
 }
 
 class MeasuredLock {
@@ -132,8 +169,7 @@ public:
         if (!id) return nullptr;
         row = {};
         row.header.start = entered;
-        // Sample the first recv of at most one body per second. Socket and
-        // thread CPU queries stay out of all other recv calls.
+        // Keep the legacy first-call sample independent of detailed video sampling.
         row.body.sample_first = entered >= recv_sample_at;
         return &row;
     }

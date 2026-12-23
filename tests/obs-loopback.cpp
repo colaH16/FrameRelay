@@ -6,6 +6,8 @@
 #include <util/base.h>
 #include <util/platform.h>
 #include <arpa/inet.h>
+#include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <poll.h>
 #include <csignal>
@@ -40,6 +42,7 @@ const bool fail_setup=getenv("FR_FAIL_SETUP") && !std::strcmp(getenv("FR_FAIL_SE
 const bool fail_runtime=getenv("FR_FAIL_RUNTIME") && !std::strcmp(getenv("FR_FAIL_RUNTIME"),"1");
 const bool fallback=fail_setup || fail_runtime;
 std::vector<fr::Header> sent;
+bool unread_supported{};
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
 const int wire_version=v6?6:5;
 const bool sdr_output=!hdr || mismatch;
@@ -239,6 +242,10 @@ static int connect_client(int srv) {
     if(!v6)fd=downgrade(srv,fd,fr::hello5);
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
+    if(trace && !trace_fail) {
+        int unread{};
+        unread_supported=ioctl(fd,FIONREAD,&unread)==0;
+    }
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
     auto id=v6 ? (build17 ? fr::identity("0.1.12","17") : fr::identity("0.1.13","18")) : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
@@ -409,7 +416,9 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     require(std::getline(input,header) && header.starts_with(
             "stream\tordinal\tmedia_end\tkind\tsequence\ttimestamp\tbody_bytes\tstart_ns\theader_ns\tbody_ns"
             "\theader_calls\tbody_calls\theader_partial\tbody_partial\t") &&
-            header.find("\tlost_before\t")!=std::string::npos,"trace schema");
+            header.find("\tlost_before\t")!=std::string::npos && header.ends_with(
+            "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns\tbody_max_unread_before_bytes"
+            "\tbody_max_unread_after_bytes"),"trace schema");
     const auto names=columns(header);
     const auto column=[&](std::string_view name) {
         const auto pos=std::find(names.begin(),names.end(),name);
@@ -421,7 +430,13 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     const size_t split_col=column("split"),delivered=column("delivered");
     const size_t queue_wait=column("queue_wait_ns"),queue_depth=column("queue_depth");
     const size_t lost=column("lost_before"),longest_return=column("body_max_return_bytes");
-    size_t next=0,rows=0,streams=0,overlaps=0;
+    const size_t longest_wall=column("body_max_ns"),body_cpu=column("body_cpu_ns");
+    const size_t detail=column("body_detail"),longest_cpu=column("body_max_cpu_ns");
+    const size_t unread_before=column("body_max_unread_before_bytes");
+    const size_t unread_after=column("body_max_unread_after_bytes");
+    timespec cpu_clock{};
+    const bool cpu_supported=clock_gettime(CLOCK_THREAD_CPUTIME_ID,&cpu_clock)==0;
+    size_t next=0,rows=0,streams=0,overlaps=0,video_rows=0,detailed_rows=0,slow_unsampled=0;
     uint64_t stream=0,ordinal=0,end=0,obs_total=0;
     while(std::getline(input,line) && line!="#end\t0") {
         auto fields=columns(line);
@@ -468,6 +483,31 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
         const auto &h=sent[next++];
         require(value(3)==h.type && value(4)==h.sequence && value(5)==h.timestamp &&
                 value(6)==h.size,"wire header mismatch");
+        // AC-054/056. New probes apply only to video bodies. Whole-body
+        // CPU and the longest-call CPU refer to different intervals.
+        if(h.type==fr::Audio) {
+            require(fields[body_cpu].empty() && fields[detail].empty() && fields[longest_cpu].empty() &&
+                    fields[unread_before].empty() && fields[unread_after].empty(),"video probes on audio");
+        } else {
+            ++video_rows;
+            const auto selected=value(detail);
+            require(selected<=1,"invalid detail selection flag");
+            require(!cpu_supported || !fields[body_cpu].empty(),"missing video body CPU");
+            if(selected) {
+                ++detailed_rows;
+                require(!cpu_supported || (!fields[longest_cpu].empty() && value(longest_cpu)<=value(body_cpu)),
+                        "invalid longest call CPU");
+                require(!unread_supported || (!fields[unread_before].empty() && !fields[unread_after].empty()),
+                        "missing selected longest call socket readings");
+            } else {
+                require(fields[longest_cpu].empty() && fields[unread_before].empty(),
+                        "detailed probes on unselected video");
+                const bool slow=value(longest_wall)>=4'000'000;
+                slow_unsampled+=slow;
+                require(slow ? (!unread_supported || !fields[unread_after].empty()) : fields[unread_after].empty(),
+                        "unselected video post-call socket reading and threshold disagree");
+            }
+        }
         if(!rows || stream!=value(0)) {
             require(value(0)>stream,"stream reused");
             stream=value(0);
@@ -481,7 +521,10 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     require(line=="#end\t0" && input.peek()==EOF && next==sent.size() &&
             obs_total && (!reconnect || streams>1) && (!split || overlaps),
             "incomplete trace, OBS timings, overlap or reconnect");
+    require(detailed_rows && detailed_rows<video_rows,"missing selected or unselected video rows");
     std::printf("Receiver trace: %zu packets, %zu streams, %zu overlapping reads\n",rows,streams,overlaps);
+    std::printf("Video body probes: %zu/%zu selected, %zu unselected slow calls\n",
+                detailed_rows,video_rows,slow_unsampled);
 }
 static void report(int fd,fr::Report r) {
     if (v6 && !r.capture) r.capture=2;

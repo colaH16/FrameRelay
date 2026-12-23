@@ -1,10 +1,14 @@
-// AC-044..046, AC-050. Isolated from user logs and from the running OBS.
+// AC-044..046, AC-050, AC-053/054. Isolated from user logs and from the running OBS.
 #include "../mac/receive_trace.hpp"
+#include <array>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -46,8 +50,178 @@ static std::vector<std::string> lines(const fs::path &dir)
     return rows;
 }
 
+struct ScriptedReceive {
+    struct Call {
+        size_t offset, requested;
+        ssize_t result;
+        uint64_t wall;
+        int64_t cpu;
+        int error = 0;
+    };
+    std::vector<Call> calls;
+    std::array<uint8_t, 8> body{};
+    size_t next = 0;
+    uint64_t wall = 100'000'000;
+    int64_t thread_cpu = 100;
+    unsigned clocks = 0, cpu_queries = 0;
+    std::vector<size_t> unread_at;
+    std::string events;
+    bool unavailable = false;
+    Writer *stop_on_receive{};
+
+    explicit ScriptedReceive(std::vector<Call> script) : calls(std::move(script)) {}
+
+    uint64_t now() { ++clocks; events += 'N'; return wall; }
+    int64_t cpu() { ++cpu_queries; events += 'C'; return unavailable ? -1 : thread_cpu; }
+    int unread(int fd)
+    {
+        CHECK(fd == 7);
+        events += 'U';
+        unread_at.push_back(next);
+        return unavailable ? -1 : static_cast<int>(next);
+    }
+    ssize_t receive(int fd, uint8_t *p, size_t bytes)
+    {
+        CHECK(fd == 7 && next < calls.size());
+        events += 'R';
+        const auto &call = calls[next++];
+        CHECK(p == body.data() + call.offset && bytes == call.requested);
+        wall += call.wall;
+        thread_cpu += call.cpu;
+        for (ssize_t i = 0; i < call.result; ++i)
+            p[i] = static_cast<uint8_t>(call.offset + i + 1);
+        if (stop_on_receive && next == 1) stop_on_receive->stop();
+        errno = call.error;
+        return call.result;
+    }
+    bool run(Read *part, ProbeGate gate = {})
+    {
+        const bool result = read_measured(7, body.data(), body.size(), part, *this, gate);
+        CHECK(next == calls.size());
+        return result;
+    }
+};
+
+static void measured_receive_edges()
+{
+    using Call = ScriptedReceive::Call;
+    constexpr uint64_t ms = 1'000'000;
+    const std::vector<Call> steps{{0,8,2,2*ms,3}, {2,6,-1,3*ms,5,EINTR},
+                                  {2,6,3,5*ms,7}, {5,3,3,5*ms,11}};
+
+    // AC-053: tracing off performs recv, without even a wall clock query.
+    ScriptedReceive disabled{steps};
+    CHECK(disabled.run(nullptr) && !disabled.clocks && !disabled.cpu_queries && disabled.unread_at.empty());
+
+    // AC-054: each possible winning attempt, including ties and an EINTR.
+    for (const size_t winner : {1u, 2u, 3u, 4u}) {
+        ScriptedReceive rx{steps};
+        if (winner != 3) rx.calls[winner-1].wall = 6*ms;
+        Read r{};
+        r.video = r.detail = true;
+        CHECK(rx.run(&r));
+        const auto &expected = rx.calls[winner-1];
+        CHECK(r.attempts == 4 && r.calls == 3 && r.partial == 2 && r.interrupts == 1);
+        CHECK(r.first_end == rx.calls[0].wall + 100*ms);
+        CHECK(r.longest_call == winner && r.longest == expected.wall &&
+              r.longest_offset == expected.offset && r.longest_request == expected.requested &&
+              r.longest_return == expected.result && r.longest_cpu == expected.cpu);
+        CHECK(r.longest_before == static_cast<int>(winner-1) &&
+              r.longest_after == static_cast<int>(winner));
+        CHECK(r.cpu == 26 && rx.cpu_queries == 10);
+        std::vector<size_t> expected_probes;
+        uint64_t longest = 0;
+        for (size_t i = 0; i < rx.calls.size(); ++i) {
+            expected_probes.push_back(i);
+            if (rx.calls[i].wall > longest) {
+                longest = rx.calls[i].wall;
+                expected_probes.push_back(i+1);
+            }
+        }
+        CHECK(rx.unread_at == expected_probes);
+        CHECK((rx.body == std::array<uint8_t,8>{1,2,3,4,5,6,7,8}));
+    }
+
+    ScriptedReceive ordinary{steps};
+    Read video{};
+    video.video = true;
+    CHECK(ordinary.run(&video));
+    CHECK(video.cpu == 26 && ordinary.cpu_queries == 2 && video.longest_cpu == -1);
+    CHECK(video.longest_before == -1 && video.longest_after == 3);
+    CHECK((ordinary.unread_at == std::vector<size_t>{3}));
+
+    ScriptedReceive short_calls{{{0,8,8,4*ms-1,0}}};
+    Read short_video{};
+    short_video.video = true;
+    CHECK(short_calls.run(&short_video));
+    CHECK(short_video.cpu == 0 && short_video.longest_after == -1 && short_calls.unread_at.empty());
+    ScriptedReceive threshold{{{0,8,8,4*ms,0}}};
+    Read at_threshold{};
+    at_threshold.video = true;
+    CHECK(threshold.run(&at_threshold) && at_threshold.longest_after == 1);
+
+    ScriptedReceive nonvideo{steps};
+    Read header{};
+    header.detail = true; // A flag alone must not enable video probes.
+    CHECK(nonvideo.run(&header) && header.cpu == -1 && header.longest_cpu == -1);
+    CHECK(!nonvideo.cpu_queries && nonvideo.unread_at.empty());
+
+    // Legacy first-call sample still works on audio and has independent fields.
+    ScriptedReceive audio{steps};
+    Read first{};
+    first.sample_first = true;
+    CHECK(audio.run(&first) && first.longest_call == 3 && first.longest_cpu == -1);
+    CHECK(first.sample_wall == 2*ms && first.sample_cpu == 3 &&
+          first.unread_before == 0 && first.unread_after == 1 && first.cpu == -1);
+    CHECK(audio.cpu_queries == 2 && (audio.unread_at == std::vector<size_t>{0,1}));
+
+    ScriptedReceive combined{steps};
+    Read both{};
+    both.video = both.detail = both.sample_first = true;
+    CHECK(combined.run(&both) && both.sample_wall == 2*ms && both.sample_cpu == 3);
+    CHECK(both.longest_call == 3 && both.longest_cpu == 7 && both.cpu == 26);
+    CHECK(both.unread_before == 0 && both.unread_after == 1 &&
+          both.longest_before == 2 && both.longest_after == 3);
+
+    // EOF and hard errors contribute an attempt, but never a successful call.
+    for (const ssize_t result : {0, -1}) {
+        ScriptedReceive rx{{{0,8,2,ms,0}, {2,6,result,5*ms,0,EIO}}};
+        Read failed{};
+        failed.video = failed.detail = true;
+        CHECK(!rx.run(&failed));
+        CHECK(failed.attempts == 2 && failed.calls == 1 && failed.partial == 1 && !failed.interrupts);
+        CHECK(failed.longest_call == 2 && failed.longest_offset == 2 &&
+              failed.longest_request == 6 && failed.longest_return == result);
+    }
+
+    // A measured zero is serialized; unavailable CPU and queue probes are blank.
+    Row row{};
+    row.body.video = row.body.detail = true;
+    ScriptedReceive zero{{{0,8,8,ms,0}}};
+    CHECK(zero.run(&row.body));
+    // Unread and CPU probes bracket the wall clocks around recv.
+    CHECK(zero.events.find("UCNRNCU") != std::string::npos);
+    const auto valid = fields(line(row, 0));
+    CHECK(valid.at("body_detail") == "1" && valid.at("body_cpu_ns") == "0" &&
+          valid.at("body_max_cpu_ns") == "0" && valid.at("body_max_unread_before_bytes") == "0" &&
+          valid.at("body_max_unread_after_bytes") == "1");
+    row.body = {};
+    row.body.video = row.body.detail = true;
+    ScriptedReceive missing{{{0,8,8,ms,0}}};
+    missing.unavailable = true;
+    CHECK(missing.run(&row.body));
+    const auto unknown = fields(line(row, 0));
+    CHECK(unknown.at("body_detail") == "1" && unknown.at("body_cpu_ns").empty() &&
+          unknown.at("body_max_cpu_ns").empty() && unknown.at("body_max_unread_before_bytes").empty() &&
+          unknown.at("body_max_unread_after_bytes").empty());
+    row.body = video;
+    CHECK(fields(line(row, 0)).at("body_detail") == "0");
+    CHECK(fields(line(Row{}, 0)).at("body_detail").empty());
+}
+
 int main()
 {
+    measured_receive_edges();
     char pattern[] = "/tmp/fr-rx-test.XXXXXXXX";
     CHECK(mkdtemp(pattern));
     CHECK(!setenv("HOME",pattern,1));
@@ -65,6 +239,33 @@ int main()
     CHECK(!w.start(301s));
     Cursor cursor(w);
     CHECK(!cursor.begin() && !w.active() && !fs::exists(dir));
+
+    // AC-053. Stop inside a partial receive. No further probes, even when
+    // the remainder spans multiple calls, and no loss of payload bytes.
+    CHECK(w.start());
+    const ProbeGate saved{&w, w.active()};
+    Read stopped{};
+    stopped.video = stopped.detail = true;
+    ScriptedReceive mid{{{0,8,2,5,2}, {2,6,3,4,2}, {5,3,3,3,1}}};
+    mid.stop_on_receive = &w;
+    CHECK(mid.run(&stopped, saved) && !saved.open());
+    CHECK(mid.cpu_queries == 2 && mid.unread_at == std::vector<size_t>{0});
+    CHECK((mid.body == std::array<uint8_t,8>{1,2,3,4,5,6,7,8}));
+    done(w);
+    CHECK(lines(dir).size() == 2);
+    // A header from a previous session must not acquire the new session.
+    CHECK(w.start());
+    ScriptedReceive late{{{0,8,8,1,1}}};
+    CHECK(late.run(&stopped, saved) && !late.clocks && !late.cpu_queries && late.unread_at.empty());
+    CHECK(w.active());
+    w.stop(); done(w);
+    CHECK(lines(dir).size() == 2);
+    CHECK(w.start(10ms));
+    const ProbeGate expiring{&w, w.active()};
+    done(w);
+    ScriptedReceive expired{{{0,8,8,1,1}}};
+    CHECK(expired.run(&stopped, expiring) && !expired.clocks && !expired.cpu_queries && expired.unread_at.empty());
+    CHECK(lines(dir).size() == 2);
 
     int fd[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fd)==0);

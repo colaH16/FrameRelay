@@ -139,7 +139,7 @@ If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
 
-### Mac receiver experiment (plugin build 19)
+### Mac receiver experiment (plugin build 19 and later)
 
 Use the same Windows sender (build 18) for both paths. New sources and a
 restarted OBS default to **Inline**. The receiver setting is local and
@@ -168,7 +168,7 @@ settings fixed. Compare the two paths first with receiver diagnostics off.
 Check recording continuity and sound sync separately. A successful OBS call
 does not guarantee a frame in the recording.
 
-### Mac receiver diagnostics (plugin builds 18 and 19)
+### Mac receiver diagnostics (plugin build 18 and later)
 
 1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
 2. Check **Recording**, then close the properties window to avoid the extra preview. Open it again to **Stop receiver diagnostics**, or let the five-minute timer expire. The button takes effect immediately, even if you later cancel the dialog. The choice is never saved in a scene.
@@ -183,7 +183,7 @@ The file contains numeric packet metadata including original sender timestamps a
 - Run `python3 mac/pair_traces.py WINDOWS.packets.tsv MAC.packets.tsv` for a JSON summary. It checks consecutive unique header keys and consistent relative byte and packet counts. It skips ambiguous matches and breaks at lost records. Inspect warnings, span coverage and the preceding packets before interpreting long writes. Local clocks are independent. Timing associations cannot establish causality or one-way latency.
 
 Build 19 appends columns to the receiver TSV. Use the current matching script
-for both formats. In Split mode (`split=1`), `queue_wait_ns` measures body
+for all three formats. In Split mode (`split=1`), `queue_wait_ns` measures body
 completion to delivery processing, including waits to enqueue. `queue_depth`
 counts queued packets at submission, including the new one.
 `backpressure_ns` counts time waiting for a free slot or queue space.
@@ -194,6 +194,30 @@ size. The first body call is sampled about once per second for elapsed time,
 thread CPU time and unread bytes before and after. This sample can differ
 from the longest call. CPU time alone cannot distinguish socket waits from
 scheduling delays.
+
+Build 20 adds five fields for video in both modes. During diagnostics,
+`body_cpu_ns` measures receiver-thread CPU across the entire body read,
+including loop and probe costs. Before reading each video body, the receiver
+randomly selects about one in eight for detailed sampling (`body_detail=1`).
+For these, `body_max_cpu_ns`, `body_max_unread_before_bytes` and
+`body_max_unread_after_bytes` refer to the same attempt as `body_max_call`
+(first maximum, including interrupted attempts). The CPU clock brackets the
+elapsed-time measurements. Socket readings are snapshots taken just outside
+that interval. Other videos (`body_detail=0`) only get the post-call reading
+when the longest attempt takes at least 4 ms. Audio leaves all five blank.
+An unavailable reading stays blank. Zero is a measured value.
+
+For a comparison, trace Inline and then Split with the same sender, scene and
+settings. Inspect `receiver.video_sampling` in the paired JSON for counts by
+mode and selection. A complete sample has a numbered longest call, duration,
+return value, CPU and both socket readings. Slow bodies have over 1/60 s
+summed inside recv. Check sample counts before comparing tails. Detailed
+probes can change timing, so compare sampled and unsampled body duration,
+CPU and read calls. Next write and receive-window timings refer to the next
+paired packet, including audio. Sequence gaps count skipped ticks up to the
+next video within the same matched run. Earlier builds have unknown selection.
+These data cannot by themselves identify why a thread waited or establish
+the effect of buffer size.
 
 For local testing, set `FR_SPLIT=1` for the separate delivery worker and
 omit it for Inline. Set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
