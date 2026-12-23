@@ -2,6 +2,7 @@
 // AC-030. Numeric diagnostics only. The video thread never formats text or writes files.
 #include "timeline.hpp"
 #include "wgc_trial.hpp"
+#include "tcp_profile.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -25,6 +26,7 @@ struct Duration {
 };
 
 struct Bucket {
+    MediaWrites audio_tcp,video_tcp;
     trial::Config config{};
     trial::Counts callback_intervals{};
     Duration held, future;
@@ -98,6 +100,8 @@ struct Bucket {
         emit("gpu_readback",&Bucket::gpu_readback);
     }
     void merge(const Bucket& b) noexcept {
+        audio_tcp.merge(b.audio_tcp);
+        video_tcp.merge(b.video_tcp);
         if (b.config.status!=trial::Status::absent) config=b.config;
         for (size_t i=0;i<trial::bins;++i) callback_intervals[i]+=b.callback_intervals[i];
         held.merge(b.held); future.merge(b.future);
@@ -123,7 +127,7 @@ struct Bind {
     Bind& operator=(const Bind&)=delete;
 };
 
-enum class Mode { Waiting, Blocked, DXGI, WGC };
+enum class Mode { Waiting, Blocked, DXGI, WGC, ProbeNone, ProbeWgc };
 struct Stream {
     uint64_t id;
     uint32_t width, height, fps;
@@ -135,7 +139,7 @@ struct Row {
     uint64_t index{}, start_ns{}, end_ns{}, ticks{}, missed{}, fresh{}, repeats{}, video_bytes{};
     Bucket data{};
     Gap gap{};
-    uint64_t dropped_rows{}, repeat_pending{}, repeat_idle{};
+    uint64_t dropped_rows{}, repeat_pending{}, repeat_idle{}, synthetic{};
 };
 static_assert(std::is_trivially_copyable_v<Row>);
 
@@ -161,7 +165,8 @@ public:
     void record(uint64_t at,uint64_t tick,Mode mode,const Bucket& b,uint64_t bytes,Gap gap={}) noexcept {
         // One contiguous missing range per row, including across timer buckets.
         if (row.ticks && ((row.missed && tick>next) || mode!=row.mode ||
-            (mode==Mode::WGC && row.data.config!=b.config) || at-origin-row.start_ns>=1'000'000'000))
+            ((mode==Mode::WGC || mode==Mode::ProbeWgc) && row.data.config!=b.config) ||
+            at-origin-row.start_ns>=1'000'000'000))
             flush(at);
         if (!row.ticks) {
             row.stream=stream;
@@ -183,7 +188,8 @@ public:
         }
         next=tick+1;
         if (bytes) {
-            if (b.collected) ++row.fresh;
+            if (mode==Mode::ProbeNone || mode==Mode::ProbeWgc) ++row.synthetic;
+            else if (b.collected) ++row.fresh;
             else {
                 ++row.repeats;
                 if (b.gpu_wait_ticks || b.submit_wait_ticks) ++row.repeat_pending;
@@ -212,6 +218,9 @@ inline std::string csv_header() {
        ",wgc_cb_lt5,wgc_cb_5_10,wgc_cb_10_15,wgc_cb_15_17,wgc_cb_17_20,wgc_cb_ge20"
        ",wgc_held_n,wgc_held_mean_ns,wgc_held_max_ns,wgc_future_n,wgc_future_mean_ns,wgc_future_max_ns"
        ",wgc_stamp_nonpositive,wgc_clock_error,wgc_stamp_error";
+    s+=",synthetic_sent";
+    for (const auto prefix: {",tcp_audio_",",tcp_video_"})
+        MediaWrites{}.fields([&](const char* name,auto,bool) { s+=prefix; s+=name; });
     return s+'\n';
 }
 inline std::string csv_row(const Row& r) {
@@ -221,6 +230,8 @@ inline std::string csv_row(const Row& r) {
     value(r.index); value(r.start_ns); value(r.end_ns);
     switch (r.mode) {
     case Mode::DXGI: s+=",DXGI"; break;
+    case Mode::ProbeNone: s+=",probe_none"; break;
+    case Mode::ProbeWgc: s+=",probe_wgc"; break;
     case Mode::WGC: s+=",WGC"; break;
     case Mode::Blocked: s+=",blocked"; break;
     default: s+=",waiting"; break;
@@ -261,7 +272,7 @@ inline std::string csv_row(const Row& r) {
     }
     value(r.gap.omitted);
     for (auto n:r.gap.counts) value(n);
-    if (r.mode==Mode::WGC && b.config.status!=trial::Status::absent) {
+    if ((r.mode==Mode::WGC || r.mode==Mode::ProbeWgc) && b.config.status!=trial::Status::absent) {
         value(static_cast<unsigned>(b.config.mode));
         value(static_cast<unsigned>(b.config.status));
         value(b.config.pool);
@@ -271,6 +282,12 @@ inline std::string csv_row(const Row& r) {
         timing("wgc_future",&Bucket::future);
         value(b.zero_stamp); value(b.clock_error); value(b.stamp_error);
     } else s.append(19,',');
+    value(r.synthetic);
+    auto field=[&](const char*,auto n,bool valid) {
+        if (valid) value(static_cast<uint64_t>(n)); else s+=',';
+    };
+    b.audio_tcp.fields(field);
+    b.video_tcp.fields(field);
     return s+'\n';
 }
 } // namespace fr::perf

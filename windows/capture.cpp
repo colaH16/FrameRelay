@@ -36,6 +36,7 @@
 #include "gpu_profile.hpp"
 #include "profile_writer.hpp"
 #include "wgc_trial.hpp"
+#include "probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,7 +71,7 @@ fr::trial::Status configure_interval(const Session& s, bool change, fr::trial::C
     using winrt::Windows::Foundation::TimeSpan;
     constexpr bool projected=requires { s.MinUpdateInterval(); s.MinUpdateInterval(TimeSpan{}); };
 #ifdef FR_REQUIRE_WGC_INTERVAL
-    static_assert(projected, "Build 16 needs the Windows SDK 26100+ MinUpdateInterval projection");
+    static_assert(projected, "Build 17 needs the Windows SDK 26100+ MinUpdateInterval projection");
 #endif
     if constexpr (projected) {
         using winrt::Windows::Foundation::Metadata::ApiInformation;
@@ -439,6 +440,7 @@ struct Capture::Impl {
     std::size_t oldest = 0;
     std::size_t pending = 0;
     bool ready = false;
+    bool probePacked=false, probeSeen=false;
     bool submittedAny = false;
     fr::perf::GpuProfile gpu;
 
@@ -686,7 +688,8 @@ struct Capture::Impl {
             throw std::runtime_error("set_packed420 must be called before the first next()");
         if (enabled && height % 2 != 0)
             throw std::runtime_error("Packed 4:2:0 capture requires an even display height");
-        select_mode(enabled);
+        if (fr::trial::probe!=fr::trial::Probe::off) probePacked=enabled;
+        else select_mode(enabled);
     }
 
     // Uses a new factory each time, since an old one reports stale color spaces.
@@ -936,11 +939,26 @@ struct Capture::Impl {
             arrivals=signal->arrivals.exchange(0,std::memory_order_relaxed);
         }
         uint64_t count=0, replaced=0;
-        candidate.drain([&] {
+        auto take=[&] {
             auto next=winrt_call("Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
-            if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
             return next;
-        },count,replaced);
+        };
+        if (fr::trial::probe==fr::trial::Probe::wgc) {
+            count=fr::trial::drain_probe(take,[&](auto frame) {
+                const FrameGuard guard(std::move(frame));
+                const auto size=winrt_call("Reading probe frame size failed",
+                    [&] { return guard.get().ContentSize(); });
+                if (size.Width!=itemSize.Width || size.Height!=itemSize.Height)
+                    throw automatic::CaptureError("Probe target resized");
+            });
+            probeSeen=probeSeen || count!=0;
+        } else {
+            candidate.drain([&] {
+                auto next=take();
+                if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
+                return next;
+            },count,replaced);
+        }
         if (auto* stats=fr::perf::active) {
             stats->config=trialConfig;
             if (signal) signal->gaps.drain(stats->callback_intervals);
@@ -1124,6 +1142,19 @@ struct Capture::Impl {
 
     bool next(std::vector<uint8_t>& out)
     {
+        // AC-041. Never enter desktop duplication or the copy/pack/readback
+        // path in a probe, even when diagnostics are unavailable.
+        if (fr::trial::probe!=fr::trial::Probe::off) {
+            if (fr::trial::probe==fr::trial::Probe::wgc) {
+                if (!window) throw automatic::CaptureError("Probe requires a fullscreen app");
+                if (!ready) { start_window(); ready=true; }
+                if (preparationError) std::rethrow_exception(preparationError);
+                drain_window(false);
+                if (!probeSeen) return false;
+            }
+            if (out.empty()) fr::trial::grey(out,probePacked,width,height);
+            return true;
+        }
         if (!ready) {
             if (!shader) select_mode(false);
             initialize();
@@ -1161,7 +1192,9 @@ Capture::Capture(void* window)
 {
     if (!window)
         throw std::runtime_error("Window handle is null");
-    impl_ = std::make_unique<Impl>(static_cast<HWND>(window));
+    // The no-capture control needs display metadata only, no capture item.
+    if (fr::trial::probe==fr::trial::Probe::none) impl_=std::make_unique<Impl>();
+    else impl_ = std::make_unique<Impl>(static_cast<HWND>(window));
 }
 Capture::~Capture() = default;
 void* Capture::arrival_event() const noexcept {

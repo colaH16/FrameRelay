@@ -139,18 +139,52 @@ If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
 
-### Windows build 16 WGC trials
+### Windows build 17 WGC and TCP diagnostics
+
+Normal launches and `--profile` now request an 8 ms minimum update interval
+for WGC with two buffers. An unavailable or rejected setting uses a new
+session at the system interval. A normal launch creates no diagnostic file.
 
 Use one command per launch. Exit the previous sender first. Keep target FPS,
 format, scene and receiver settings fixed. Check that the active mode is WGC.
 
 | Command | One-process setting | Expected CSV trial / status / pool |
 |---|---|---|
-| `./FrameRelay.exe --profile` | System interval, two buffers | 0 / 1 / 2 |
+| `./FrameRelay.exe --profile` | Request 8 ms, two buffers | 1 / 2 / 2 |
+| `./FrameRelay.exe --profile --wgc-default` | System interval, two buffers | 0 / 1 / 2 |
 | `./FrameRelay.exe --profile --wgc-8ms` | Request an 8 ms minimum update interval | 1 / 2 / 2 |
 | `./FrameRelay.exe --profile --wgc-pool3` | System interval, three buffers | 2 / 2 / 3 |
+| `./FrameRelay.exe --profile --probe-none` | Synthetic grey, no screen capture | blank |
+| `./FrameRelay.exe --profile --probe-wgc` | Synthetic grey, receive and release WGC frames | 1 / 2 / 2 |
 
-Use the exact options and order above. Combined trials exit with code 87.
+**Both probes send live audio and replace the picture with uniform grey.**
+Enable fullscreen app capture and keep a qualifying app in the foreground.
+The sender waits without a target. Neither probe transmits captured pixels.
+The Mac capture indicator may show waiting. Check the sender status and
+CSV mode (`probe_none` or `probe_wgc`). The latter requires a first frame,
+then drains the pool without copying or converting its textures. Verify
+continued frame arrivals. Compare the probes at identical output settings
+to measure the combined effect of the session and draining. Exit and restart
+without probe options to restore live pictures. `synthetic_sent` is separate
+from fresh and repeated real frames.
+
+The appended `tcp_audio_*` and `tcp_video_*` fields describe completed
+media writes in each row. Header and body times are totals and maxima in ns.
+Partial writes count short successful send calls. `query_ns` measures the
+TCP snapshots surrounding each packet. Existing send phase times include
+these queries. Each pair contributes to one of v1, v0 or unknown (including
+missing samples and counter resets). RTT is the maximum observed after a
+valid pair. Retransmitted bytes and timeouts are deltas during sampled writes.
+Only v1 exposes cumulative receiver-window, congestion-window and sender
+limitation time deltas in ms. A blank means unavailable. The worst fields
+describe the longest header plus body write of that media type, including
+its payload size and paired deltas. A zero delta can reflect timer resolution.
+These samples cannot identify a specific receiver function or account for
+activity between writes. A failed final packet may have no completed row.
+See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
+
+Use the exact options and order above. Combined trials and unrecognized
+arguments exit with code 87 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses

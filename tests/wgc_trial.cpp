@@ -7,7 +7,9 @@
 using namespace fr::trial;
 int main() {
     CHECK(!parse(L"").profile && !parse(L"").invalid);
-    CHECK(parse(L"--profile").profile && parse(L"--profile").mode==Mode::normal);
+    CHECK(parse(L"").mode==Mode::interval8);
+    CHECK(parse(L"--profile").profile && parse(L"--profile").mode==Mode::interval8);
+    CHECK(parse(L"--profile --wgc-default").mode==Mode::normal);
     CHECK(parse(L"--profile --wgc-8ms").mode==Mode::interval8);
     CHECK(parse(L"--profile --wgc-pool3").mode==Mode::pool3);
     CHECK(parse(L"--profile --wgc-8ms --wgc-pool3").invalid);
@@ -67,8 +69,8 @@ int main() {
     r.data.merge(b); r.data.merge(b);
     r.mode=fr::perf::Mode::WGC;
     const auto text=fr::perf::csv_row(r), hdr=fr::perf::csv_header();
-    CHECK(text.ends_with(",1,2,2,80000,2,2,2,2,2,2,2,900,900,2,1,1,2,0,0\n"));
+    CHECK(text.find(",1,2,2,80000,2,2,2,2,2,2,2,900,900,2,1,1,2,0,0,0,")!=std::string::npos);
     CHECK(std::count(text.begin(),text.end(),',')==std::count(hdr.begin(),hdr.end(),','));
     r.mode=fr::perf::Mode::DXGI;
-    CHECK(fr::perf::csv_row(r).ends_with(std::string(19,',')+"\n"));
+    CHECK(fr::perf::csv_row(r).find(std::string(20,',')+"0,")!=std::string::npos);
 }

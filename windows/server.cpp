@@ -1,5 +1,10 @@
+// Request SDK declarations, not a minimum runtime. Probe support per socket.
+#ifndef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000006
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <roapi.h>
@@ -90,19 +95,66 @@ void check_route(const sockaddr_in& local,const sockaddr_in& peer) {
         throw std::runtime_error("Selected LAN interface is not available.");
 }
 using fr::Disconnect;
-void send_all(SOCKET s, const void *data,int size) {
+void send_part(SOCKET s, const void *data,int size,fr::perf::WritePart* metric) {
     auto p=static_cast<const char*>(data);
     const auto deadline=now()+750'000'000;
     while (size>0) {
         if (now() > deadline) throw Disconnect{};
         int n=send(s,p,size,0);
         if (n<=0) throw Disconnect{};
+        if (metric) metric->wrote(n,size);
         size-=n; p+=n;
     }
 }
-void send_packet(SOCKET s, const fr::Header& h, const void* ptr) {
-    if (!fr::write_media(h,ptr,[s](const void* p,int n){ send_all(s,p,n); }))
+void send_all(SOCKET s,const void* data,int size) {
+    send_part(s,data,size,nullptr);
+}
+struct TcpSampler {
+    unsigned skipV1=0;
+    template<class Info> bool read(SOCKET s,ULONG version,Info& info) const noexcept {
+        DWORD returned=0;
+        return WSAIoctl(s,SIO_TCP_INFO,&version,sizeof(version),&info,sizeof(info),
+                        &returned,nullptr,nullptr)==0 && returned>=sizeof(info);
+    }
+    fr::perf::Snapshot sample(SOCKET s) noexcept {
+        if (!skipV1) {
+            TCP_INFO_v1 v{};
+            if (read(s,1,v))
+                return {1,v.RttUs,v.BytesRetrans,v.TimeoutEpisodes,v.SndLimTimeRwin,
+                        v.SndLimTimeCwnd,v.SndLimTimeSnd,v.ConnectionTimeMs};
+            // Retry after a bounded interval even on a transient v1 failure.
+            skipV1=255;
+        } else --skipV1;
+        TCP_INFO_v0 v{};
+        if (read(s,0,v)) {
+            return {0,v.RttUs,v.BytesRetrans,v.TimeoutEpisodes,0,0,0,v.ConnectionTimeMs};
+        }
+        return {};
+    }
+};
+void send_packet(SOCKET s, const fr::Header& h, const void* ptr,
+                 TcpSampler& sampler,fr::perf::MediaWrites* metrics) {
+    if (!metrics) {
+        if (!fr::write_media(h,ptr,[s](const void* p,int n){ send_all(s,p,n); }))
+            throw std::runtime_error("Unsupported media packet.");
+        return;
+    }
+    const auto start=now();
+    const auto before=sampler.sample(s);
+    const auto first=now();
+    fr::perf::WritePart header{},body{};
+    bool isHeader=true;
+    if (!fr::write_media(h,ptr,[&](const void* p,int n) {
+            auto& part=isHeader ? header : body;
+            const auto begin=now();
+            send_part(s,p,n,&part);
+            part.ns=now()-begin;
+            isHeader=false;
+        }))
         throw std::runtime_error("Unsupported media packet.");
+    const auto last=now();
+    const auto after=sampler.sample(s);
+    metrics->observe(header,body,before,after,(first-start)+(now()-last));
 }
 struct SpeedRequested {};
 bool same_display(uint32_t w,uint32_t h) {
@@ -280,6 +332,9 @@ bool capture_loop(Session& session) {
         return false;
     }
     automatic::Video<Capture> video(std::move(display),kind==fr::Packed);
+    const auto probe=fr::trial::probe;
+    const bool synthetic=probe!=fr::trial::Probe::off;
+    TcpSampler sampler;
     mode+=kind==fr::Packed?" 4:2:0":" 4:2:2";
     mode+=video.hdr?" HDR PQ":" SDR Rec.709";
     // AC-009. Audio failure is local to the endpoint. Network and packet
@@ -303,14 +358,17 @@ bool capture_loop(Session& session) {
     std::vector<float> pcm;
     auto& selector=session.selector;
     auto select_source=[&] {
-        if (!session.app_capture) return selector.display_only();
+        if (!session.app_capture) {
+            return selector.display_only() && !synthetic;
+        }
         const auto current=selector.target;
         auto obs=automatic::observe(!selector.initialized);
         const auto target=automatic::Target{reinterpret_cast<uintptr_t>(obs.window),obs.pid};
         std::optional<bool> full=false;
         if (current && obs.scene!=automatic::Scene::Fullscreen)
             full=automatic::still_full(reinterpret_cast<HWND>(current.handle),current.pid);
-        return selector.update(obs.scene,target,full,now());
+        const bool selected=selector.update(obs.scene,target,full,now());
+        return selected && (!synthetic || bool(selector.target));
     };
     uint64_t notice_at=0;
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
@@ -361,7 +419,8 @@ bool capture_loop(Session& session) {
             if (!available) break;
             const auto write=recorder ? now() : 0;
             send_packet(s,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
-                        uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data());
+                        uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data(),
+                        sampler,recorder ? &sample.audio_tcp : nullptr);
             finish(Phase::audio_send,write,sample.audio_send);
         }
         if (recorder) sample.audio.add(now()-begin);
@@ -432,18 +491,25 @@ bool capture_loop(Session& session) {
             finish(Phase::control,verifyStart,sample.control);
             const auto send_start=recorder ? now() : 0;
             send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
-                        origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data());
+                        origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data(),
+                        sampler,recorder ? &sample.video_tcp : nullptr);
             if (recorder) {
                 finish(Phase::video_send,send_start,sample.send);
                 if (sample.collected) sentId=sample.collected_id;
                 sample.sent_id=sentId;
                 sent_bytes=video.image.size();
                 source_mode=video.opened ? perf::Mode::WGC : perf::Mode::DXGI;
+                if (synthetic) source_mode=probe==fr::trial::Probe::wgc ?
+                    perf::Mode::ProbeWgc : perf::Mode::ProbeNone;
             }
             const auto statusStart=recorder ? now() : 0;
-            session.capture_state(video.opened ? fr::AppFrames : fr::DesktopFrames);
+            session.capture_state(synthetic ? fr::Waiting :
+                (video.opened ? fr::AppFrames : fr::DesktopFrames));
             notice_at=0;
-            announce(std::string(video.opened?"Fullscreen app ":"Display ")+mode+" / "+sound);
+            const char* label=synthetic ? (probe==fr::trial::Probe::wgc ?
+                "Synthetic WGC drain " : "Synthetic no capture ") :
+                (video.opened ? "Fullscreen app " : "Display ");
+            announce(std::string(label)+mode+" / "+sound);
             finish(Phase::control,statusStart,sample.control);
         } else {
             session.capture_state(fr::Waiting);

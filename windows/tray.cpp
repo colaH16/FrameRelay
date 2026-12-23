@@ -942,6 +942,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     const auto options = fr::trial::parse(args);
     if (options.invalid) return ERROR_INVALID_PARAMETER;
     fr::trial::requested = options.mode;
+    fr::trial::probe = options.probe;
     if (std::wcscmp(args, L"--self-test") == 0) {
         // AC-006. Exercise the settings decoder without touching HKCU.
         const auto legacy = Settings::decode(L"local peer");

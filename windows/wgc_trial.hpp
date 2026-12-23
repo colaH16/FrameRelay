@@ -9,18 +9,24 @@
 
 namespace fr::trial {
 enum class Mode { normal, interval8, pool3 };
-inline Mode requested = Mode::normal;
+enum class Probe { off, none, wgc };
+inline Mode requested = Mode::interval8;
+inline Probe probe = Probe::off;
 
 struct Options {
     bool profile{}, invalid{};
-    Mode mode{};
+    Mode mode=Mode::interval8;
+    Probe probe=Probe::off;
 };
 constexpr Options parse(std::wstring_view args) noexcept {
-    if (args == L"--profile") return {true, false, Mode::normal};
+    if (args == L"--profile") return {true, false, Mode::interval8};
+    if (args == L"--profile --wgc-default") return {true, false, Mode::normal};
+    if (args == L"--profile --probe-none") return {true, false, Mode::interval8, Probe::none};
+    if (args == L"--profile --probe-wgc") return {true, false, Mode::interval8, Probe::wgc};
     if (args == L"--profile --wgc-8ms") return {true, false, Mode::interval8};
     if (args == L"--profile --wgc-pool3") return {true, false, Mode::pool3};
     // Never silently run an ambiguous trial as a valid measurement.
-    return {false, args.find(L"--wgc") != args.npos || args.find(L"--profile") != args.npos, Mode::normal};
+    return {false, !args.empty() && args!=L"--self-test", Mode::interval8};
 }
 enum class Status : unsigned {
     absent, baseline, applied, unsupported, mismatch, failed

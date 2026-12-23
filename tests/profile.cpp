@@ -82,7 +82,7 @@ int main() {
     CHECK(log_rows[7].gap.first==1 && log_rows[7].gap.last==2 && log_rows[7].repeats==1);
     CHECK(log_rows[7].gap.counts[static_cast<size_t>(Phase::audio_send)]==2);
     CHECK(log_rows[8].gap.counts[static_cast<size_t>(Phase::unknown)]==2);
-    CHECK(csv_row(log_rows[7]).ends_with(std::string(",1,2,34000000,1,0,4:2,0,0,0,0,2,0,0,0,0")+std::string(19,',')+"\n"));
+    CHECK(csv_row(log_rows[7]).find(std::string(",1,2,34000000,1,0,4:2,0,0,0,0,2,0,0,0,0")+std::string(20,',')+"0,")!=std::string::npos);
     const auto header=csv_header();
     CHECK(header.find("gpu_readback_mean_ns")!=std::string::npos);
     CHECK(csv_row(a).find(",WGC,3440,1440,60,HDR_PQ,v210,2,2,1,1,200,")!=std::string::npos);
