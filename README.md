@@ -139,7 +139,7 @@ If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
 
-### Windows build 17 WGC and TCP diagnostics
+### Windows build 18 WGC and TCP diagnostics
 
 Normal launches and `--profile` now request an 8 ms minimum update interval
 for WGC with two buffers. An unavailable or rejected setting uses a new
@@ -153,6 +153,7 @@ format, scene and receiver settings fixed. Check that the active mode is WGC.
 | `./FrameRelay.exe --profile` | Request 8 ms, two buffers | 1 / 2 / 2 |
 | `./FrameRelay.exe --profile --wgc-default` | System interval, two buffers | 0 / 1 / 2 |
 | `./FrameRelay.exe --profile --wgc-8ms` | Request an 8 ms minimum update interval | 1 / 2 / 2 |
+| `./FrameRelay.exe --profile --wgc-12ms` | Live video, request 12 ms with two buffers | 3 / 2 / 2 |
 | `./FrameRelay.exe --profile --wgc-pool3` | System interval, three buffers | 2 / 2 / 3 |
 | `./FrameRelay.exe --profile --probe-none` | Synthetic grey, no screen capture | blank |
 | `./FrameRelay.exe --profile --probe-wgc` | Synthetic grey, receive and release WGC frames | 1 / 2 / 2 |
@@ -167,6 +168,29 @@ continued frame arrivals. Compare the probes at identical output settings
 to measure the combined effect of the session and draining. Exit and restart
 without probe options to restore live pictures. `synthetic_sent` is separate
 from fresh and repeated real frames.
+
+With profiling enabled a separate `.packets.tsv` file shares the summary
+CSV's basename. Allow roughly 5 MB per 3 minutes at 60 fps with audio.
+Exit normally to flush it. Each row describes one completed media write.
+The final `#end` line gives the number of records lost since the last row.
+A missing footer means the trace is incomplete. Storage errors can disable
+tracing without interrupting media. A full queue drops records, counted in
+`lost_before` on the next row (across streams).
+
+* Each new capture loop starts a new `stream`. The first media write has
+  `ordinal` 1. `media_end` counts all completed media bytes including the
+  48-byte headers in that stream, even across trace losses. It excludes
+  control, status and speed-test traffic. It is not an acknowledgement.
+* Match the existing header fields `kind` (1 video, 2 audio, 4 packed),
+  `sequence`, `timestamp` and `body_bytes` as integers. Video and audio
+  sequences are independent. Use consecutive matches and check resets.
+  Look at preceding writes too. Never subtract clocks from different hosts.
+* `start_ns` is the local monotonic time just after the first TCP snapshot.
+  Header and body times include all successful calls for that part.
+  `pair_version` is blank for invalid pairs. Only v1 has limitation deltas.
+  Window and in-flight snapshots are bytes. `sndbuf_bytes` is sampled once
+  at stream start and does not measure live backlog or effective capacity.
+  Empty fields mean unknown. No payload is recorded.
 
 The appended `tcp_audio_*` and `tcp_video_*` fields describe completed
 media writes in each row. Header and body times are totals and maxima in ns.
@@ -197,7 +221,7 @@ control, 2 for applied, 3 for unsupported, 4 for a readback mismatch, and 5 for
 other trial failure. With 3–5 a fresh default session is attempted once.
 Exclude these rows from trial comparisons. Check `wgc_pool` and
 `wgc_min_100ns` (interval readback in 100 ns units, blank if unknown,
-80000 for an applied 8 ms request). Readback does not guarantee a frame rate.
+80000 for 8 ms or 120000 for 12 ms). Readback does not guarantee a frame rate.
 
 `wgc_cb_*` counts time between callbacks in millisecond ranges with inclusive
 lower bounds at 0, 5, 10, 15, 17 and 20. Check `wgc_notification_polls` for

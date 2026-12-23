@@ -65,13 +65,13 @@ namespace wdx = winrt::Windows::Graphics::DirectX;
 
 // AC-037. Older projections can still build the control and pool trials.
 template<class Session>
-fr::trial::Status configure_interval(const Session& s, bool change, fr::trial::Config& config)
+fr::trial::Status configure_interval(const Session& s, int64_t wanted, fr::trial::Config& config)
 {
     using namespace fr::trial;
     using winrt::Windows::Foundation::TimeSpan;
     constexpr bool projected=requires { s.MinUpdateInterval(); s.MinUpdateInterval(TimeSpan{}); };
 #ifdef FR_REQUIRE_WGC_INTERVAL
-    static_assert(projected, "Build 17 needs the Windows SDK 26100+ MinUpdateInterval projection");
+    static_assert(projected, "This build needs the Windows SDK 26100+ MinUpdateInterval projection");
 #endif
     if constexpr (projected) {
         using winrt::Windows::Foundation::Metadata::ApiInformation;
@@ -79,9 +79,9 @@ fr::trial::Status configure_interval(const Session& s, bool change, fr::trial::C
             if (!ApiInformation::IsPropertyPresent(
                     L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval"))
                 return Status::unsupported;
-            if (change) s.MinUpdateInterval(TimeSpan{interval8});
+            if (wanted) s.MinUpdateInterval(TimeSpan{wanted});
             config.interval = s.MinUpdateInterval().count();
-            return change && config.interval != interval8 ? Status::mismatch : Status::applied;
+            return readback(wanted,config.interval);
         } catch (...) { return Status::failed; }
     }
     return Status::unsupported;
@@ -793,10 +793,10 @@ struct Capture::Impl {
         }
         session = winrt_call("Creating the window capture session failed",
             [&] { return pool.CreateCaptureSession(item); });
-        const bool change = mode==fr::trial::Mode::interval8;
-        if (change || fr::perf::enabled()) {
-            const auto state=configure_interval(session, change, config);
-            if (change && state!=fr::trial::Status::applied) return state;
+        const auto wanted=fr::trial::requested_interval(mode);
+        if (wanted || fr::perf::enabled()) {
+            const auto state=configure_interval(session, wanted, config);
+            if (wanted && state!=fr::trial::Status::applied) return state;
         }
         winrt_call("Starting the window capture session failed", [&] { session.StartCapture(); });
         return fr::trial::Status::applied;

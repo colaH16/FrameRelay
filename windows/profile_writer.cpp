@@ -1,5 +1,6 @@
 #include "profile_writer.hpp"
 #include "profile.hpp"
+#include "packet_trace.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -18,7 +19,7 @@ namespace fr::perf {
 namespace {
 using File = std::unique_ptr<void, decltype(&CloseHandle)>;
 
-File create_csv()
+File create_log(const GUID& id, const wchar_t* suffix)
 {
     PWSTR raw = nullptr;
     const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw);
@@ -39,11 +40,10 @@ File create_csv()
             return file;
     }
 
-    GUID id{};
     wchar_t name[40]{};
-    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, name, 40))
+    if (!StringFromGUID2(id, name, 40))
         return file;
-    const auto path = dir / (std::wstring(name) + L".csv");
+    const auto path = dir / (std::wstring(name) + suffix);
     HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle != INVALID_HANDLE_VALUE)
@@ -110,6 +110,25 @@ struct Writer {
 };
 
 std::unique_ptr<Writer> writer;
+
+struct PacketWriter {
+    PacketQueue<4096> queue;
+    std::atomic<bool> running{false};
+    std::thread thread;
+    ~PacketWriter() {
+        if (thread.joinable()) {
+            queue.finish();
+            thread.join();
+        }
+    }
+};
+std::unique_ptr<PacketWriter> packets;
+
+bool write_text(HANDLE file, const std::string& text) noexcept {
+    DWORD n=0;
+    return WriteFile(file,text.data(),static_cast<DWORD>(text.size()),&n,nullptr)
+        && n==text.size();
+}
 }
 
 void start_writer() noexcept
@@ -117,17 +136,32 @@ void start_writer() noexcept
     if (writer)
         return;
     try {
-        auto file = create_csv();
+        GUID id{};
+        if (FAILED(CoCreateGuid(&id))) return;
+        auto file = create_log(id,L".csv");
         if (!file)
             return;
         auto next = std::make_unique<Writer>();
         next->start([file = std::move(file)](const std::string& line) {
-            DWORD n = 0;
-            return WriteFile(file.get(), line.data(), static_cast<DWORD>(line.size()), &n, nullptr)
-                && n == line.size();
+            return write_text(file.get(),line);
         });
-        if (next->running.load())
-            writer = std::move(next);
+        if (!next->running.load()) return;
+        writer = std::move(next);
+        // The optional sidecar has its own failure boundary and cannot fill
+        // the summary queue. The sender starts only after initialization.
+        auto trace=create_log(id,L".packets.tsv");
+        if (!trace || !write_text(trace.get(),packet_header())) return;
+        auto worker=std::make_unique<PacketWriter>();
+        worker->running.store(true);
+        worker->thread=std::thread([p=worker.get(),file=std::move(trace)] {
+            try {
+                p->queue.drain([&](const std::string& text) {
+                    return write_text(file.get(),text);
+                });
+            } catch (...) {}
+            p->running.store(false);
+        });
+        packets=std::move(worker);
     } catch (...) {
         // No output file or worker is required to stream.
     }
@@ -144,8 +178,19 @@ void enqueue(const Row& row) noexcept
         writer->push(row);
 }
 
+bool tracing_packets() noexcept
+{
+    return packets && packets->running.load();
+}
+
+void enqueue_packet(const Packet& packet) noexcept
+{
+    if (tracing_packets()) packets->queue.push(packet);
+}
+
 void stop_writer() noexcept
 {
+    packets.reset();
     writer.reset();
 }
 

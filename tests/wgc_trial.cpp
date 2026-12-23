@@ -17,7 +17,16 @@ int main() {
     CHECK(parse(L"--profile --wgc8ms").invalid);
     CHECK(parse(L"--profile --unknown").invalid);
 
-    for (auto mode : {Mode::normal, Mode::pool3, Mode::interval8}) {
+    // AC-043. Standalone opt-in only. A failed readback must rebuild the session.
+    const auto trial=parse(L"--profile --wgc-12ms");
+    CHECK(trial.profile && !trial.invalid && trial.mode==Mode::interval12 && trial.probe==Probe::off);
+    CHECK(parse(L"--wgc-12ms").invalid);
+    CHECK(parse(L"--profile --wgc-12ms --probe-wgc").invalid);
+    CHECK(parse(L"--profile --wgc-8ms --wgc-12ms").invalid);
+    CHECK(requested_interval(Mode::interval12)==120000 && requested_interval(Mode::interval8)==80000);
+    CHECK(requested_interval(Mode::pool3)==0 && requested_interval(Mode::normal)==0);
+    CHECK(readback(120000,80000)==Status::mismatch && readback(120000,120000)==Status::applied);
+    for (auto mode : {Mode::normal, Mode::pool3, Mode::interval8, Mode::interval12}) {
         for (auto result : {Status::applied, Status::failed, Status::unsupported, Status::mismatch}) {
             int attempts=0, resets=0;
             auto c=start(mode,[&](Mode attempt, Config& actual) {
@@ -26,7 +35,7 @@ int main() {
                 CHECK(actual.pool==(attempt==Mode::pool3 ? 3u : 2u));
                 CHECK(actual.interval==-1);
                 if (attempt!=Mode::normal) {
-                    actual.interval=interval8;
+                    actual.interval=requested_interval(attempt);
                     if (result==Status::failed) throw 1;
                     return result;
                 }
@@ -71,6 +80,8 @@ int main() {
     const auto text=fr::perf::csv_row(r), hdr=fr::perf::csv_header();
     CHECK(text.find(",1,2,2,80000,2,2,2,2,2,2,2,900,900,2,1,1,2,0,0,0,")!=std::string::npos);
     CHECK(std::count(text.begin(),text.end(),',')==std::count(hdr.begin(),hdr.end(),','));
+    r.data.config={Mode::interval12,Status::applied,2,120000};
+    CHECK(fr::perf::csv_row(r).find(",3,2,2,120000,")!=std::string::npos);
     r.mode=fr::perf::Mode::DXGI;
     CHECK(fr::perf::csv_row(r).find(std::string(20,',')+"0,")!=std::string::npos);
 }

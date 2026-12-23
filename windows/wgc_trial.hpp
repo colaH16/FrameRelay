@@ -8,7 +8,7 @@
 #include <utility>
 
 namespace fr::trial {
-enum class Mode { normal, interval8, pool3 };
+enum class Mode { normal, interval8, pool3, interval12 };
 enum class Probe { off, none, wgc };
 inline Mode requested = Mode::interval8;
 inline Probe probe = Probe::off;
@@ -24,6 +24,7 @@ constexpr Options parse(std::wstring_view args) noexcept {
     if (args == L"--profile --probe-none") return {true, false, Mode::interval8, Probe::none};
     if (args == L"--profile --probe-wgc") return {true, false, Mode::interval8, Probe::wgc};
     if (args == L"--profile --wgc-8ms") return {true, false, Mode::interval8};
+    if (args == L"--profile --wgc-12ms") return {true, false, Mode::interval12};
     if (args == L"--profile --wgc-pool3") return {true, false, Mode::pool3};
     // Never silently run an ambiguous trial as a valid measurement.
     return {false, !args.empty() && args!=L"--self-test", Mode::interval8};
@@ -39,6 +40,12 @@ struct Config {
     bool operator==(const Config&) const = default;
 };
 constexpr int64_t interval8 = 80'000;
+constexpr int64_t requested_interval(Mode mode) noexcept {
+    return mode==Mode::interval12 ? 120'000 : mode==Mode::interval8 ? interval8 : 0;
+}
+constexpr Status readback(int64_t wanted, int64_t actual) noexcept {
+    return wanted && actual!=wanted ? Status::mismatch : Status::applied;
+}
 
 // setup builds a fresh pool and session. A failed trial must never be reused
 // for the control. Let ordinary startup errors reach existing capture guards.

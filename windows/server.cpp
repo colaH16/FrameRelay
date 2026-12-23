@@ -29,6 +29,7 @@
 #include "rates.hpp"
 #include "profile.hpp"
 #include "profile_writer.hpp"
+#include "packet_trace.hpp"
 #include <atomic>
 #include <optional>
 
@@ -111,6 +112,7 @@ void send_all(SOCKET s,const void* data,int size) {
 }
 struct TcpSampler {
     unsigned skipV1=0;
+    fr::perf::MediaCursor cursor{};
     template<class Info> bool read(SOCKET s,ULONG version,Info& info) const noexcept {
         DWORD returned=0;
         return WSAIoctl(s,SIO_TCP_INFO,&version,sizeof(version),&info,sizeof(info),
@@ -121,13 +123,14 @@ struct TcpSampler {
             TCP_INFO_v1 v{};
             if (read(s,1,v))
                 return {1,v.RttUs,v.BytesRetrans,v.TimeoutEpisodes,v.SndLimTimeRwin,
-                        v.SndLimTimeCwnd,v.SndLimTimeSnd,v.ConnectionTimeMs};
+                        v.SndLimTimeCwnd,v.SndLimTimeSnd,v.ConnectionTimeMs,v.SndWnd,v.BytesInFlight};
             // Retry after a bounded interval even on a transient v1 failure.
             skipV1=255;
         } else --skipV1;
         TCP_INFO_v0 v{};
         if (read(s,0,v)) {
-            return {0,v.RttUs,v.BytesRetrans,v.TimeoutEpisodes,0,0,0,v.ConnectionTimeMs};
+            return {0,v.RttUs,v.BytesRetrans,v.TimeoutEpisodes,0,0,0,v.ConnectionTimeMs,
+                    v.SndWnd,v.BytesInFlight};
         }
         return {};
     }
@@ -155,6 +158,8 @@ void send_packet(SOCKET s, const fr::Header& h, const void* ptr,
     const auto last=now();
     const auto after=sampler.sample(s);
     metrics->observe(header,body,before,after,(first-start)+(now()-last));
+    if (fr::perf::tracing_packets())
+        fr::perf::enqueue_packet(sampler.cursor.complete(h,first,header,body,before,after));
 }
 struct SpeedRequested {};
 bool same_display(uint32_t w,uint32_t h) {
@@ -377,9 +382,17 @@ bool capture_loop(Session& session) {
     static std::atomic<uint64_t> streams{0};
     std::optional<perf::Recorder> recorder;
     perf::Bucket sample{};
-    if (perf::enabled())
-        recorder.emplace(perf::Stream{++streams,w,h,fps,video.hdr,video.packed},
+    if (perf::enabled() || perf::tracing_packets()) {
+        sampler.cursor.stream=++streams;
+        if (perf::tracing_packets()) {
+            int bytes=0, len=sizeof(bytes);
+            if (getsockopt(s,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<char*>(&bytes),&len)==0
+                && len==sizeof(bytes) && bytes>=0)
+                sampler.cursor.sendBuffer=bytes;
+        }
+        recorder.emplace(perf::Stream{sampler.cursor.stream,w,h,fps,video.hdr,video.packed},
                          perf::clock_ns(),perf::enqueue);
+    }
     using perf::Phase;
     perf::Timeline timeline(origin,fps);
     // AC-033. Phase boundaries and deadlines share the same QPC clock.
@@ -429,7 +442,7 @@ bool capture_loop(Session& session) {
     while (!stop.stop_requested()) {
         const auto controlStart=recorder ? now() : 0;
         if (session.poll()) return true;
-        if (recorder && !perf::enabled()) recorder.reset();
+        if (recorder && !perf::enabled() && !perf::tracing_packets()) recorder.reset();
         finish(Phase::control,controlStart,sample.control);
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
         uint64_t t=now();

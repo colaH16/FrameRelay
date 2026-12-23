@@ -10,6 +10,7 @@ struct Snapshot {
     int version=-1;
     uint32_t rtt{}, retrans{}, timeouts{}, rwin{}, cwnd{}, sender{};
     uint64_t age{};
+    uint32_t sendWindow{}, inFlight{};
 };
 struct Delta {
     int version=-1;
