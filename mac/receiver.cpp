@@ -4,9 +4,13 @@
 #include "remote.hpp"
 #include "receive_trace.hpp"
 #include "delivery.hpp"
+#include "output_activity.hpp"
+#include "output_lock.hpp"
 #include "../common/media_stats.hpp"
 #include "../common/packed.hpp"
 #include <obs-module.h>
+#include <obs-frontend-api.h>
+#include <CoreFoundation/CoreFoundation.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -1233,6 +1237,86 @@ obs_properties_t *properties(void *context)
                             "macOS OBS Plugin " FR_VERSION " · Build " FR_BUILD, OBS_TEXT_INFO);
     return props;
 }
+// The frontend callback runs on the UI thread and never calls back into OBS
+// with an operation that could dispatch another event.
+fr::upgrade::OutputLock output_lock;
+fr::upgrade::OutputActivity output_activity;
+bool output_callback_registered = false;
+
+CFRunLoopTimerRef output_timer{};
+
+void sample_outputs()
+{
+    const bool active = obs_frontend_recording_active() || obs_frontend_recording_paused() ||
+        obs_frontend_streaming_active() || obs_frontend_replay_buffer_active() ||
+        obs_frontend_virtualcam_active();
+    output_lock.publish(output_activity.idle(active));
+}
+
+// OBS can suppress frontend events while deferring saves. Require an
+// independent main-thread sample when the Homebrew guard is waiting.
+void check_output_request(CFRunLoopTimerRef, void *)
+{
+    if (output_lock.requested())
+        sample_outputs();
+}
+
+void output_event(enum obs_frontend_event event, void *)
+{
+    using Output = fr::upgrade::OutputActivity::Output;
+    switch (event) {
+    case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+        output_activity.loaded();
+        break;
+    case OBS_FRONTEND_EVENT_RECORDING_STARTING:
+    case OBS_FRONTEND_EVENT_RECORDING_STARTED:
+    case OBS_FRONTEND_EVENT_RECORDING_STOPPING:
+    case OBS_FRONTEND_EVENT_RECORDING_PAUSED:
+    case OBS_FRONTEND_EVENT_RECORDING_UNPAUSED:
+        output_activity.busy(Output::recording);
+        output_lock.publish(false);
+        return;
+    case OBS_FRONTEND_EVENT_STREAMING_STARTING:
+    case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+    case OBS_FRONTEND_EVENT_STREAMING_STOPPING:
+        output_activity.busy(Output::streaming);
+        output_lock.publish(false);
+        return;
+    case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING:
+    case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED:
+    case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPING:
+        output_activity.busy(Output::replay);
+        output_lock.publish(false);
+        return;
+    case OBS_FRONTEND_EVENT_VIRTUALCAM_STARTED:
+        output_activity.busy(Output::camera);
+        output_lock.publish(false);
+        return;
+    case OBS_FRONTEND_EVENT_RECORDING_STOPPED:
+        output_activity.stopped(Output::recording);
+        break;
+    case OBS_FRONTEND_EVENT_STREAMING_STOPPED:
+        output_activity.stopped(Output::streaming);
+        break;
+    case OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED:
+        output_activity.stopped(Output::replay);
+        break;
+    case OBS_FRONTEND_EVENT_VIRTUALCAM_STOPPED:
+        output_activity.stopped(Output::camera);
+        break;
+    case OBS_FRONTEND_EVENT_EXIT:
+        // OBS destroys its frontend API after dispatching EXIT.
+        output_callback_registered = false;
+        [[fallthrough]];
+    case OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN:
+        output_activity.exiting();
+        output_lock.publish(false);
+        return;
+    default:
+        return;
+    }
+    sample_outputs();
+}
 } // namespace
 
 bool obs_module_load()
@@ -1261,5 +1345,30 @@ bool obs_module_load()
     info.deactivate = [](void *ctx) { static_cast<Receiver *>(ctx)->activation(false); };
     info.video_tick = [](void *ctx, float) { static_cast<Receiver *>(ctx)->tick(); };
     obs_register_source(&info);
+    if (obs_frontend_get_main_window()) {
+        output_activity = {};
+        output_lock.publish(false);
+        obs_frontend_add_event_callback(output_event, nullptr);
+        output_callback_registered = true;
+        output_timer = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent() + 0.5, 0.5,
+                                           0, 0, check_output_request, nullptr);
+        if (output_timer)
+            CFRunLoopAddTimer(CFRunLoopGetMain(), output_timer, kCFRunLoopCommonModes);
+    }
     return true;
+}
+
+void obs_module_unload()
+{
+    if (output_timer) {
+        CFRunLoopTimerInvalidate(output_timer);
+        CFRelease(output_timer);
+        output_timer = nullptr;
+    }
+    if (output_callback_registered) {
+        output_lock.publish(false);
+        obs_frontend_remove_event_callback(output_event, nullptr);
+        output_callback_registered = false;
+    }
+    output_lock.close();
 }

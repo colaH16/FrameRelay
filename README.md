@@ -139,6 +139,14 @@ If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
 
+### Updating the development cask
+
+Quit OBS before first install, when upgrading **from Build 20 or earlier**, or when switching channels. Run `brew upgrade --cask framerelay@dev`. Homebrew uses the installed cask's removal rules. Automatic waiting starts on upgrades **from Build 21**.
+
+The plugin publishes only local output activity through a per-process file lock. The signed `FrameRelayUpgrade.app` helper stays in Homebrew's staging directory. It waits for OBS to close or report idle twice, about two seconds apart. Each observation requires a fresh response from the OBS main thread. Recording (including pause), streaming, replay buffer, virtual camera, multiple instances and unknown status keep it waiting. Close OBS yourself if its status remains unavailable. There is no forced quit or recording timeout. Unattended upgrades may also wait. Stop any third-party plugin outputs separately, since the checks cover OBS frontend outputs.
+
+After the last idle check, Homebrew handles the normal quit separately. Keep outputs stopped and avoid relaunching OBS until the command finishes. If OBS stays open, close it when ready or cancel the wait with Ctrl-C. A second check waits for exit before replacement. The same removal checks apply to uninstall and reinstall. On successful upgrade Homebrew attempts to reopen OBS by bundle ID only if its quit succeeded. If reopening fails, start OBS manually. On installation errors check Homebrew's rollback result and the installed build before reopening.
+
 ### Mac receiver experiment (plugin build 19 and later)
 
 Use the same Windows sender (build 18) for both paths. New sources and a
