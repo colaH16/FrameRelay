@@ -17,6 +17,7 @@
 #include <cstring>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
@@ -34,6 +35,10 @@ const bool build7=getenv("FR_BUILD7")!=nullptr;
 const bool control=getenv("FR_CONTROL")!=nullptr;
 const bool trace=getenv("FR_TRACE") && !std::strcmp(getenv("FR_TRACE"),"1");
 const bool trace_fail=trace && getenv("FR_TRACE_FAIL") && !std::strcmp(getenv("FR_TRACE_FAIL"),"1");
+const bool split=getenv("FR_SPLIT") && !std::strcmp(getenv("FR_SPLIT"),"1");
+const bool fail_setup=getenv("FR_FAIL_SETUP") && !std::strcmp(getenv("FR_FAIL_SETUP"),"1");
+const bool fail_runtime=getenv("FR_FAIL_RUNTIME") && !std::strcmp(getenv("FR_FAIL_RUNTIME"),"1");
+const bool fallback=fail_setup || fail_runtime;
 std::vector<fr::Header> sent;
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
 const int wire_version=v6?6:5;
@@ -185,6 +190,7 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             bool paused=rate && std::string(obs_property_description(rate))=="Media statistics unavailable";
             auto *mode=obs_properties_get(props,"capture_mode");
             paused &= mode && std::string(obs_property_description(mode)).ends_with("Unavailable");
+            paused &= !enabled(props,"rx_switch"); // AC-047. Speed test interlock.
             if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
             if(!paused || !identity(src))return false;
@@ -264,6 +270,76 @@ static void expect_label(obs_source_t *src,const char *key,const char *expected)
     require(false,key);
 }
 
+// AC-047/051. Use the actual source button and require a fresh protocol
+// negotiation without sending a Windows setting change on the old socket.
+static void expect_disconnect(int fd,int timeout) {
+    pollfd disconnected{fd,POLLIN,0};
+    char unexpected{};
+    require(poll(&disconnected,1,timeout)>0,"receiver did not disconnect");
+    const auto received=recv(fd,&unexpected,1,0);
+    require(received==0 || (received<0 && errno==ECONNRESET),
+            "unexpected control request while disconnecting");
+    close(fd);
+}
+
+static int switch_to_split(obs_source_t *src,int srv,int fd,bool packed) {
+    inject(fd,packed,3,true);
+    expect_label(src,"status","Receiving");
+    expect_label(src,"rx_mode","Active Inline");
+    auto *props=obs_source_properties(src);
+    auto *button=obs_properties_get(props,"rx_switch");
+    const auto warning=prop(props,"rx_warning");
+    require(enabled(props,"rx_switch") && obs_property_get_type(button)==OBS_PROPERTY_BUTTON,
+            "split switch while receiving");
+    require(warning.find("reconnect")!=std::string::npos && warning.find("recording")!=std::string::npos,
+            "missing reconnect and recording warning");
+    require(obs_property_button_clicked(button,src),"split switch rejected");
+    obs_properties_destroy(props);
+    expect_disconnect(fd,1500);
+    fd=connect_client(srv);
+    require(fd>=0,"reconnect after switch");
+    // AC-049. These faults require a test-only plugin build. A setup failure
+    // closes before taking media. A stalled delivery closes after a packet.
+    if(fallback) {
+        if(fail_runtime) {
+            inject(fd,packed,1,true);
+            expect_label(src,"rx_mode","Active Split");
+        }
+        expect_disconnect(fd,2500);
+        expect_label(src,"rx_mode",fail_setup?"Split setup failed":"Split stopped");
+        fd=connect_client(srv);
+        require(fd>=0,"reconnect after split failure");
+    }
+    inject(fd,packed,3,true);
+    expect_label(src,"status","Receiving");
+    expect_label(src,"rx_mode",fallback?"Active Inline":"Active Split");
+    return fd;
+}
+
+// AC-051. Invalid address pairs must stay disconnected even with a visible,
+// active source. All actual connection attempts in this fixture are loopback.
+static void reject_bad_endpoints(int srv) {
+    for(const char *sender:{"127.","127.0.0.2","192.0.2.1"}) {
+        auto *settings=obs_data_create();
+        obs_data_set_string(settings,"local","127.0.0.1");
+        obs_data_set_string(settings,"sender",sender);
+        auto *src=obs_source_create("framerelay","Invalid endpoints",settings,nullptr);
+        obs_data_release(settings);
+        require(src,"create invalid endpoint fixture");
+        obs_source_inc_showing(src);
+        obs_source_inc_active(src);
+        expect_label(src,"status","Enter the two private IPv4 addresses");
+        auto *props=obs_source_properties(src);
+        require(!enabled(props,"rx_switch") && !enabled(props,"speed"),"invalid endpoint controls");
+        obs_properties_destroy(props);
+        pollfd waiting{srv,POLLIN,0};
+        require(poll(&waiting,1,150)==0,"invalid endpoints connected to the loopback peer");
+        obs_source_dec_active(src);
+        obs_source_dec_showing(src);
+        obs_source_release(src);
+    }
+}
+
 namespace fs=std::filesystem;
 static fs::path trace_directory(const char *module) {
     auto *root=getenv("FR_LOOPBACK_HOME");
@@ -292,6 +368,11 @@ static void trace_click(obs_source_t *src,bool start) {
     require(obs_property_button_clicked(button,src),"trace button rejected");
     obs_properties_destroy(props);
     expect_label(src,"rx_status",trace_fail?"Failed":start?"Recording":"Saved");
+    if(start && !trace_fail) {
+        auto *recording=obs_source_properties(src);
+        require(!enabled(recording,"rx_switch"),"mode switch enabled during trace");
+        obs_properties_destroy(recording);
+    }
 }
 static std::vector<std::string_view> columns(std::string_view line) {
     std::vector<std::string_view> result;
@@ -328,11 +409,19 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     require(std::getline(input,header) && header.starts_with(
             "stream\tordinal\tmedia_end\tkind\tsequence\ttimestamp\tbody_bytes\tstart_ns\theader_ns\tbody_ns"
             "\theader_calls\tbody_calls\theader_partial\tbody_partial\t") &&
-            header.ends_with("\tlost_before"),"trace schema");
+            header.find("\tlost_before\t")!=std::string::npos,"trace schema");
     const auto names=columns(header);
-    auto obs=std::find(names.begin(),names.end(),"obs_ns");
-    require(obs!=names.end(),"missing OBS timing");
-    size_t next=0,rows=0,streams=0;
+    const auto column=[&](std::string_view name) {
+        const auto pos=std::find(names.begin(),names.end(),name);
+        require(pos!=names.end(),"missing trace column");
+        return size_t(pos-names.begin());
+    };
+    const size_t obs_start=column("obs_start_ns"),obs_time=column("obs_ns");
+    const size_t body_end=column("body_end_ns"),read_gap=column("read_gap_ns"),post_obs=column("post_obs_ns");
+    const size_t split_col=column("split"),delivered=column("delivered");
+    const size_t queue_wait=column("queue_wait_ns"),queue_depth=column("queue_depth");
+    const size_t lost=column("lost_before"),longest_return=column("body_max_return_bytes");
+    size_t next=0,rows=0,streams=0,overlaps=0;
     uint64_t stream=0,ordinal=0,end=0,obs_total=0;
     while(std::getline(input,line) && line!="#end\t0") {
         auto fields=columns(line);
@@ -345,11 +434,34 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
             require(ec==std::errc{} && p==stop,"non-numeric trace field");
             return n;
         };
-        for(auto field:fields)
+        for(size_t i=0;i<fields.size();++i) {
+            auto field=fields[i];
+            if(i==longest_return && field.starts_with('-') && field.size()>1)field.remove_prefix(1);
             require(field.find_first_not_of("0123456789")==field.npos,"unexpected trace content");
+        }
         require(value(7) && value(8)>0 && value(9)>0 && value(10)>value(12) && value(11)>value(13) &&
-                !value(fields.size()-1),"trace receive calls or packet loss");
-        obs_total+=value(obs-names.begin());
+                !value(lost),"trace receive calls or packet loss");
+        // AC-048/050. A later read may start before OBS returns in B.
+        require(value(split_col)==split && value(delivered)==1,"trace receive mode or delivery");
+        if(split) {
+            value(queue_wait);
+            value(queue_depth);
+        } else {
+            require(fields[queue_wait].empty() && fields[queue_depth].empty(),"inline queue measurements");
+        }
+        obs_total+=value(obs_time);
+        if(fields[read_gap].empty()) {
+            require(fields[post_obs].empty(),"post-OBS gap without next read");
+        } else {
+            const auto read_start=value(body_end)+value(read_gap);
+            const auto obs_end=value(obs_start)+value(obs_time);
+            if(read_start<obs_end) {
+                require(split && fields[post_obs].empty(),"overlap reported as a post-OBS gap");
+                ++overlaps;
+            } else {
+                require(value(post_obs)==read_start-obs_end,"incorrect post-OBS gap");
+            }
+        }
         // Recording can begin while the next header read is already waiting.
         if(!rows && !sent.empty() && (sent.front().timestamp!=value(5) || sent.front().type!=value(3)))++next;
         require(next<sent.size(),"unexpected trace packet");
@@ -367,9 +479,9 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
         ++rows;
     }
     require(line=="#end\t0" && input.peek()==EOF && next==sent.size() &&
-            obs_total && (!reconnect || streams>1),
-            "incomplete trace, OBS timings or reconnect");
-    std::printf("Receiver trace: %zu packets, %zu streams\n",rows,streams);
+            obs_total && (!reconnect || streams>1) && (!split || overlaps),
+            "incomplete trace, OBS timings, overlap or reconnect");
+    std::printf("Receiver trace: %zu packets, %zu streams, %zu overlapping reads\n",rows,streams,overlaps);
 }
 static void report(int fd,fr::Report r) {
     if (v6 && !r.capture) r.capture=2;
@@ -391,6 +503,7 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
     require(!enabled(props,"remote_apply") && enabled(props,"remote_edit"),"initial editor state");
     require(obs_property_button_clicked(obs_properties_get(props,"remote_edit"),src),"begin edit");
     require(!enabled(props,"speed") && !enabled(props,"remote_refresh"),"protect rate edits");
+    require(!enabled(props,"rx_switch"),"mode switch enabled during remote edit");
     auto *draft=obs_data_create();
     obs_data_set_string(draft,"local","127.0.0.1");
     obs_data_set_string(draft,"sender","127.0.0.1");
@@ -407,6 +520,7 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
         obs_property_button_clicked(obs_properties_get(props,"speed"),src);
         auto *pending=obs_source_properties(src);
         require(!enabled(pending,"speed") && !enabled(pending,"remote_apply"),"pending interlock");
+        require(!enabled(pending,"rx_switch"),"mode switch enabled during a pending remote write");
         obs_properties_destroy(pending);
     }
     obs_properties_destroy(props);
@@ -557,8 +671,12 @@ int main(int argc,char **argv) {
     if(argc!=4)return 2;
     const auto trace_dir=trace_directory(argv[1]);
     signal(SIGPIPE,SIG_IGN);bool speed=getenv("FR_SPEED")!=nullptr;
-    bool cancel=control || getenv("FR_CANCEL")!=nullptr;
+    // AC-051. Keep the short control test by default and allow an explicit
+    // 180-second speed test on protocol 6 with the same control fixtures.
+    bool cancel=(control && !speed) || getenv("FR_CANCEL")!=nullptr;
     bool packed=getenv("FR_PACKED")!=nullptr;
+    require(!fallback || (split && !trace && !(fail_setup && fail_runtime)),
+            "run one split failure fixture at a time with recording disabled");
     alarm(speed?210:getenv("FR_ERRORS")?40:25);
     if(control) {
         base_get_log_handler(&original_log,&log_context);
@@ -586,6 +704,10 @@ int main(int argc,char **argv) {
     auto *src=obs_source_create("framerelay","Test",d,nullptr);
     obs_data_release(d);
     if(!src || !identity(src))return 7;
+    expect_label(src,"rx_mode","Requested Inline"); // AC-047. A is the initial mode.
+    auto *inactive=obs_source_properties(src);
+    require(!enabled(inactive,"rx_switch"),"mode switch enabled without a connection");
+    obs_properties_destroy(inactive);
     if(trace) {
         auto *props=obs_source_properties(src);
         require(prop(props,"rx_status").starts_with("Off") && !enabled(props,"rx_start") &&
@@ -599,8 +721,9 @@ int main(int argc,char **argv) {
     obs_add_raw_audio_callback(0,nullptr,audio,nullptr);
     pollfd waiting{srv,POLLIN,0};
     if(poll(&waiting,1,200)!=0)return 9;
-    obs_set_output_source(0,obs_scene_get_source(scene));
     bool errors=getenv("FR_ERRORS")!=nullptr;
+    if(errors)reject_bad_endpoints(srv);
+    obs_set_output_source(0,obs_scene_get_source(scene));
     if(errors) {
         for (int protocol : {6,5,4}) for (int fault=0;fault<3;fault++) {
             int bad_fd=handshake(srv,fr::hello6);
@@ -626,6 +749,7 @@ int main(int argc,char **argv) {
     }
     int fd=connect_client(srv);
     if(fd<0)return 10;
+    if(split)fd=switch_to_split(src,srv,fd,packed);
     const bool arm_during_stream = trace && !cancel && !speed && !errors;
     if(trace && !arm_during_stream) {
         inject(fd,packed,15,true);
@@ -677,6 +801,7 @@ int main(int argc,char **argv) {
     auto rates=prop(props,"media_stats");
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
+    const auto rx_mode=prop(props,"rx_mode");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
     controls &= sender==(v6 ? (build17 ? "Windows Sender 0.1.12 · Build 17 · Protocol 6" :
                                     "Windows Sender 0.1.13 · Build 18 · Protocol 6") : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
@@ -689,13 +814,16 @@ int main(int argc,char **argv) {
     unsigned long long gaps=999;
     controls &= sscanf(rates.c_str(),"Target 60 fps · Received %lf fps · Media %lf Mbps · Skipped video ticks %llu",
                        &hz,&mbps,&gaps)==3 && hz>0 && mbps>0 && gaps==(errors?2u:0u);
-    controls &= diag.starts_with(control ? "Reconnects 2 " : speed||cancel||errors ? "Reconnects 1 " : "Reconnects 0 ");
-    if(!control)controls &= diag.find(errors?"Connection lost":"Last error: none")!=std::string::npos;
+    // A setup failure occurs before the split connection receives any media.
+    const unsigned reconnects=(control ? 2u : speed||cancel||errors ? 1u : 0u)+(split ? 1u : 0u)+(fail_runtime ? 1u : 0u);
+    controls &= diag.starts_with("Reconnects "+std::to_string(reconnects)+" ");
+    if(!control && !fallback)controls &= diag.find(errors?"Connection lost":"Last error: none")!=std::string::npos;
+    controls &= rx_mode.find(split && !fallback?"Active Split":"Active Inline")!=std::string::npos;
     controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
     controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
     if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;
     if (hdr && mismatch) controls &= msg.find("color space")!=std::string::npos;
-    std::printf("Status: %s\n",msg.c_str());
+    std::printf("Status: %s\nReceive mode: %s\n",msg.c_str(),rx_mode.c_str());
     obs_properties_destroy(props);
     if(trace && !trace_fail)trace_click(src,false);
     if(errors) {
@@ -709,6 +837,8 @@ int main(int argc,char **argv) {
         obs_data_release(draft);
         // Even a stale Start button must not send a test request to the old IP.
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
+        controls &= !enabled(editing,"rx_switch");
+        controls &= !obs_property_button_clicked(obs_properties_get(editing,"rx_switch"),src);
         std::atomic_uint updates{0};
         auto count_updates=+[](void *opaque,calldata_t *) { ++*static_cast<std::atomic_uint *>(opaque); };
         auto *signals=obs_source_get_signal_handler(src);
@@ -734,6 +864,15 @@ int main(int argc,char **argv) {
     close(fd);close(srv);
     obs_sceneitem_remove(item);
     obs_scene_release(scene);
+    if(split) {
+        // AC-047. Recreating the source from OBS settings must restore A.
+        auto *saved=obs_source_get_settings(src);
+        auto *recreated=obs_source_create("framerelay","Recreated",saved,nullptr);
+        obs_data_release(saved);
+        require(recreated,"recreate source from OBS settings");
+        expect_label(recreated,"rx_mode","Requested Inline");
+        obs_source_release(recreated);
+    }
     obs_source_release(src);
     obs_wait_for_destroy_queue();
     obs_shutdown();

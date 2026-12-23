@@ -15,7 +15,8 @@ inline void expand(const uint8_t* src, uint16_t* dst, unsigned count) {
     }
 }
 // Caller validates header before allocation. Two Y rows followed by CbCr per tile.
-inline void unpack(const uint8_t* src,uint32_t w,uint32_t h,std::vector<uint16_t>& out) {
+template<class Buffer>
+inline void unpack(const uint8_t* src,uint32_t w,uint32_t h,Buffer& out) {
     out.resize(size_t(w)*h*3/2);
     for(unsigned y=0;y<h;y+=2) {
         auto *top=out.data()+y*w;

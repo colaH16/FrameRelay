@@ -1,7 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
-"$src/../mac/build.sh" "$@"
+# AC-047/051. Run the same media and control checks in A by default.
+# FR_SPLIT=1 selects B through the source button after the first connection.
+if [[ ${FR_TEST_FALLBACK:-} == 1 ]]; then
+    "$src/../mac/build.sh" "$@" --test-fallback
+else
+    "$src/../mac/build.sh" "$@"
+fi
 f="$3/Contents/Frameworks"
 bundle="$4/FrameRelay.plugin/Contents"
 xcrun clang++ -std=c++20 -O2 -arch arm64 -isystem "$1/libobs" -isystem "$2" -I "$4/include" \

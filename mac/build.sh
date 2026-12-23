@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-if [[ $# != 4 ]]; then
+test_flags=()
+if [[ $# == 5 && "$5" == --test-fallback ]]; then
+    test_flags=(-DFR_TEST_FALLBACK)
+elif [[ $# != 4 ]]; then
     echo "Usage: $0 <obs-studio source> <SIMDe include root> <OBS.app> <output directory>" >&2
     exit 2
 fi
@@ -20,7 +23,7 @@ build=$(plutil -extract CFBundleVersion raw "$src/Info.plist")
 xcrun clang++ -arch arm64 -std=c++20 -O3 -fvisibility=hidden -Wall -Wextra \
     -isystem "$obs" -isystem "$2" -I "$4/include" \
     -DFR_VERSION=\"$version\" -DFR_BUILD=\"$build\" \
-    -bundle "$src/receiver.cpp" -F "$frameworks" -framework libobs \
+    ${test_flags[@]+"${test_flags[@]}"} -bundle "$src/receiver.cpp" -F "$frameworks" -framework libobs \
     -Wl,-rpath,@executable_path/../Frameworks -o "$contents/MacOS/FrameRelay"
 cp "$src/Info.plist" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"

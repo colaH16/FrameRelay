@@ -1,8 +1,9 @@
-// AC-044..046. Isolated from user logs and from the running OBS.
+// AC-044..046, AC-050. Isolated from user logs and from the running OBS.
 #include "../mac/receive_trace.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <vector>
 
@@ -15,6 +16,20 @@ static void done(Writer &w)
 {
     for (int i=0; i<2000 && w.busy(); ++i) std::this_thread::sleep_for(1ms);
     CHECK(!w.busy() && !w.active());
+}
+
+static auto fields(const std::string &serialized)
+{
+    std::map<std::string, std::string> fields;
+    std::istringstream header(columns()), row(serialized);
+    for (std::string name, value; std::getline(header, name, '\t');) {
+        value.clear();
+        std::getline(row, value, '\t');
+        if (name.ends_with('\n')) name.pop_back();
+        if (value.ends_with('\n')) value.pop_back();
+        fields.emplace(name, value);
+    }
+    return fields;
 }
 
 static std::vector<std::string> lines(const fs::path &dir)
@@ -58,8 +73,8 @@ int main()
     const auto old = w.active();
     auto *r = cursor.begin();
     CHECK(r && old);
+    CHECK(write(fd[0],"a",1)==1);
     std::thread send_body([&] {
-        CHECK(write(fd[0],"a",1)==1);
         std::this_thread::sleep_for(50ms);
         CHECK(write(fd[0],"bcdefgh",7)==7);
     });
@@ -67,6 +82,8 @@ int main()
     CHECK(read_all(fd[1],payload,8,&r->body));
     send_body.join();
     CHECK(r->body.partial && r->body.calls>=2 && r->body.inside>=10'000'000);
+    CHECK(r->body.sample_first && r->body.sample_cpu >= 0 && r->body.unread_before == 1 &&
+          r->body.unread_after == 0);
     cursor.complete(h,fd[1]);
     CHECK(r->unread==0 && r->rcvbuf>0);
     const auto end = r->body.end;
@@ -77,9 +94,11 @@ int main()
     std::this_thread::sleep_for(2ms);
     r->obs_end=now();
     auto observed=*r;
+    r->delivered = 1;
     observed.next=now();
     CHECK(observed.next-end>=3'000'000);
     r=cursor.begin();
+    CHECK(!r->body.sample_first);
     r->body.end=now();
     cursor.complete(h,fd[1]);
     CHECK(r->ordinal==2 && r->media_end==112 && r->rcvbuf==-1 && r->unread==-1);
@@ -94,6 +113,10 @@ int main()
     auto result=lines(dir);
     CHECK(result.size()==5 && result[1].starts_with("1\t1\t56\t2\t0\t9007199254740993\t8\t"));
     CHECK(result[3].starts_with("2\t1\t56\t") && result.back()=="#end\t0");
+    const auto a = fields(result[1]);
+    CHECK(a.at("split") == "0" && a.at("delivered") == "1" && a.at("queue_wait_ns").empty());
+    CHECK(a.at("body_sample_call") == "1" && !a.at("body_sample_cpu_ns").empty());
+    CHECK(fields(result[2]).at("body_sample_cpu_ns").empty());
     close(fd[0]);
     CHECK(!read_all(fd[1],payload,1));
     close(fd[1]);
@@ -103,6 +126,35 @@ int main()
     done(w);
     CHECK(!w.failed() && !w.written() && lines(dir).size()==2);
 
+    CHECK(w.start(10s));
+    r = cursor.begin();
+    r->body = observed.body;
+    cursor.complete(h, -1);
+    auto split = *r;
+    split.split = true;
+    split.delivered = 1;
+    split.queue_depth = 1;
+    split.queue_wait = 500;
+    split.backpressure = 300;
+    split.next = split.body.end + 1'000;
+    split.obs_begin = split.next;
+    split.obs_end = split.obs_begin + 2'000;
+    const auto token = cursor.token();
+    cursor.detach();
+    cursor.boundary();
+    std::thread delivery([&] { w.push(token, split); });
+    delivery.join();
+    w.stop(); done(w);
+    CHECK(w.written() == 1);
+    const auto b = fields(lines(dir)[1]);
+    CHECK(b.at("split") == "1" && b.at("delivered") == "1" && b.at("queue_depth") == "1");
+    CHECK(b.at("queue_wait_ns") == "500" && b.at("backpressure_ns") == "300");
+    CHECK(b.at("read_gap_ns") == "1000" && b.at("obs_ns") == "2000" && b.at("post_obs_ns").empty());
+    CHECK(!b.at("body_max_call").empty() && !b.at("body_max_offset_bytes").empty());
+    split.delivered = split.queue_wait = split.queue_depth = 0;
+    const auto cancelled = fields(line(split, 0));
+    CHECK(cancelled.at("delivered") == "0" && cancelled.at("queue_wait_ns").empty());
+
     CHECK(w.start(20s));
     const auto current=w.active();
     for (int i=0; i<200000; ++i) w.push(current,observed);
@@ -111,8 +163,9 @@ int main()
     result=lines(dir);
     CHECK(result.size()==w.written()+2 && result.back().starts_with("#end\t"));
     uint64_t lost=0;
-    for (size_t i=1; i<result.size(); ++i)
-        lost+=std::stoull(result[i].substr(result[i].rfind('\t')+1));
+    for (size_t i=1; i+1<result.size(); ++i)
+        lost+=std::stoull(fields(result[i]).at("lost_before"));
+    lost+=std::stoull(result.back().substr(result.back().rfind('\t')+1));
     CHECK(lost==w.lost());
 
     // Stop in the middle of a burst, then start again with the producer alive.

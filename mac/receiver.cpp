@@ -3,6 +3,7 @@
 #include "../common/handshake.hpp"
 #include "remote.hpp"
 #include "receive_trace.hpp"
+#include "delivery.hpp"
 #include "../common/media_stats.hpp"
 #include "../common/packed.hpp"
 #include <obs-module.h>
@@ -219,7 +220,7 @@ struct SpeedStats {
 struct EditGuard {
     std::shared_ptr<std::atomic_uint> count;
     std::string local, sender;
-    bool dirty = false, trace_available = false;
+    bool dirty = false, trace_available = false, switch_available = false, requested_split = false;
     uint64_t session = 0;
     fr::Report saved{};
     int protocol = 5;
@@ -249,6 +250,8 @@ struct EditGuard {
         obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
             enabled && editing && !address_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
+        if (auto *p = obs_properties_get(props, "rx_switch"))
+            obs_property_set_enabled(p, switch_available && !dirty);
         if (enabled) {
             obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
             if (auto *p = obs_properties_get(props, "rx_start"))
@@ -264,6 +267,8 @@ struct EditGuard {
                          e.sender != obs_data_get_string(settings, "sender");
         if (!e.saved.revision) {
             e.hold(e.address_edit);
+            if (auto *p = obs_properties_get(props, "rx_switch"))
+                obs_property_set_enabled(p, e.switch_available && !e.dirty);
             if (auto *p = obs_properties_get(props, "rx_start"))
                 obs_property_set_enabled(p, !e.dirty && e.trace_available);
             return false;
@@ -331,6 +336,10 @@ class Receiver {
     int socket_fd = -1;
     fr::rx::Writer trace;
     bool traced = false, trace_busy = false;
+    // AC-047. The request belongs to this source instance, never its settings.
+    bool want_split = false, using_split = false;
+    std::string split_error;
+    fr::rx::DeliveryStats delivery;
     std::thread worker;
 
     bool testing_locked() const
@@ -358,6 +367,7 @@ class Receiver {
     // pending connection and interrupt blocking reads without joining on tick.
     void reset_locked()
     {
+        delivery.cancel = true;
         ++generation;
         if (socket_fd >= 0) shutdown(socket_fd, SHUT_RDWR);
         disconnected_locked();
@@ -384,7 +394,8 @@ class Receiver {
             report_locked("Media paused for speed test.");
         }
         obs_source_output_video(source, nullptr);
-        std::vector<uint8_t> buffer(1024 * 1024);
+        fr::rx::MediaBuffer<uint8_t> buffer;
+        buffer.resize(1024 * 1024);
         SpeedStats stats;
         uint64_t bytes = 0;
         auto boundary = Clock::now() + 1s;
@@ -422,27 +433,137 @@ class Receiver {
         }
     }
 
-    std::string receive(int fd, uint64_t session, int protocol, fr::rx::Cursor &cursor)
+    std::string receive(int fd, uint64_t session, int protocol, fr::rx::Cursor &cursor, bool split)
     {
         using fr::rx::read_all;
         obs_source_frame video{};
         obs_source_audio audio{};
         audio.samples_per_sec = fr::sample_rate;
         audio.format = AUDIO_FORMAT_FLOAT;
-        std::vector<uint8_t> data;
-        std::vector<uint16_t> p010;
+        fr::rx::MediaBuffer<uint8_t> inline_data;
+        fr::rx::MediaBuffer<uint16_t> p010;
         uint32_t fps = 0;
         uint32_t last_profile = UINT32_MAX;
         bool first = true;
+        // Only one execution context owns OBS delivery and conversion at a time.
+        // In B, every control/format boundary waits for prior deliveries.
+        auto deliver = [&](const fr::Header &header, fr::rx::MediaBuffer<uint8_t> &data,
+                           fr::rx::Row *row) -> const char * {
+            if (delivery.cancel) return "Inactive";
+            const bool hdr = fr::is_hdr(header.profile);
+            const auto channels = fr::channel_count(header.profile);
+            const bool picture = header.type == fr::Video || header.type == fr::Packed;
+            const bool packed = header.type == fr::Packed;
+            const auto format = packed ? VIDEO_FORMAT_P010 : VIDEO_FORMAT_V210;
+            const auto trc = hdr ? VIDEO_TRC_PQ : VIDEO_TRC_SRGB;
+            const bool changed_video = picture && (video.width != header.width ||
+                video.height != header.height || video.format != format ||
+                video.trc != trc || fps != header.fps);
+            if (changed_video) {
+                video.width = header.width;
+                video.height = header.height;
+                video.format = format;
+                video.trc = trc;
+                fps = header.fps;
+                if (!video_format_get_parameters_for_format(hdr ? VIDEO_CS_2100_PQ : VIDEO_CS_709,
+                        VIDEO_RANGE_PARTIAL, format, video.color_matrix,
+                        video.color_range_min, video.color_range_max))
+                    return "Color parameters unavailable.";
+            }
+            if (changed_video || header.profile != last_profile) {
+                last_profile = header.profile;
+                fr::rx::MeasuredLock guard(lock, row);
+                if (generation != session) return "Inactive";
+                if (!testing_locked()) {
+                    phase = Phase::Receiving;
+                    input_profile = header.profile;
+                    std::string message = "Receiving ";
+                    if (fps) {
+                        message += std::to_string(video.width) + "x" + std::to_string(video.height) +
+                            " target " + std::to_string(fps) + " fps ";
+                        message += video.format == VIDEO_FORMAT_P010 ? "4:2:0 (P010) " : "4:2:2 (v210) ";
+                    }
+                    message += hdr ? "10-bit HDR PQ, " : "10-bit SDR Rec.709, ";
+                    report_locked(message + audio_description(channels));
+                }
+            }
+            // libobs copies both planes synchronously. Keep both timestamps
+            // on the same sender clock so packet arrival jitter cannot skew A/V.
+            if (picture) {
+                if (packed) {
+                    const auto begin = row ? fr::rx::now() : 0;
+                    fr::unpack(data.data(), video.width, video.height, p010);
+                    if (row) row->convert = fr::rx::now() - begin;
+                    size_t pixels = size_t(video.width) * video.height;
+                    if (p010.size() < pixels + pixels / 2) return "Invalid packed video.";
+                    video.data[0] = reinterpret_cast<uint8_t *>(p010.data());
+                    video.data[1] = reinterpret_cast<uint8_t *>(p010.data() + pixels);
+                    video.linesize[0] = video.linesize[1] = video.width * 2;
+                } else {
+                    video.data[0] = data.data();
+                    video.data[1] = nullptr;
+                    video.linesize[0] = fr::stride(header.width);
+                    video.linesize[1] = 0;
+                }
+                video.timestamp = header.timestamp;
+                if (delivery.cancel || delivery.failed) return "Inactive";
+                if (row) row->obs_begin = fr::rx::now();
+                obs_source_output_video(source, &video);
+                if (row) row->obs_end = fr::rx::now();
+            } else {
+                audio.speakers = speakers(channels);
+                if (audio.speakers == SPEAKERS_UNKNOWN ||
+                    header.size != uint64_t(header.frames) * channels * sizeof(float))
+                    return "Invalid PCM payload.";
+                audio.data[0] = data.data();
+                audio.frames = header.frames;
+                audio.timestamp = header.timestamp;
+                if (delivery.cancel || delivery.failed) return "Inactive";
+                if (row) row->obs_begin = fr::rx::now();
+                obs_source_output_audio(source, &audio);
+                if (row) row->obs_end = fr::rx::now();
+            }
+            return nullptr;
+        };
+        // Destroy (and join) this session before its captured state or fd.
+        std::unique_ptr<fr::rx::Delivery> pipe;
+        if (split) {
+#ifdef FR_TEST_FALLBACK
+            if (std::getenv("FR_FAIL_SETUP")) throw std::bad_alloc();
+#endif
+            pipe = std::make_unique<fr::rx::Delivery>(delivery,
+                [&](fr::rx::Packet &p) {
+                    const bool ok = !deliver(p.header, p.bytes, p.token ? &p.row : nullptr);
+#ifdef FR_TEST_FALLBACK
+                    if (std::getenv("FR_FAIL_RUNTIME")) std::this_thread::sleep_for(1100ms);
+#endif
+                    return ok;
+                },
+                [&](fr::rx::Packet &p) { trace.push(p.token, p.row); },
+                [fd] { shutdown(fd, SHUT_RDWR); });
+            std::lock_guard guard(lock);
+            if (session != generation) return {};
+            using_split = true;
+            refresh = true;
+        }
+        fr::Header last_picture{};
+        uint32_t profile = 0;
+        bool finish_gap = false;
         for (;;) {
             fr::Header header{};
             auto *row = cursor.begin();
+            if (row) row->split = split;
+            if (finish_gap) {
+                pipe->header_started(row ? row->header.start : fr::rx::now());
+                finish_gap = false;
+            }
             if (!read_all(fd, &header, sizeof header, row ? &row->header : nullptr))
                 return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
             if (protocol >= 5 && fr::valid_control(header, protocol)) {
                 // Protocol 5 reports omit the trailing capture fields, which stay zero.
                 fr::Report report{};
                 if (!read_all(fd, &report, fr::report_size(protocol))) return "Incomplete Windows report.";
+                if (pipe && !pipe->drain()) return {};
                 bool restart = false;
                 {
                     std::lock_guard guard(lock);
@@ -467,7 +588,23 @@ class Receiver {
                 continue;
             }
             if (!fr::valid(header)) return "Invalid media header. Connection closed.";
+            const bool sound = header.type == fr::Audio;
+            const bool picture = header.type == fr::Video || header.type == fr::Packed;
+            const bool media_packet = sound || picture;
+            const bool new_format = picture && (last_picture.type != header.type ||
+                last_picture.width != header.width || last_picture.height != header.height ||
+                last_picture.fps != header.fps);
+            if (pipe && (!media_packet || new_format || profile != header.profile) &&
+                !pipe->drain()) return {};
             if (header.type == fr::Speed) return measure(fd, session);
+            if (picture) last_picture = header;
+            profile = header.profile;
+            fr::rx::Packet *slot = nullptr;
+            if (pipe && media_packet) {
+                slot = pipe->acquire(header, row);
+                if (!slot) return {};
+            }
+            auto &data = slot ? slot->bytes : inline_data;
             if (data.size() < header.size) {
                 const auto start = row ? fr::rx::now() : 0;
                 data.resize(header.size);
@@ -481,7 +618,10 @@ class Receiver {
                 cursor.complete(header, fd);
             {
                 fr::rx::MeasuredLock guard(lock, row);
-                if (generation != session) return {};
+                if (generation != session) {
+                    if (slot) ++delivery.discarded;
+                    return {};
+                }
                 if (first) {
                     first = false;
                     if (header.type != fr::Error) {
@@ -495,11 +635,13 @@ class Receiver {
                     if (video_packet) target_fps = header.fps;
                     media.add(video_packet, header.sequence, sizeof header + header.size);
                 }
-                if (phase == Phase::Requested && Clock::now() - requested > 5s)
+                if (phase == Phase::Requested && Clock::now() - requested > 5s) {
+                    if (slot) ++delivery.discarded;
                     return "Speed test not acknowledged. Reconnecting.";
+                }
             }
             if (header.type == fr::Error || header.type == fr::Blocked) {
-                std::string code(data.begin(), data.begin() + header.size);
+                std::string code(reinterpret_cast<const char *>(data.data()), header.size);
                 for (char &c : code)
                     if (c < 32 || c > 126 || c == '<' || c == '>' || c == '&') c = '?';
                 if (header.type == fr::Error) return "Sender error: " + code;
@@ -518,76 +660,19 @@ class Receiver {
                 }
                 continue;
             }
-            const bool hdr = fr::is_hdr(header.profile);
-            const auto channels = fr::channel_count(header.profile);
-            const bool picture = header.type == fr::Video || header.type == fr::Packed;
-            const bool packed = header.type == fr::Packed;
-            const auto format = packed ? VIDEO_FORMAT_P010 : VIDEO_FORMAT_V210;
-            const auto trc = hdr ? VIDEO_TRC_PQ : VIDEO_TRC_SRGB;
-            const bool changed_video = picture && (video.width != header.width ||
-                video.height != header.height || video.format != format ||
-                video.trc != trc || fps != header.fps);
-            if (changed_video) {
-                video.width = header.width;
-                video.height = header.height;
-                video.format = format;
-                video.trc = trc;
-                fps = header.fps;
-                if (!video_format_get_parameters_for_format(hdr ? VIDEO_CS_2100_PQ : VIDEO_CS_709,
-                        VIDEO_RANGE_PARTIAL, format, video.color_matrix,
-                        video.color_range_min, video.color_range_max))
-                    return "Color parameters unavailable.";
-            }
-            if (changed_video || header.profile != last_profile) {
-                last_profile = header.profile;
-                fr::rx::MeasuredLock guard(lock, row);
-                if (generation != session) return {};
-                if (!testing_locked()) {
-                    phase = Phase::Receiving;
-                    input_profile = header.profile;
-                    std::string message = "Receiving ";
-                    if (fps) {
-                        message += std::to_string(video.width) + "x" + std::to_string(video.height) +
-                            " target " + std::to_string(fps) + " fps ";
-                        message += video.format == VIDEO_FORMAT_P010 ? "4:2:0 (P010) " : "4:2:2 (v210) ";
-                    }
-                    message += hdr ? "10-bit HDR PQ, " : "10-bit SDR Rec.709, ";
-                    report_locked(message + audio_description(channels));
+            if (pipe) {
+                const auto token = row ? cursor.token() : 0;
+                if (!pipe->submit(*slot, row, token)) {
+                    // Leave the final cancelled row on the reader. Its boundary()
+                    // runs only after the single delivery producer has joined.
+                    if (row) row->backpressure = slot->row.backpressure;
+                    return {};
                 }
-            }
-            // libobs copies both planes synchronously. Keep both timestamps
-            // on the same sender clock so packet arrival jitter cannot skew A/V.
-            if (picture) {
-                if (packed) {
-                    const auto begin = row ? fr::rx::now() : 0;
-                    fr::unpack(data.data(), video.width, video.height, p010);
-                    if (row) row->convert = fr::rx::now() - begin;
-                    size_t pixels = size_t(video.width) * video.height;
-                    if (p010.size() != pixels + pixels / 2) return "Invalid packed video.";
-                    video.data[0] = reinterpret_cast<uint8_t *>(p010.data());
-                    video.data[1] = reinterpret_cast<uint8_t *>(p010.data() + pixels);
-                    video.linesize[0] = video.linesize[1] = video.width * 2;
-                } else {
-                    video.data[0] = data.data();
-                    video.data[1] = nullptr;
-                    video.linesize[0] = fr::stride(header.width);
-                    video.linesize[1] = 0;
-                }
-                video.timestamp = header.timestamp;
-                if (row) row->obs_begin = fr::rx::now();
-                obs_source_output_video(source, &video);
-                if (row) row->obs_end = fr::rx::now();
+                cursor.detach();
+                finish_gap = token != 0;
             } else {
-                audio.speakers = speakers(channels);
-                if (audio.speakers == SPEAKERS_UNKNOWN ||
-                    header.size != uint64_t(header.frames) * channels * sizeof(float))
-                    return "Invalid PCM payload.";
-                audio.data[0] = data.data();
-                audio.frames = header.frames;
-                audio.timestamp = header.timestamp;
-                if (row) row->obs_begin = fr::rx::now();
-                obs_source_output_audio(source, &audio);
-                if (row) row->obs_end = fr::rx::now();
+                if (auto err = deliver(header, data, row)) return err;
+                if (row) row->delivered = 1;
             }
         }
     }
@@ -631,7 +716,23 @@ class Receiver {
             status.clear();
             refresh = true;
         }
-        return receive(fd, session, protocol, cursor);
+        bool split;
+        {
+            std::lock_guard guard(lock);
+            if (session != generation) return {};
+            split = want_split;
+            delivery.cancel = false;
+            delivery.failed = false;
+        }
+        try {
+            return receive(fd, session, protocol, cursor, split);
+        } catch (const std::system_error &) {
+            if (split) delivery.failed = true;
+            return "Could not start delivery worker.";
+        } catch (const std::bad_alloc &) {
+            if (split) delivery.failed = true;
+            return "Media buffer unavailable.";
+        }
     }
 
     void run()
@@ -661,6 +762,14 @@ class Receiver {
                 if (!fallback || protocol == 3 || session != generation) break;
                 --protocol;
             }
+            if (delivery.failed.exchange(false) && want_split) {
+                split_error = using_split ? "Split stopped. Delivery stalled or failed." :
+                                            "Split setup failed.";
+                want_split = false;
+                if (generation == session) result = split_error + " Retrying Inline.";
+                refresh = true;
+            }
+            using_split = false;
             const bool completed = phase == Phase::Finished;
             disconnected_locked();
             guard.unlock();
@@ -756,6 +865,13 @@ public:
                     refresh = true;
                 }
             }
+            // A blocked output must return before the worker can reuse its
+            // buffers or reconnect. Interrupt the socket, never the OBS callback.
+            if (using_split && delivery.overdue(fr::rx::Delivery::timeout)
+                && !delivery.failed.exchange(true)) {
+                if (socket_fd >= 0) shutdown(socket_fd, SHUT_RDWR);
+                refresh = true;
+            }
             if (remote.pending.id && Clock::now() - remote.sent > 5s) {
                 reset_locked();
                 last_error = "Windows settings reply timed out.";
@@ -769,6 +885,17 @@ public:
             refresh = false;
         }
         obs_source_update_properties(source);
+    }
+
+    bool switch_mode(bool expected_split)
+    {
+        std::lock_guard guard(lock);
+        if (want_split != expected_split || trace.busy() || edits->load() ||
+            phase != Phase::Receiving || remote.pending.id || delivery.failed) return false;
+        want_split = !want_split;
+        split_error.clear();
+        reset_locked();
+        return true;
     }
 
     // Local actions only. Never persist a trace request in the scene.
@@ -885,6 +1012,8 @@ public:
         std::string diagnostics = "Reconnects 0 · Last error: none";
         bool recording = false, can_trace = false;
         std::string trace_status = "Off";
+        bool split = false, can_switch = false;
+        std::string mode = "Receiver · Inline";
     };
 
     Display display()
@@ -894,6 +1023,20 @@ public:
         const bool busy = trace.busy();
         out.recording = trace.active() != 0;
         out.can_trace = !busy && out.receiving && !remote.pending.id && !edits->load();
+        out.split = want_split;
+        out.can_switch = out.can_trace && !delivery.failed;
+        out.mode = std::string("Receiver · Requested ") + (want_split ? "Split" : "Inline") +
+                   " · Active " + (out.receiving ? (using_split ? "Split" : "Inline") : "—");
+        if (using_split && delivery.failed)
+            out.mode += " · Stopping, waiting for delivery to return";
+        if (!split_error.empty()) out.mode += " · " + split_error;
+        if (using_split || delivery.completed || delivery.discarded) {
+            out.mode += " · Split lifetime: delivered " + std::to_string(delivery.completed.load()) +
+                ", discarded " + std::to_string(delivery.discarded.load()) +
+                ", waits " + std::to_string(delivery.waits.load()) +
+                ", total/max µs " + std::to_string(delivery.wait_ns.load()/1000) + "/" +
+                std::to_string(delivery.max_wait_ns.load()/1000);
+        }
         if (traced) {
             out.trace_status = trace.failed() ? "Failed to save" : out.recording ? "Recording" :
                                busy ? "Saving" : "Saved";
@@ -970,6 +1113,26 @@ obs_properties_t *properties(void *context)
                                     std::pair{"diagnostics", state.diagnostics.c_str()}}) {
         auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(label, true);
+    }
+    auto *mode = obs_properties_add_text(props, "rx_mode", state.mode.c_str(), OBS_TEXT_INFO);
+    obs_property_text_set_info_word_wrap(mode, true);
+    auto *mode_warning = obs_properties_add_text(props, "rx_warning",
+        "Switching receiver mode reconnects immediately and interrupts recordings. "
+        "Split is experimental. New sources start in Inline mode.", OBS_TEXT_INFO);
+    obs_property_text_set_info_word_wrap(mode_warning, true);
+    obs_property_text_set_info_type(mode_warning, OBS_TEXT_INFO_WARNING);
+    auto *change = obs_properties_add_button2(props, "rx_switch",
+        state.split ? "Switch to Inline and reconnect" : "Switch to Split and reconnect",
+        [](obs_properties_t *p, obs_property_t *, void *data) {
+            auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
+            return data && edit && edit->switch_available &&
+                static_cast<Receiver *>(data)->switch_mode(edit->requested_split);
+        }, context);
+    obs_property_set_enabled(change, state.can_switch);
+    if (context) {
+        auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
+        edit.switch_available = state.can_switch;
+        edit.requested_split = state.split;
     }
     auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
         return data && static_cast<Receiver *>(data)->trace_clicked(

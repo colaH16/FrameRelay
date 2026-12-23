@@ -10,6 +10,9 @@ base = "stream ordinal media_end kind sequence timestamp body_bytes lost_before"
 win = "header_ns body_ns rwin_ms"
 mac = ("read_gap_ns obs_ns lock_wait_ns lock_hold_ns grow_ns convert_ns "
        "post_obs_ns header_recv_ns body_recv_ns")
+mac19 = ("split queue_wait_ns queue_depth backpressure_ns delivered body_max_ns body_max_call "
+         "body_max_offset_bytes body_max_request_bytes body_max_return_bytes body_sample_call "
+         "body_sample_recv_ns body_sample_cpu_ns body_sample_unread_before_bytes body_sample_unread_after_bytes")
 
 
 def trace(extra, stamps, stream, skip=0, loss=None):
@@ -38,6 +41,34 @@ with TemporaryDirectory() as folder:
     assert result["slow_packets"][0]["rwin_ms"] is None
     assert len(result["slow_packets"][0]["previous"]) == 3
     assert result["slow_packets"][0]["key"][2] == 2**60+5
+    # AC-050. Rows from #18 retain an unknown mode and delivery status.
+    assert result["receiver"]["by_mode"]["unknown"]["packets"] == 6
+    assert result["receiver"]["all_matched"]["delivery"]["unknown"] == 6
+    assert result["receiver"]["all_matched"]["queue_wait_ms"]["known"] == 0
+    assert result["receiver"]["recv_samples"] == []
+
+    extended = [receiver[0] + "\t" + mac19.replace(" ", "\t")]
+    for i, row in enumerate(receiver[1:-1]):
+        bits = row.split("\t")
+        if i < 2:
+            added = [0, "", "", "", 1, 250, 1, 0, 8, 8, "", "", "", "", ""]
+        elif i == 3:
+            bits[base.split().index("lost_before") + 1 + mac.split().index("post_obs_ns")] = ""
+            added = [1, 200_000, 3, 400_000, 1, 60_000, 2, 1, 7, 7, 1, 25_000, 500, 1, 0]
+        else:
+            added = [1, "", "", 130_000, 0, 100, 2, 1, 7, -1, "", "", "", "", ""]
+        extended.append("\t".join(bits + list(map(str, added))))
+    result = run(folder, sender, [*extended, receiver[-1]])
+    assert result["pairing"]["matched"] == 6
+    modes = result["receiver"]["by_mode"]
+    assert modes["inline"]["packets"] == 2 and modes["inline"]["queue_wait_ms"]["known"] == 0
+    assert modes["split"]["packets"] == 4 and modes["split"]["queue_wait_ms"]["max"] == 0.2
+    assert modes["split"]["delivery"] == {"cancelled": 3, "delivered": 1, "unknown": 0}
+    slow = result["slow_packets"][0]
+    assert slow["post_obs_ms"] is None and modes["split"]["post_obs_ms"]["unknown"] == 1
+    assert slow["body_max_call"] == 2 and slow["body_sample_call"] == 1
+    assert slow["body_max_request_bytes"] == 7 and slow["body_sample_unread_after_bytes"] == 0
+    assert result["receiver"]["recv_samples"][0]["body_sample_cpu_ms"] == 0.0005
     partial = run(folder, sender, list(trace(mac, range(2, 8), 3, loss=4))[:-1])
     assert partial["warnings"] and partial["pairing"]["matched"] == 5
     assert not partial["slow_packets"]

@@ -14,6 +14,13 @@ inline uint64_t now() noexcept
 struct Read {
     uint64_t start{}, end{}, inside{}, longest{}, first_end{};
     uint32_t calls{}, partial{}, interrupts{};
+    uint32_t attempts{}, longest_call{};
+    uint64_t longest_offset{}, longest_request{};
+    int64_t longest_return{};
+    bool sample_first{};
+    uint64_t sample_wall{};
+    int64_t sample_cpu = -1;
+    int unread_before = -1, unread_after = -1;
 };
 
 struct Row {
@@ -23,6 +30,8 @@ struct Row {
     Read header, body;
     uint64_t lock_wait{}, lock_hold{}, grow{}, convert{}, obs_begin{}, obs_end{}, next{};
     int rcvbuf = -1, unread = -1;
+    bool split{};
+    uint64_t queue_wait{}, queue_depth{}, backpressure{}, delivered{};
 };
 
 inline std::string columns()
@@ -32,7 +41,11 @@ inline std::string columns()
            "\theader_first_end_ns\theader_end_ns\tbody_start_ns\tbody_end_ns"
            "\theader_recv_ns\tbody_recv_ns\theader_max_ns\tbody_max_ns"
            "\theader_eintr\tbody_eintr\tlock_wait_ns\tlock_hold_ns\tgrow_ns\tconvert_ns"
-           "\tobs_start_ns\tobs_ns\tread_gap_ns\tpost_obs_ns\trcvbuf_bytes\tunread_bytes\tlost_before\n";
+           "\tobs_start_ns\tobs_ns\tread_gap_ns\tpost_obs_ns\trcvbuf_bytes\tunread_bytes\tlost_before"
+           "\tsplit\tqueue_wait_ns\tqueue_depth\tbackpressure_ns\tdelivered"
+           "\tbody_max_call\tbody_max_offset_bytes\tbody_max_request_bytes\tbody_max_return_bytes"
+           "\tbody_sample_call\tbody_sample_recv_ns\tbody_sample_cpu_ns"
+           "\tbody_sample_unread_before_bytes\tbody_sample_unread_after_bytes\n";
 }
 
 inline std::string line(const Row &r, uint64_t lost)
@@ -52,10 +65,22 @@ inline std::string line(const Row &r, uint64_t lost)
     field(r.lock_wait); field(r.lock_hold); field(r.grow); field(r.convert);
     field(r.obs_begin, r.obs_begin != 0);
     field(r.obs_end-r.obs_begin, r.obs_end != 0);
-    field(r.next-b.end, r.next != 0);
-    field(r.next-r.obs_end, r.obs_end && r.next);
+    field(r.next >= b.end ? r.next-b.end : 0, b.end && r.next >= b.end);
+    field(r.next >= r.obs_end ? r.next-r.obs_end : 0, r.obs_end && r.next >= r.obs_end);
     field(r.rcvbuf, r.rcvbuf >= 0); field(r.unread, r.unread >= 0);
     field(lost);
+    field(r.split); field(r.queue_wait, r.split && (r.delivered || r.queue_wait));
+    field(r.queue_depth, r.split && r.queue_depth); field(r.backpressure, r.split);
+    field(r.delivered);
+    field(b.longest_call, b.longest_call != 0);
+    field(b.longest_offset, b.longest_call != 0);
+    field(b.longest_request, b.longest_call != 0);
+    field(b.longest_return, b.longest_call != 0);
+    field(1, b.sample_first && b.attempts);
+    field(b.sample_wall, b.sample_first && b.attempts);
+    field(b.sample_cpu, b.sample_cpu >= 0);
+    field(b.unread_before, b.unread_before >= 0);
+    field(b.unread_after, b.unread_after >= 0);
     s += '\n';
     return s;
 }

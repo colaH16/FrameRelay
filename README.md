@@ -139,7 +139,36 @@ If the writer cannot create or write the file, streaming continues. Check for a
 new CSV before testing. The file grows during profiling, so exit when finished.
 Keep the file local and remove it after analysis if desired.
 
-### Mac receiver diagnostics (plugin build 18)
+### Mac receiver experiment (plugin build 19)
+
+Use the same Windows sender (build 18) for both paths. New sources and a
+restarted OBS default to **Inline**. The receiver setting is local and
+temporary. It survives reconnects and a speed test on that source.
+
+- **Inline** reads and delivers each packet on one worker.
+- **Switch to Split and reconnect** puts conversion and OBS delivery on one
+  separate worker. **Switch to Inline and reconnect** restores the baseline.
+  Both buttons take effect immediately, even if you later cancel Properties.
+  **Switch only between recordings. Reconnecting interrupts picture and sound.**
+  Finish edits, diagnostics and speed tests before switching.
+- Check **Requested** and **Active** while receiving. Split counts delivered
+  and discarded packets, waits and wait times over this source's lifetime.
+  A failed setup or stalled delivery falls back to Inline after safe shutdown.
+  An in-flight OBS callback must return before reconnection is possible.
+  Record any fallback as a failed experiment.
+
+Split maintains wire order and sender timestamps. It waits for room when the
+bounded queue fills. This can slow the sender. A change of session may discard
+pending packets. Up to three 3440×1440 v210 payloads use about 38 MiB per source.
+The plugin caps its media payload and conversion buffers across sources at
+960 MB. OBS, driver, thread and allocator memory are separate.
+
+For comparisons, keep display mode, audio, scene, recording load and sender
+settings fixed. Compare the two paths first with receiver diagnostics off.
+Check recording continuity and sound sync separately. A successful OBS call
+does not guarantee a frame in the recording.
+
+### Mac receiver diagnostics (plugin builds 18 and 19)
 
 1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
 2. Check **Recording**, then close the properties window to avoid the extra preview. Open it again to **Stop receiver diagnostics**, or let the five-minute timer expire. The button takes effect immediately, even if you later cancel the dialog. The choice is never saved in a scene.
@@ -149,11 +178,25 @@ Keep the file local and remove it after analysis if desired.
 The file contains numeric packet metadata including original sender timestamps and local timing, without addresses, names or media. Keep these logs private. The next header read after starting arms the first row. A packet already being read can be absent at either edge. Only complete media bodies count. Each connection, changed settings revision or capture mode, blocked interval and speed-test restart separates media segments. Control packets and speed-test bytes do not enter the media totals.
 
 - `start_ns` marks entry into the local header reader. The first successful header call ends at `header_first_end_ns`. Header end, body start/end and OBS entry are local monotonic times. Header/body durations include the time between calls. The corresponding `*_recv_ns` and `*_max_ns` measure total and longest time inside recv, including data waits, copying and descheduling. Calls and short successful reads exclude interrupted calls.
-- `read_gap_ns` runs from body completion to entry into the very next header read, even if that header carries control data. It includes lock wait and hold times, packed conversion, synchronous OBS output and `post_obs_ns` after that output. These durations overlap. Buffer growth before reading the body is separate. OBS return does not confirm display or recording. Blank means unknown or unsampled. A skipped conversion or resize takes zero time.
+- `read_gap_ns` runs from body completion to entry into the very next header read, even if that header carries control data. In Inline mode it includes lock wait and hold times, packed conversion, synchronous OBS output and `post_obs_ns` after that output. In Split mode the next read can start before OBS returns, in which case `post_obs_ns` is blank. These durations overlap. Buffer growth before reading the body is separate. OBS return does not confirm display or recording. Blank means unknown or unsampled. A skipped conversion or resize takes zero time.
 - Approximately once a second the receiver samples `SO_RCVBUF` and unread bytes after a body. Neither is the live advertised TCP window. These queries and the file writer are disabled during normal use.
 - Run `python3 mac/pair_traces.py WINDOWS.packets.tsv MAC.packets.tsv` for a JSON summary. It checks consecutive unique header keys and consistent relative byte and packet counts. It skips ambiguous matches and breaks at lost records. Inspect warnings, span coverage and the preceding packets before interpreting long writes. Local clocks are independent. Timing associations cannot establish causality or one-way latency.
 
-For local testing, set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
+Build 19 appends columns to the receiver TSV. Use the current matching script
+for both formats. In Split mode (`split=1`), `queue_wait_ns` measures body
+completion to delivery processing, including waits to enqueue. `queue_depth`
+counts queued packets at submission, including the new one.
+`backpressure_ns` counts time waiting for a free slot or queue space.
+`delivered` describes completion of the OBS call, separate from trace loss.
+A delivery still in progress at the end of a trace may be outside the file.
+`body_max_*` identifies the longest body recv attempt, offset, request and return
+size. The first body call is sampled about once per second for elapsed time,
+thread CPU time and unread bytes before and after. This sample can differ
+from the longest call. CPU time alone cannot distinguish socket waits from
+scheduling delays.
+
+For local testing, set `FR_SPLIT=1` for the separate delivery worker and
+omit it for Inline. Set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
 
 ### Windows build 18 WGC and TCP diagnostics
 

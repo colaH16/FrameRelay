@@ -15,9 +15,15 @@ IDENT = ("stream", "ordinal", "media_end", "kind", "sequence", "timestamp", "bod
 WIN = ("header_ns", "body_ns", "rwin_ms")
 MAC = ("read_gap_ns", "obs_ns", "lock_wait_ns", "lock_hold_ns", "grow_ns",
        "convert_ns", "post_obs_ns", "header_recv_ns", "body_recv_ns")
+MAC_DURATIONS = ("queue_wait_ns", "backpressure_ns", "body_max_ns",
+                 "body_sample_recv_ns", "body_sample_cpu_ns")
+MAC_COUNTS = ("queue_depth", "body_max_call", "body_max_offset_bytes", "body_max_request_bytes",
+              "body_sample_unread_before_bytes", "body_sample_unread_after_bytes")
+MAC_FLAGS = ("split", "delivered")
+MAC_OPTIONAL = MAC_DURATIONS + MAC_COUNTS + MAC_FLAGS + ("body_max_return_bytes", "body_sample_call")
 
 
-def load(path, side, extra):
+def load(path, side, extra, optional=()):
     """Return (usable rows tagged with segment id, key counts, file info)."""
     header, footer, prev, segments = None, None, None, 0
     rows, keys, seen, breaks, warnings = [], Counter(), Counter(), Counter(), []
@@ -50,10 +56,14 @@ def load(path, side, extra):
                     raise ValueError("wrong field count")
                 row = {c: int(raw[c]) for c in IDENT}
                 row.update({c: int(raw[c]) if raw[c] else None for c in extra})
+                row.update({c: int(raw[c]) if raw.get(c) else None for c in optional})
                 lost = int(raw["lost_before"]) if raw["lost_before"] else None
                 if (row["kind"] not in (1, 2, 4) or not row["body_bytes"] or
                         not row["ordinal"] or not row["timestamp"] or
-                        any(v is not None and v < 0 for v in row.values())):
+                        any(v is not None and v < 0 for c, v in row.items()
+                            if c != "body_max_return_bytes") or
+                        (row.get("body_max_return_bytes") or 0) < -1 or
+                        any(row.get(c) not in (None, 0, 1) for c in MAC_FLAGS)):
                     raise ValueError("invalid media metadata")
             except ValueError:
                 prev = None
@@ -127,13 +137,24 @@ def ms(ns):
 
 def stats(rows):
     out = {"packets": len(rows)}
-    for field in MAC:
+    for field in MAC + MAC_DURATIONS + MAC_COUNTS:
         vals = sorted(r[field] for r in rows if r[field] is not None)
+        duration = field.endswith("_ns")
+        value = ms if duration else lambda n: n
         entry = {"known": len(vals), "unknown": len(rows) - len(vals)}
         for p in (50, 95, 99):  # nearest-rank percentiles
-            entry[f"p{p}"] = ms(vals[math.ceil(p * len(vals) / 100) - 1]) if vals else None
-        entry["max"] = ms(vals[-1]) if vals else None
-        out[field[:-3] + "_ms"] = entry
+            entry[f"p{p}"] = value(vals[math.ceil(p * len(vals) / 100) - 1]) if vals else None
+        entry["max"] = value(vals[-1]) if vals else None
+        out[field[:-3] + "_ms" if duration else field] = entry
+    out["delivery"] = {name: sum(r["delivered"] == code for r in rows)
+                       for name, code in (("cancelled", 0), ("delivered", 1), ("unknown", None))}
+    return out
+
+
+def receive_detail(row):
+    out = {c: row[c] for c in MAC_OPTIONAL if not c.endswith("_ns")}
+    out.update({c[:-3] + "_ms": ms(row[c]) for c in MAC_DURATIONS})
+    out["post_obs_ms"] = ms(row["post_obs_ns"])
     return out
 
 
@@ -151,7 +172,7 @@ def main():
     if len(sys.argv) != 3:
         sys.exit("usage: pair_traces.py WINDOWS.tsv MAC.tsv")
     win, win_keys, win_info, win_warn = load(sys.argv[1], "windows", WIN)
-    mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC)
+    mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC, MAC_OPTIONAL)
     runs, rejected = pair(win, win_keys, mac, mac_keys)
     matched = [p for r in runs for p in r["pairs"]]
     slow, details, previous = [], [], {}
@@ -167,9 +188,9 @@ def main():
                 "mac_stream": m["stream"], "mac_ordinal": m["ordinal"], "key": w["key"],
                 "header_ms": ms(w["header_ns"]), "body_ms": ms(w["body_ns"]),
                 "rwin_ms": w["rwin_ms"], "read_gap_ms": ms(m["read_gap_ns"]),
-                "obs_ms": ms(m["obs_ns"]),
+                "obs_ms": ms(m["obs_ns"]), **receive_detail(m),
                 "previous": [{"mac_ordinal": p["ordinal"], "read_gap_ms": ms(p["read_gap_ns"]),
-                              "obs_ms": ms(p["obs_ns"])} for p in prior]})
+                              "obs_ms": ms(p["obs_ns"]), **receive_detail(p)} for p in prior]})
     json.dump({
         "note": "Association only, no causality; durations in ms; slow = header + body write",
         "slow_threshold_ms": SLOW_NS / 1e6,
@@ -184,7 +205,11 @@ def main():
         "slow_writes": {"all_usable_windows": slow_counts(win),
                         "matched": slow_counts([w for w, _ in matched])},
         "receiver": {"all_matched": stats([m for _, m in matched]), "slow_packets": stats(slow),
-                     "previous_3_of_slow": stats(list(previous.values()))},
+                     "previous_3_of_slow": stats(list(previous.values())),
+                     "by_mode": {name: stats([m for _, m in matched if m["split"] == code])
+                                 for name, code in (("inline", 0), ("split", 1), ("unknown", None))},
+                     "recv_samples": [{"mac_stream": m["stream"], "mac_ordinal": m["ordinal"],
+                                       **receive_detail(m)} for m in mac if m["body_sample_call"]]},
         "slow_packets": details}, sys.stdout, indent=2)
     print()
 
