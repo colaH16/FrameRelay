@@ -191,7 +191,7 @@ The file contains numeric packet metadata including original sender timestamps a
 - Run `python3 mac/pair_traces.py WINDOWS.packets.tsv MAC.packets.tsv` for a JSON summary. It checks consecutive unique header keys and consistent relative byte and packet counts. It skips ambiguous matches and breaks at lost records. Inspect warnings, span coverage and the preceding packets before interpreting long writes. Local clocks are independent. Timing associations cannot establish causality or one-way latency.
 
 Build 19 appends columns to the receiver TSV. Use the current matching script
-for all three formats. In Split mode (`split=1`), `queue_wait_ns` measures body
+for all receiver formats. In Split mode (`split=1`), `queue_wait_ns` measures body
 completion to delivery processing, including waits to enqueue. `queue_depth`
 counts queued packets at submission, including the new one.
 `backpressure_ns` counts time waiting for a free slot or queue space.
@@ -226,6 +226,47 @@ paired packet, including audio. Sequence gaps count skipped ticks up to the
 next video within the same matched run. Earlier builds have unknown selection.
 These data cannot by themselves identify why a thread waited or establish
 the effect of buffer size.
+
+Build 22 appends a random per-activation `trace_session`, the local
+`receiver_pid` and `receiver_tid`, and the exact `body_max_start_ns` and
+`body_max_end_ns` of each video's longest call. These last two use the
+existing monotonic clock samples even outside the detailed CPU sample.
+The thread is the network reader in both modes. Keep these identifiers private.
+
+For an offline comparison run
+`python3 -B mac/receiver_schedule.py WINDOWS.packets.tsv MAC.packets.tsv --fps 60`
+using the actual target rate. Optionally select an inclusive sender packet range
+with `--window STREAM FIRST LAST`. Use one fixed resolution and capture setting
+per comparison. Check the sender profile for changes. Each matched run compares
+videos before sequence gaps to videos before continuous sequences. Separately,
+the report finds whole skipped tick intervals inside Windows writes, including
+audio, and compares video packets immediately preceding those writes to other
+video predecessors. Those groups can differ. Only gaps between paired videos
+are observable. Each write uses its start plus the sum of header and body
+durations, a lower bound that excludes time between calls. Unconfirmed ticks
+may still overlap a write. If any write timing is missing, the unconfirmed
+count is null and write groups cover only known rows. Serial packet intervals
+that overlap on the same host invalidate a run.
+Check coverage, exclusions and warnings before interpreting
+the counts. Body time includes the longest call. Never add the two durations.
+
+No system trace is started. Without external evidence, scheduling is unknown.
+For an independently verified trace only, `--states FILE.tsv` accepts these
+tab-separated numeric columns in order (header required).
+
+```text
+trace_session	receiver_pid	receiver_tid	stream	start_ns	end_ns	state	error_ns	lost
+```
+
+This is an interchange format, not a raw Instruments file. Before conversion
+verify process and thread lifetimes, session and connection, clock anchors
+and drift. Use half-open intervals in the receiver monotonic clock. Mark
+unverified spans as unknown (0), running as 1, runnable as 2 and blocked as 3.
+Provide a conservative clock error bound in nanoseconds and a lost-event count.
+Mark gaps or unknown error bounds with state 0. Withhold the file if identity
+or clock conversion cannot be verified. Coverage gaps, lost events and clock
+errors over 1 ms invalidate the affected interval. Overlaps reject the file.
+A blocked thread alone does not identify a network delay.
 
 For local testing, set `FR_SPLIT=1` for the separate delivery worker and
 omit it for Inline. Set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.

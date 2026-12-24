@@ -126,6 +126,11 @@ static void measured_receive_edges()
         CHECK(r.longest_call == winner && r.longest == expected.wall &&
               r.longest_offset == expected.offset && r.longest_request == expected.requested &&
               r.longest_return == expected.result && r.longest_cpu == expected.cpu);
+        // AC-063: exact existing samples, first tie retained, no extra clocks.
+        uint64_t max_start = 100*ms;
+        for (size_t i = 0; i + 1 < winner; ++i) max_start += rx.calls[i].wall;
+        CHECK(r.longest_start == max_start && r.longest_end == max_start + expected.wall);
+        CHECK(rx.clocks == 9);
         CHECK(r.longest_before == static_cast<int>(winner-1) &&
               r.longest_after == static_cast<int>(winner));
         CHECK(r.cpu == 26 && rx.cpu_queries == 10);
@@ -215,8 +220,87 @@ static void measured_receive_edges()
           unknown.at("body_max_cpu_ns").empty() && unknown.at("body_max_unread_before_bytes").empty() &&
           unknown.at("body_max_unread_after_bytes").empty());
     row.body = video;
-    CHECK(fields(line(row, 0)).at("body_detail") == "0");
-    CHECK(fields(line(Row{}, 0)).at("body_detail").empty());
+    const auto plain = fields(line(row, 0));
+    CHECK(plain.at("body_detail") == "0");
+    CHECK(plain.at("body_max_start_ns") == "105000000" && plain.at("body_max_end_ns") == "110000000");
+    const auto empty = fields(line(Row{}, 0));
+    CHECK(empty.at("body_detail").empty());
+    for (const auto *name : {"trace_session", "receiver_pid", "receiver_tid",
+                             "body_max_start_ns", "body_max_end_ns"})
+        CHECK(empty.at(name).empty());
+    row.body = first; // Audio has a maximum, but no video interval.
+    CHECK(fields(line(row, 0)).at("body_max_start_ns").empty());
+}
+
+// AC-061: parallel writers, reconnects and restarts remain distinguishable.
+static void trace_identity(const fs::path &dir)
+{
+    const fr::Header h{fr::signature,fr::Audio,8,0,0,1,1,0,0,fr::profile(true,2)};
+    const auto packet = [&](Cursor &cursor) {
+        auto *r = cursor.begin();
+        CHECK(r);
+        r->body.end = now();
+        cursor.complete(h, -1);
+    };
+    const auto check_ids = [](const auto &row, uint64_t tid) {
+        CHECK(row.at("receiver_pid") == std::to_string(getpid()));
+        CHECK(row.at("receiver_tid") == (tid ? std::to_string(tid) : ""));
+        const auto session = std::stoull(row.at("trace_session"));
+        CHECK(session > 0 && session <= uint64_t(INT64_MAX));
+        return session;
+    };
+    Writer a, b;
+    CHECK(a.start(10s) && b.start(10s));
+    uint64_t network = 0;
+    std::thread first([&] {
+        network = thread_id();
+        { Cursor cursor(a); packet(cursor); packet(cursor); }
+        { Cursor cursor(a); packet(cursor); } // Reconnect in the same session.
+    });
+    first.join();
+#ifdef __APPLE__
+    CHECK(network && network != thread_id());
+#endif
+    a.stop(); done(a);
+    // The other writer's file is still open; find the completed one by its footer.
+    uint64_t session = 0;
+    const auto take = [&] {
+        for (const auto &entry : fs::directory_iterator(dir)) {
+            std::ifstream input(entry.path());
+            std::vector<std::string> rows;
+            for (std::string s; std::getline(input, s);) rows.push_back(s);
+            if (rows.empty() || !rows.back().starts_with("#end\t")) continue;
+            input.close();
+            CHECK(fs::remove(entry.path()));
+            return rows;
+        }
+        CHECK(false);
+        return std::vector<std::string>{};
+    };
+    auto rows = take();
+    CHECK(rows.size() == 5);
+    const std::array<std::pair<const char *, const char *>, 3> expected{{{"1","1"}, {"1","2"}, {"2","1"}}};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const auto row = fields(rows[i+1]);
+        CHECK(row.at("stream") == expected[i].first && row.at("ordinal") == expected[i].second);
+        const auto id = check_ids(row, network);
+        CHECK(!session || id == session);
+        session = id;
+    }
+    { Cursor cursor(b); packet(cursor); }
+    b.stop(); done(b);
+    rows = take();
+    CHECK(rows.size() == 3);
+    const auto parallel = check_ids(fields(rows[1]), thread_id());
+    CHECK(a.start(10s));
+    { Cursor cursor(a); packet(cursor); }
+    a.stop(); done(a);
+    rows = take();
+    CHECK(rows.size() == 3);
+    const auto restarted = fields(rows[1]);
+    const auto next = check_ids(restarted, thread_id());
+    CHECK(restarted.at("stream") == "1");
+    CHECK(session != parallel && session != next && parallel != next);
 }
 
 int main()
@@ -239,6 +323,7 @@ int main()
     CHECK(!w.start(301s));
     Cursor cursor(w);
     CHECK(!cursor.begin() && !w.active() && !fs::exists(dir));
+    trace_identity(dir);
 
     // AC-053. Stop inside a partial receive. No further probes, even when
     // the remainder spans multiple calls, and no loss of payload bytes.
@@ -348,6 +433,8 @@ int main()
     w.stop(); done(w);
     CHECK(w.written() == 1);
     const auto b = fields(lines(dir)[1]);
+    // Pushed by the delivery thread, but identified by the receiving thread.
+    CHECK(b.at("receiver_tid") == (thread_id() ? std::to_string(thread_id()) : ""));
     CHECK(b.at("split") == "1" && b.at("delivered") == "1" && b.at("queue_depth") == "1");
     CHECK(b.at("queue_wait_ns") == "500" && b.at("backpressure_ns") == "300");
     CHECK(b.at("read_gap_ns") == "1000" && b.at("obs_ns") == "2000" && b.at("post_obs_ns").empty());

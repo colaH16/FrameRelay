@@ -6,8 +6,23 @@
 #include <cerrno>
 #include <mutex>
 #include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#endif
 
 namespace fr::rx {
+
+// Zero when unavailable.
+inline uint64_t thread_id() noexcept
+{
+#ifdef __APPLE__
+    uint64_t id = 0;
+    return pthread_threadid_np(nullptr, &id) == 0 ? id : 0;
+#else
+    return 0;
+#endif
+}
 
 inline int64_t thread_cpu_time() noexcept
 {
@@ -65,6 +80,8 @@ inline bool read_measured(int fd, void *buffer, size_t bytes, Read *part, Ops &o
             ++part->attempts;
             if (longest) {
                 part->longest = ns;
+                part->longest_start = begin;
+                part->longest_end = end;
                 part->longest_call = part->attempts;
                 part->longest_offset = total - bytes;
                 part->longest_request = bytes;
@@ -130,6 +147,7 @@ public:
 class Cursor {
     Writer &writer;
     uint64_t id{}, stream{}, ordinal{}, total{}, sample_at{}, recv_sample_at{};
+    uint64_t pid{}, tid{};
     Row row{};
     bool pending{};
     void publish(uint64_t next) noexcept
@@ -165,9 +183,16 @@ public:
             boundary();
             id = current;
             stream = sample_at = recv_sample_at = 0;
+            // Once per activation, on the network thread.
+            if (id) {
+                pid = uint64_t(getpid());
+                tid = thread_id();
+            }
         }
         if (!id) return nullptr;
         row = {};
+        row.pid = pid;
+        row.tid = tid;
         row.header.start = entered;
         // Keep the legacy first-call sample independent of detailed video sampling.
         row.body.sample_first = entered >= recv_sample_at;
@@ -177,7 +202,7 @@ public:
     void complete(const Header &h, int fd) noexcept
     {
         if (!id || id != writer.active()) return;
-        if (!ordinal) ++stream;
+        if (!ordinal) stream = writer.nextStream();
         row.stream = stream;
         row.ordinal = ++ordinal;
         row.media_end = total += sizeof(Header) + uint64_t(h.size);

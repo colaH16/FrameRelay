@@ -418,7 +418,8 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
             "\theader_calls\tbody_calls\theader_partial\tbody_partial\t") &&
             header.find("\tlost_before\t")!=std::string::npos && header.ends_with(
             "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns\tbody_max_unread_before_bytes"
-            "\tbody_max_unread_after_bytes"),"trace schema");
+            "\tbody_max_unread_after_bytes\ttrace_session\treceiver_pid\treceiver_tid"
+            "\tbody_max_start_ns\tbody_max_end_ns"),"trace schema");
     const auto names=columns(header);
     const auto column=[&](std::string_view name) {
         const auto pos=std::find(names.begin(),names.end(),name);
@@ -434,6 +435,11 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     const size_t detail=column("body_detail"),longest_cpu=column("body_max_cpu_ns");
     const size_t unread_before=column("body_max_unread_before_bytes");
     const size_t unread_after=column("body_max_unread_after_bytes");
+    // AC-061. Receiver IDs remain attached to the packet across Split delivery.
+    const size_t session_col=column("trace_session"),pid_col=column("receiver_pid"),tid_col=column("receiver_tid");
+    const size_t max_start=column("body_max_start_ns"),max_end=column("body_max_end_ns");
+    const size_t body_start=column("body_start_ns");
+    uint64_t session_id=0, receiver_tid=0;
     timespec cpu_clock{};
     const bool cpu_supported=clock_gettime(CLOCK_THREAD_CPUTIME_ID,&cpu_clock)==0;
     size_t next=0,rows=0,streams=0,overlaps=0,video_rows=0,detailed_rows=0,slow_unsampled=0;
@@ -483,6 +489,16 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
         const auto &h=sent[next++];
         require(value(3)==h.type && value(4)==h.sequence && value(5)==h.timestamp &&
                 value(6)==h.size,"wire header mismatch");
+        if(!rows)session_id=value(session_col);
+        if(!rows || value(0)!=stream)receiver_tid=value(tid_col);
+        require(session_id && session_id==value(session_col) && value(pid_col)==uint64_t(getpid()) &&
+                receiver_tid && receiver_tid==value(tid_col),"unexpected receiver identity");
+        if(h.type==fr::Audio)
+            require(fields[max_start].empty() && fields[max_end].empty(),"audio call timestamps");
+        else
+            require(value(body_start)<=value(max_start) && value(max_start)<=value(max_end) &&
+                    value(max_end)<=value(body_end) && value(max_end)-value(max_start)==value(longest_wall),
+                    "longest call outside video body or wrong duration");
         // AC-054/056. New probes apply only to video bodies. Whole-body
         // CPU and the longest-call CPU refer to different intervals.
         if(h.type==fr::Audio) {

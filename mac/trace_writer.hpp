@@ -72,6 +72,11 @@ public:
             written_.store(0);
             failed_.store(false);
             pendingLost_ = 0;
+            streams_.store(0);
+            // Random, so that parallel sources and processes stay distinct.
+            do {
+                session_ = (std::uint64_t(::arc4random() & 0x7fffffffu) << 32) | ::arc4random();
+            } while (session_ == 0);
 
             const char* home = std::getenv("HOME");
             if (home == nullptr || home[0] != '/') {
@@ -102,6 +107,9 @@ public:
     std::uint64_t lost() const noexcept { return lost_.load(); }
     std::uint64_t written() const noexcept { return written_.load(); }
 
+    // Shared by all cursors, so a reconnect cannot reuse a stream number.
+    std::uint64_t nextStream() noexcept { return streams_.fetch_add(1) + 1; }
+
     // No waits, allocation, or I/O on the media thread.
     void push(std::uint64_t id, const Row& row) noexcept {
         if (id == 0 || active() != id) return;
@@ -116,6 +124,7 @@ public:
             } else {
                 Slot& slot = ring_[static_cast<std::size_t>(head % kCapacity)];
                 slot.row = row;
+                slot.row.session = session_;
                 slot.lostBefore = pendingLost_;
                 pendingLost_ = 0;
                 head_.store(head + 1);
@@ -263,6 +272,8 @@ private:
     std::atomic<bool> failed_{false};
     std::uint64_t pendingLost_ = 0;          // Producer-owned while a session is active.
     std::uint64_t lastId_ = 0;               // Owner thread only.
+    std::uint64_t session_ = 0;              // Constant while a session is active.
+    std::atomic<std::uint64_t> streams_{0};
     std::string home_;
     std::thread thread_;
 };

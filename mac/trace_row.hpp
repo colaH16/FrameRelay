@@ -24,6 +24,8 @@ struct Read {
     uint64_t sample_wall{};
     int64_t sample_cpu = -1;
     int unread_before = -1, unread_after = -1;
+    // The clock samples around the retained longest call.
+    uint64_t longest_start{}, longest_end{};
 };
 
 struct Row {
@@ -35,6 +37,8 @@ struct Row {
     int rcvbuf = -1, unread = -1;
     bool split{};
     uint64_t queue_wait{}, queue_depth{}, backpressure{}, delivered{};
+    // Zero means unknown. The writer stamps session; the cursor sets pid and tid.
+    uint64_t session{}, pid{}, tid{};
 };
 
 inline std::string columns()
@@ -50,7 +54,8 @@ inline std::string columns()
            "\tbody_sample_call\tbody_sample_recv_ns\tbody_sample_cpu_ns"
            "\tbody_sample_unread_before_bytes\tbody_sample_unread_after_bytes"
            "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns"
-           "\tbody_max_unread_before_bytes\tbody_max_unread_after_bytes\n";
+           "\tbody_max_unread_before_bytes\tbody_max_unread_after_bytes"
+           "\ttrace_session\treceiver_pid\treceiver_tid\tbody_max_start_ns\tbody_max_end_ns\n";
 }
 
 inline std::string line(const Row &r, uint64_t lost)
@@ -91,6 +96,9 @@ inline std::string line(const Row &r, uint64_t lost)
     field(b.longest_cpu, b.video && b.detail && b.longest_cpu >= 0);
     field(b.longest_before, b.video && b.detail && b.longest_before >= 0);
     field(b.longest_after, b.video && b.longest_after >= 0);
+    field(r.session, r.session != 0); field(r.pid, r.pid != 0); field(r.tid, r.tid != 0);
+    field(b.longest_start, b.video && b.longest_call != 0);
+    field(b.longest_end, b.video && b.longest_call != 0);
     s += '\n';
     return s;
 }
