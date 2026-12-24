@@ -4,6 +4,7 @@
 #include "remote.hpp"
 #include "receive_trace.hpp"
 #include "delivery.hpp"
+#include "receiver_qos.hpp"
 #include "output_activity.hpp"
 #include "output_lock.hpp"
 #include "../common/media_stats.hpp"
@@ -28,6 +29,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,6 +42,7 @@ OBS_DECLARE_MODULE()
 
 namespace {
 using namespace std::chrono_literals;
+using fr::rx::QoSState;
 
 uint32_t address(const char *text)
 {
@@ -226,6 +229,7 @@ struct EditGuard {
     std::shared_ptr<std::atomic_uint> count;
     std::string local, sender;
     bool dirty = false, trace_available = false, switch_available = false, requested_split = false;
+    bool requested_qos = false;
     uint64_t session = 0;
     fr::Report saved{};
     int protocol = 5;
@@ -257,6 +261,8 @@ struct EditGuard {
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
         if (auto *p = obs_properties_get(props, "rx_switch"))
             obs_property_set_enabled(p, switch_available && !dirty);
+        if (auto *p = obs_properties_get(props, "rx_qos_switch"))
+            obs_property_set_enabled(p, requested_split && switch_available && !dirty);
         if (enabled) {
             obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
             if (auto *p = obs_properties_get(props, "rx_start"))
@@ -274,6 +280,8 @@ struct EditGuard {
             e.hold(e.address_edit);
             if (auto *p = obs_properties_get(props, "rx_switch"))
                 obs_property_set_enabled(p, e.switch_available && !e.dirty);
+            if (auto *p = obs_properties_get(props, "rx_qos_switch"))
+                obs_property_set_enabled(p, e.requested_split && e.switch_available && !e.dirty);
             if (auto *p = obs_properties_get(props, "rx_start"))
                 obs_property_set_enabled(p, !e.dirty && e.trace_available);
             return false;
@@ -344,6 +352,9 @@ class Receiver {
     // AC-047. The request belongs to this source instance, never its settings.
     bool want_split = false, using_split = false;
     std::string split_error;
+    bool want_qos = false;
+    uint64_t retired_readers = 0;
+    QoSState qos_state = QoSState::Idle;
     fr::rx::DeliveryStats delivery;
     std::thread worker;
 
@@ -361,6 +372,8 @@ class Receiver {
     {
         if (testing_locked()) speed_result = "Incomplete. Test interrupted.";
         phase = Phase::Offline;
+        if (qos_state == QoSState::Raised || qos_state == QoSState::AlreadyHigh)
+            qos_state = QoSState::Idle;
         clear_media_locked();
         sender_label.clear();
         if (remote.current.revision) force_refresh = true;
@@ -438,7 +451,44 @@ class Receiver {
         }
     }
 
-    std::string receive(int fd, uint64_t session, int protocol, fr::rx::Cursor &cursor, bool split)
+#ifdef FR_TEST_FALLBACK
+    struct TestQoS : fr::rx::ThreadQoS {
+        static bool set(fr::rx::QoSValue v) noexcept {
+            const bool raising = v.cls == QOS_CLASS_USER_INITIATED && v.relative == 0;
+            if (std::getenv(raising ? "FR_QOS_APPLY_FAIL" : "FR_QOS_RESTORE_FAIL")) return false;
+            return ThreadQoS::set(v);
+        }
+    };
+#endif
+
+    // AC-065/066. Construct after Delivery, release before draining, control
+    // handling, or worker teardown. A failed restore retires this reader.
+    struct MediaPriority {
+#ifdef FR_TEST_FALLBACK
+        fr::rx::ScopedQoS<TestQoS> scope;
+#else
+        fr::rx::ReceiverQoS scope;
+#endif
+        QoSState &state;
+        bool requested;
+        bool reading = false;
+
+        bool transition(bool media) noexcept
+        {
+            if (!requested || media == reading) return true;
+            reading = media;
+            if (media && state == QoSState::Idle)
+                state = scope.enter();
+            else if (!media && state == QoSState::Raised)
+                state = scope.leave() ? QoSState::Idle : QoSState::RestoreFailed;
+            return state != QoSState::RestoreFailed;
+        }
+
+        ~MediaPriority() { transition(false); }
+    };
+
+    std::string receive(int fd, uint64_t session, int protocol, fr::rx::Cursor &cursor,
+                        bool split, bool raise, QoSState &state)
     {
         using fr::rx::read_all;
         obs_source_frame video{};
@@ -540,7 +590,8 @@ class Receiver {
                 [&](fr::rx::Packet &p) {
                     const bool ok = !deliver(p.header, p.bytes, p.token ? &p.row : nullptr);
 #ifdef FR_TEST_FALLBACK
-                    if (std::getenv("FR_FAIL_RUNTIME")) std::this_thread::sleep_for(1100ms);
+                    if (std::getenv("FR_FAIL_RUNTIME") || (raise && std::getenv("FR_QOS_STALL")))
+                        std::this_thread::sleep_for(1100ms);
 #endif
                     return ok;
                 },
@@ -551,6 +602,7 @@ class Receiver {
             using_split = true;
             refresh = true;
         }
+        MediaPriority priority{{}, state, raise && state != QoSState::RestoreFailed};
         fr::Header last_picture{};
         uint32_t profile = 0;
         bool finish_gap = false;
@@ -565,7 +617,23 @@ class Receiver {
             }
             if (!read_all(fd, &header, sizeof header, row ? &row->header : nullptr, gate))
                 return first ? "No media header. Check sender compatibility." : "Connection lost. Retrying.";
-            if (protocol >= 5 && fr::valid_control(header, protocol)) {
+            const bool control = protocol >= 5 && fr::valid_control(header, protocol);
+            if (!control && !fr::valid(header)) return "Invalid media header. Connection closed.";
+            const bool sound = header.type == fr::Audio;
+            const bool picture = header.type == fr::Video || header.type == fr::Packed;
+            const bool media_packet = !control && (sound || picture);
+            if (priority.requested && priority.reading != media_packet) {
+                if (!priority.transition(media_packet)) return "Receiver QoS restore failed.";
+                std::lock_guard guard(lock);
+                if (generation != session) return {};
+                qos_state = state;
+                refresh = true;
+            }
+            if (row) {
+                row->qos_requested = raise;
+                row->qos_state = static_cast<uint8_t>(state);
+            }
+            if (control) {
                 // Protocol 5 reports omit the trailing capture fields, which stay zero.
                 fr::Report report{};
                 if (!read_all(fd, &report, fr::report_size(protocol))) return "Incomplete Windows report.";
@@ -593,10 +661,6 @@ class Receiver {
                 }
                 continue;
             }
-            if (!fr::valid(header)) return "Invalid media header. Connection closed.";
-            const bool sound = header.type == fr::Audio;
-            const bool picture = header.type == fr::Video || header.type == fr::Packed;
-            const bool media_packet = sound || picture;
             const bool new_format = picture && (last_picture.type != header.type ||
                 last_picture.width != header.width || last_picture.height != header.height ||
                 last_picture.fps != header.fps);
@@ -728,16 +792,41 @@ class Receiver {
             status.clear();
             refresh = true;
         }
-        bool split;
+        bool split, raise;
+        QoSState state;
         {
             std::lock_guard guard(lock);
             if (session != generation) return {};
             split = want_split;
+            raise = split && want_qos;
+            state = raise ? qos_state : QoSState::Idle;
             delivery.cancel = false;
             delivery.failed = false;
         }
         try {
-            return receive(fd, session, protocol, cursor, split);
+            if (!split) return receive(fd, session, protocol, cursor, false, false, state);
+            // Both Split arms have the same lifetime. The connection owner
+            // waits without the state lock. Only the reader consumes packets.
+            const bool retired_before = state == QoSState::RestoreFailed;
+            std::string result;
+            std::exception_ptr error;
+            std::thread reader([&] {
+                try {
+                    fr::rx::Cursor local(trace); // Thread identity changes on reconnect.
+                    result = receive(fd, session, protocol, local, true, raise, state);
+                } catch (...) {
+                    error = std::current_exception();
+                }
+            });
+            reader.join();
+            if (!retired_before && state == QoSState::RestoreFailed) {
+                std::lock_guard guard(lock);
+                ++retired_readers;
+                if (want_qos) qos_state = state; // Latch until explicitly toggled.
+                refresh = true;
+            }
+            if (error) std::rethrow_exception(error);
+            return result;
         } catch (const std::system_error &) {
             if (split) delivery.failed = true;
             return "Could not start delivery worker.";
@@ -777,7 +866,8 @@ class Receiver {
             if (delivery.failed.exchange(false) && want_split) {
                 split_error = using_split ? "Split stopped. Delivery stalled or failed." :
                                             "Split setup failed.";
-                want_split = false;
+                want_split = want_qos = false;
+                qos_state = QoSState::Idle;
                 if (generation == session) result = split_error + " Retrying Inline.";
                 refresh = true;
             }
@@ -905,7 +995,21 @@ public:
         if (want_split != expected_split || trace.busy() || edits->load() ||
             phase != Phase::Receiving || remote.pending.id || delivery.failed) return false;
         want_split = !want_split;
+        want_qos = false;
+        qos_state = QoSState::Idle;
         split_error.clear();
+        reset_locked();
+        return true;
+    }
+
+    bool switch_qos(bool expected)
+    {
+        std::lock_guard guard(lock);
+        if (!want_split || !using_split || expected != want_qos || trace.busy() ||
+            edits->load() || phase != Phase::Receiving || remote.pending.id || delivery.failed)
+            return false;
+        want_qos = !want_qos;
+        qos_state = QoSState::Idle;
         reset_locked();
         return true;
     }
@@ -1024,7 +1128,8 @@ public:
         std::string diagnostics = "Reconnects 0 · Last error: none";
         bool recording = false, can_trace = false;
         std::string trace_status = "Off";
-        bool split = false, can_switch = false;
+        bool split = false, can_switch = false, raise = false;
+        std::string priority = "Receiver priority · Normal";
         std::string mode = "Receiver · Inline";
     };
 
@@ -1036,6 +1141,10 @@ public:
         out.recording = trace.active() != 0;
         out.can_trace = !busy && out.receiving && !remote.pending.id && !edits->load();
         out.split = want_split;
+        out.raise = want_qos;
+        if (want_qos)
+            out.priority = std::string("Receiver priority · Raise requested · ") +
+                           fr::rx::qos_status(qos_state);
         out.can_switch = out.can_trace && !delivery.failed;
         out.mode = std::string("Receiver · Requested ") + (want_split ? "Split" : "Inline") +
                    " · Active " + (out.receiving ? (using_split ? "Split" : "Inline") : "—");
@@ -1074,6 +1183,8 @@ public:
                      remote.pending.op == 'R' ? "Refreshing Windows settings…" : remote.result;
         out.diagnostics = "Reconnects " + std::to_string(reconnects) +
             " · Last error: " + (last_error.empty() ? "none" : last_error);
+        if (retired_readers)
+            out.diagnostics += " · Readers retired after QoS restore failure: " + std::to_string(retired_readers);
         if (out.receiving) {
             out.rates = "Measuring media…";
             if (media.ready) {
@@ -1129,7 +1240,7 @@ obs_properties_t *properties(void *context)
     auto *mode = obs_properties_add_text(props, "rx_mode", state.mode.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(mode, true);
     auto *mode_warning = obs_properties_add_text(props, "rx_warning",
-        "Switching receiver mode reconnects immediately and interrupts recordings. "
+        "Changing receiver mode or priority reconnects immediately and interrupts recordings. "
         "Split is experimental. New sources start in Inline mode.", OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(mode_warning, true);
     obs_property_text_set_info_type(mode_warning, OBS_TEXT_INFO_WARNING);
@@ -1141,10 +1252,24 @@ obs_properties_t *properties(void *context)
                 static_cast<Receiver *>(data)->switch_mode(edit->requested_split);
         }, context);
     obs_property_set_enabled(change, state.can_switch);
+    if (state.split) {
+        auto *label = obs_properties_add_text(props, "rx_qos", state.priority.c_str(), OBS_TEXT_INFO);
+        obs_property_text_set_info_word_wrap(label, true);
+        auto *button = obs_properties_add_button2(props, "rx_qos_switch",
+            state.raise ? "Restore normal receiver priority and reconnect" :
+                          "Raise receiver priority and reconnect (experimental)",
+            [](obs_properties_t *p, obs_property_t *, void *data) {
+                auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
+                return data && edit && edit->switch_available && edit->requested_split &&
+                       static_cast<Receiver *>(data)->switch_qos(edit->requested_qos);
+            }, context);
+        obs_property_set_enabled(button, state.can_switch);
+    }
     if (context) {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         edit.switch_available = state.can_switch;
         edit.requested_split = state.split;
+        edit.requested_qos = state.raise;
     }
     auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
         return data && static_cast<Receiver *>(data)->trace_clicked(

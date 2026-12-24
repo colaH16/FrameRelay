@@ -36,6 +36,7 @@ struct Row {
     uint64_t lock_wait{}, lock_hold{}, grow{}, convert{}, obs_begin{}, obs_end{}, next{};
     int rcvbuf = -1, unread = -1;
     bool split{};
+    uint8_t qos_requested{}, qos_state{};
     uint64_t queue_wait{}, queue_depth{}, backpressure{}, delivered{};
     // Zero means unknown. The writer stamps session; the cursor sets pid and tid.
     uint64_t session{}, pid{}, tid{};
@@ -55,7 +56,7 @@ inline std::string columns()
            "\tbody_sample_unread_before_bytes\tbody_sample_unread_after_bytes"
            "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns"
            "\tbody_max_unread_before_bytes\tbody_max_unread_after_bytes"
-           "\ttrace_session\treceiver_pid\treceiver_tid\tbody_max_start_ns\tbody_max_end_ns\n";
+           "\ttrace_session\treceiver_pid\treceiver_tid\tbody_max_start_ns\tbody_max_end_ns\tqos_requested\tqos_state\n";
 }
 
 inline std::string line(const Row &r, uint64_t lost)
@@ -99,6 +100,7 @@ inline std::string line(const Row &r, uint64_t lost)
     field(r.session, r.session != 0); field(r.pid, r.pid != 0); field(r.tid, r.tid != 0);
     field(b.longest_start, b.video && b.longest_call != 0);
     field(b.longest_end, b.video && b.longest_call != 0);
+    field(r.qos_requested); field(r.qos_state);
     s += '\n';
     return s;
 }

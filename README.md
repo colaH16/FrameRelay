@@ -176,6 +176,29 @@ settings fixed. Compare the two paths first with receiver diagnostics off.
 Check recording continuity and sound sync separately. A successful OBS call
 does not guarantee a frame in the recording.
 
+### Compare Split receiver priority (Mac build 23)
+
+Select **Split** in source properties and wait for **Active Split**. Run a
+baseline with **Receiver priority · Normal**. Between recordings, choose
+**Raise receiver priority and reconnect (experimental)**. Both priority
+buttons reconnect immediately, interrupting video and sound. Finish edits,
+remote requests, diagnostics and speed tests before changing priority.
+
+**User Initiated request confirmed** means the reader verified the requested
+macOS QoS. Scheduling, CPU selection and fewer missed frames are not guaranteed.
+Both Split variants use a connection-scoped network reader. The connection
+owner waits for it. Delivery starts before any priority change. The reader
+restores its original request before processing control or speed-test data.
+A failed restoration retires that reader. If a request fails, check the
+status and toggle back to normal before retrying. The choice survives ordinary
+reconnects but clears on Inline, fallback to Inline, source recreation or restart.
+The sender, TCP buffers and delivery queue limits are unchanged.
+
+For isolated loopback testing, add `FR_SPLIT=1 FR_QOS=1 FR_TRACE=1` to
+the test command. Exercise failed requests or failed restoration with the
+test-only build by adding `FR_TEST_FALLBACK=1` and either
+`FR_QOS_APPLY_FAIL=1` or `FR_QOS_RESTORE_FAIL=1`.
+
 ### Mac receiver diagnostics (plugin build 18 and later)
 
 1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
@@ -232,6 +255,12 @@ Build 22 appends a random per-activation `trace_session`, the local
 `body_max_end_ns` of each video's longest call. These last two use the
 existing monotonic clock samples even outside the detailed CPU sample.
 The thread is the network reader in both modes. Keep these identifiers private.
+
+Build 23 adds `qos_requested` (0 or 1) and `qos_state` for the packet body.
+States are 0 normal, 1 verified request, 2 already high, 3 baseline unavailable,
+4 request rejected, 5 request unverified and 6 recovery after a failed restore.
+The scheduling comparison excludes mixed or unsuccessful requests. Older
+traces report unknown QoS. A new Split connection can change the reader ID.
 
 For an offline comparison run
 `python3 -B mac/receiver_schedule.py WINDOWS.packets.tsv MAC.packets.tsv --fps 60`

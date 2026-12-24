@@ -21,7 +21,8 @@ MAC_DURATIONS = ("queue_wait_ns", "backpressure_ns", "body_max_ns",
 MAC_COUNTS = ("queue_depth", "body_max_call", "body_max_offset_bytes", "body_max_request_bytes",
               "body_sample_unread_before_bytes", "body_sample_unread_after_bytes")
 MAC_FLAGS = ("split", "delivered")
-MAC_OPTIONAL = MAC_DURATIONS + MAC_COUNTS + MAC_FLAGS + ("body_max_return_bytes", "body_sample_call")
+QOS = ("qos_requested", "qos_state")
+MAC_OPTIONAL = MAC_DURATIONS + MAC_COUNTS + MAC_FLAGS + QOS + ("body_max_return_bytes", "body_sample_call")
 # These probes belong to body_max_call, independent of the legacy first-call sample.
 MAC_MAX_CALL = ("body_max_cpu_ns", "body_max_unread_before_bytes", "body_max_unread_after_bytes")
 MAC_VIDEO = ("body_cpu_ns", "body_detail") + MAC_MAX_CALL + ("body_end_ns", "obs_start_ns", "body_calls", "body_ns")
@@ -239,6 +240,17 @@ def slow_counts(rows):
     return {k: sum(v is not None and v > SLOW_NS for v in vals) for k, vals in parts.items()}
 
 
+def qos_arm(row):
+    requested, state = (row.get(c) for c in QOS)
+    if requested is None and state is None:
+        return "legacy"
+    if requested == 0 and state == 0:
+        return "normal"
+    if requested == 1 and state == 1 and row["split"] == 1:
+        return "raised"
+    return "unconfirmed"
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit("usage: pair_traces.py WINDOWS.tsv MAC.tsv")
@@ -246,6 +258,14 @@ def main():
     mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC, MAC_OPTIONAL + MAC_VIDEO)
     runs, rejected = pair(win, win_keys, mac, mac_keys)
     matched = [p for r in runs for p in r["pairs"]]
+    # AC-067. Keep packet evidence, but never present a pooled Split
+    # comparison when a reconnect or a control boundary changed QoS.
+    by_qos = defaultdict(list)
+    for _, m in matched:
+        by_qos[qos_arm(m)].append(m)
+    comparable = len(by_qos) <= 1 and "unconfirmed" not in by_qos
+    if not comparable:
+        mac_warn.append("mixed or unconfirmed QoS; see by_qos, pooled comparisons suppressed")
     slow, details, previous = [], [], {}
     for run in runs:
         for i, (w, m) in enumerate(run["pairs"]):
@@ -277,9 +297,10 @@ def main():
                         "matched": slow_counts([w for w, _ in matched])},
         "receiver": {"all_matched": stats([m for _, m in matched]), "slow_packets": stats(slow),
                      "previous_3_of_slow": stats(list(previous.values())),
+                     "by_qos": {arm: stats(rows) for arm, rows in by_qos.items()},
                      "by_mode": {name: stats([m for _, m in matched if m["split"] == code])
-                                 for name, code in (("inline", 0), ("split", 1), ("unknown", None))},
-                     "video_sampling": video_sampling(runs),
+                                 for name, code in (("inline", 0), ("split", 1), ("unknown", None))} if comparable else None,
+                     "video_sampling": video_sampling(runs) if comparable else None,
                      "recv_samples": [{"mac_stream": m["stream"], "mac_ordinal": m["ordinal"],
                                        **receive_detail(m)} for m in mac if m["body_sample_call"]]},
         "slow_packets": details}, sys.stdout, indent=2)

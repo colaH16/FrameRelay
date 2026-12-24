@@ -124,3 +124,17 @@ with TemporaryDirectory() as folder:
     broken = m20[:]
     broken[1] = broken[1].replace("\t0\t1\t0\t0\t0\t1000", "\t0\t2\t0\t0\t0\t1000")
     assert run(folder, w20, broken)["pairing"]["matched"] == 5
+
+    # AC-067. Keep counts for failed requests outside the raised arm.
+    m23 = [m20[0]+"\tqos_requested\tqos_state"]
+    for i, line in enumerate(m20[1:-1]):
+        split = line.split("\t")[m20[0].split("\t").index("split")] == "1"
+        m23.append(line + ("\t1\t1" if split else "\t0\t0"))
+    m23.append(m20[-1])
+    mixed = run(folder, w20, m23)
+    assert mixed["receiver"]["by_mode"] is None and mixed["warnings"]
+    assert mixed["receiver"]["by_qos"]["raised"]["packets"] == 4
+    i = next(i for i, line in enumerate(m23) if line.endswith("\t1\t1"))
+    m23[i] = m23[i][:-1] + "4"
+    arms = run(folder, w20, m23)["receiver"]["by_qos"]
+    assert arms["raised"]["packets"] == 3 and arms["unconfirmed"]["packets"] == 1

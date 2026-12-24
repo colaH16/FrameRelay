@@ -109,6 +109,13 @@ def compare(pairs, timeline, fps):
     if any((m["split"], *(m[k] for k in IDENTITY)) !=
            (m0["split"], *(m0[k] for k in IDENTITY)) for _, m in pairs):
         return {"excluded": "mixed_receiver_identity_or_mode"}
+    # AC-067. A rejected request is not a normal or raised comparison arm.
+    qos = {(m.get("qos_requested"), m.get("qos_state")) for _, m in pairs}
+    if len(qos) != 1:
+        return {"excluded": "mixed_receiver_qos"}
+    requested, state = qos.pop()
+    if packets.qos_arm(m0) == "unconfirmed":
+        return {"excluded": "receiver_qos_not_confirmed", "qos_requested": requested, "qos_state": state}
     # Both sides process media packets serially. Compare each clock only
     # with its own history, even across missing intermediate timestamps.
     last_body_end = last_write_end = missing_writes = 0
@@ -182,6 +189,7 @@ def compare(pairs, timeline, fps):
         # Only the immediately preceding packet qualifies for this comparison.
         prior_video = receiver if write["kind"] in packets.VIDEO_KINDS else None
     result = {"win_stream": w0["stream"], "mac_stream": m0["stream"], "split": m0["split"],
+              "qos_requested": requested, "qos_state": state,
               "first_video_ordinal": w0["ordinal"], "fps": fps, "kind": w0["kind"],
               "body_bytes": w0["body_bytes"], "skipped_ticks": skipped,
               "missing_write_timings": missing_writes,

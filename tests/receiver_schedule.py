@@ -77,6 +77,15 @@ class ScheduleTest(unittest.TestCase):
         pairs[3][0].update(start_ns=80_000_010)
         t = timeline((100, 700, 2, 0, 0))
         result = rs.compare(pairs, t, 60)
+        # AC-067. Legacy rows stay unknown. Never pool different QoS outcomes.
+        self.assertIsNone(result["qos_state"])
+        raised = [(w, dict(m, qos_requested=1, qos_state=1)) for w, m in pairs]
+        self.assertEqual(rs.compare(raised, t, 60)["qos_state"], 1)
+        raised[-1][1]["qos_state"] = 4
+        self.assertEqual(rs.compare(raised, t, 60)["excluded"], "mixed_receiver_qos")
+        for _, row in raised:
+            row["qos_state"] = 4
+        self.assertEqual(rs.compare(raised, t, 60)["excluded"], "receiver_qos_not_confirmed")
         self.assertEqual(result["skipped_ticks"], 2)
         self.assertEqual(result["ticks_not_confirmed_in_writes"], 1)
         self.assertEqual(result["writes_covering_ticks"][0]["win_ordinal"], 2)
