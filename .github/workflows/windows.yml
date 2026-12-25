@@ -28,7 +28,7 @@ jobs:
       - name: Build standalone sender
         run: cmake --build build --config Release --parallel
       - name: Test packet bounds, budget and shader compilation
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release --output-on-failure -V
       - name: Check runtime imports and app identity
         env:
           APP_VERSION: ${{ steps.app.outputs.version }}

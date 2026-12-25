@@ -30,10 +30,12 @@
 #include "profile.hpp"
 #include "profile_writer.hpp"
 #include "packet_trace.hpp"
+#include "send_buffer.hpp"
 #include <atomic>
 #include <optional>
 
 void status(std::string message);
+void send_buffer_status(std::string message);
 namespace {
 using namespace std::chrono_literals;
 struct Socket {
@@ -136,7 +138,7 @@ struct TcpSampler {
     }
 };
 void send_packet(SOCKET s, const fr::Header& h, const void* ptr,
-                 TcpSampler& sampler,fr::perf::MediaWrites* metrics) {
+                 TcpSampler& sampler,fr::perf::MediaWrites* metrics,int videoRepeat=-1) {
     if (!metrics) {
         if (!fr::write_media(h,ptr,[s](const void* p,int n){ send_all(s,p,n); }))
             throw std::runtime_error("Unsupported media packet.");
@@ -159,7 +161,7 @@ void send_packet(SOCKET s, const fr::Header& h, const void* ptr,
     const auto after=sampler.sample(s);
     metrics->observe(header,body,before,after,(first-start)+(now()-last));
     if (fr::perf::tracing_packets())
-        fr::perf::enqueue_packet(sampler.cursor.complete(h,first,header,body,before,after));
+        fr::perf::enqueue_packet(sampler.cursor.complete(h,first,header,body,before,after,videoRepeat));
 }
 struct SpeedRequested {};
 bool same_display(uint32_t w,uint32_t h) {
@@ -389,6 +391,10 @@ bool capture_loop(Session& session) {
             if (getsockopt(s,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<char*>(&bytes),&len)==0
                 && len==sizeof(bytes) && bytes>=0)
                 sampler.cursor.sendBuffer=bytes;
+            const auto& buffer=fr::send_buffer::trial;
+            sampler.cursor.requestedBuffer=buffer.requested();
+            sampler.cursor.effectiveBuffer=buffer.effective();
+            sampler.cursor.bufferState=static_cast<int>(buffer.state());
         }
         recorder.emplace(perf::Stream{sampler.cursor.stream,w,h,fps,video.hdr,video.packed},
                          perf::clock_ns(),perf::enqueue);
@@ -505,7 +511,8 @@ bool capture_loop(Session& session) {
             const auto send_start=recorder ? now() : 0;
             send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
                         origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data(),
-                        sampler,recorder ? &sample.video_tcp : nullptr);
+                        sampler,recorder ? &sample.video_tcp : nullptr,
+                        synthetic ? -1 : sample.collected ? 0 : 1); // Same rule as Recorder.
             if (recorder) {
                 finish(Phase::video_send,send_start,sample.send);
                 if (sample.collected) sentId=sample.collected_id;
@@ -555,6 +562,14 @@ void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,cons
             check_route(local,peer);
         },send_all)) return;
         can_report = true;
+        // Only after identity: an earlier close reads as a legacy sender and
+        // makes the Mac retry with an older protocol. No media was sent yet.
+        auto& buffer=fr::send_buffer::trial;
+        if (buffer.active()) {
+            const bool ready=buffer.prepare(fd,fr::send_buffer::apply);
+            send_buffer_status(buffer.text());
+            if (!ready) throw Disconnect{};
+        }
         Session session{stop,fd,local,peer,negotiated};
         try {
             while (!stop.stop_requested() && capture_loop(session)) check_route(local,peer);
@@ -595,6 +610,10 @@ void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr
         std::stop_callback interrupt(stop,[fd=client.fd]{ shutdown(fd,SD_BOTH); });
         try { handle_client(stop,client.fd,local,peer); }
         catch (const Disconnect&) { status("Disconnected. Waiting for OBS."); }
+        if (auto& buffer=fr::send_buffer::trial; buffer.active()) {
+            buffer.disconnected();
+            send_buffer_status(buffer.text());
+        }
     }
 }
 }

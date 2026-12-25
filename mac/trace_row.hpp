@@ -40,6 +40,13 @@ struct Row {
     uint64_t queue_wait{}, queue_depth{}, backpressure{}, delivered{};
     // Zero means unknown. The writer stamps session; the cursor sets pid and tid.
     uint64_t session{}, pid{}, tid{};
+    // Payload waiting in the Split FIFO right after this packet was queued,
+    // excluding the packet in delivery. The rest is cumulative for this
+    // recording and connection, so lost rows cannot hide a peak or a wait.
+    bool large{};
+    uint64_t queued_video{}, queued_audio{}, queued_bytes{};
+    uint64_t high_video{}, high_audio{}, high_bytes{};
+    uint64_t saturated{}, saturated_ns{}, drains{}, drain_ns{};
 };
 
 inline std::string columns()
@@ -56,7 +63,10 @@ inline std::string columns()
            "\tbody_sample_unread_before_bytes\tbody_sample_unread_after_bytes"
            "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns"
            "\tbody_max_unread_before_bytes\tbody_max_unread_after_bytes"
-           "\ttrace_session\treceiver_pid\treceiver_tid\tbody_max_start_ns\tbody_max_end_ns\tqos_requested\tqos_state\n";
+           "\ttrace_session\treceiver_pid\treceiver_tid\tbody_max_start_ns\tbody_max_end_ns\tqos_requested\tqos_state"
+           "\tlarge_buffers\tqueued_video\tqueued_audio_frames\tqueued_bytes"
+           "\thigh_video\thigh_audio_frames\thigh_bytes"
+           "\tsaturated_packets\tsaturated_wait_ns\tdrain_waits\tdrain_wait_ns\n";
 }
 
 inline std::string line(const Row &r, uint64_t lost)
@@ -101,6 +111,12 @@ inline std::string line(const Row &r, uint64_t lost)
     field(b.longest_start, b.video && b.longest_call != 0);
     field(b.longest_end, b.video && b.longest_call != 0);
     field(r.qos_requested); field(r.qos_state);
+    field(r.large);
+    const bool queued = r.split && r.queue_depth;
+    for (auto n : {r.queued_video, r.queued_audio, r.queued_bytes,
+                   r.high_video, r.high_audio, r.high_bytes,
+                   r.saturated, r.saturated_ns, r.drains, r.drain_ns})
+        field(n, queued);
     s += '\n';
     return s;
 }

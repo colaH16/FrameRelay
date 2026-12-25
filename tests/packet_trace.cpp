@@ -33,13 +33,25 @@ int main() {
     CHECK(first.mediaEnd==13225008 && first.ordinal==1 && second.ordinal==2);
     CHECK(second.mediaEnd==13228896 && second.sequence==0);
     CHECK(fields(packet_line(first)).at(5)=="9007199254740993");
-    CHECK(fields(packet_header()).size()==27);
+    const auto names=fields(packet_header());
+    CHECK(names.size()==31 && names[25]=="sndbuf_bytes" && names[26]=="lost_before");
+    CHECK(names[27]=="sndbuf_requested_bytes" && names[28]=="sndbuf_effective_bytes" &&
+          names[29]=="sndbuf_state" && names[30]=="video_repeat");
     CHECK(packet_line(second)=="7\t2\t13228896\t2\t0\t1234\t3840\t1020\t100\t200\t1\t2\t0\t1"
-          "\t1\t5\t0\t3\t0\t1\t1000\t900\t42\t0\t25\t65536\t0\n");
+          "\t1\t5\t0\t3\t0\t1\t1000\t900\t42\t0\t25\t65536\t0\t0\t\t0\t\n");
+    MediaCursor trial{9};
+    trial.requestedBuffer=trial.effectiveBuffer=134217728;
+    trial.bufferState=1;
+    auto row=fields(packet_line(trial.complete(video,1,h,b,before,after,0)));
+    CHECK(row[27]=="134217728" && row[28]=="134217728" && row[29]=="1" && row[30]=="0");
+    trial.effectiveBuffer=-1;
+    trial.bufferState=2;
+    row=fields(packet_line(trial.complete(video,1,h,b,before,after,1)));
+    CHECK(row[27]=="134217728" && row[28].empty() && row[29]=="2" && row[30]=="1");
     auto third=MediaCursor{8}.complete(audio,2,h,b,{},{});
     auto f=fields(packet_line(third));
     CHECK(third.ordinal==1 && third.mediaEnd==3888 && third.stream==8);
-    CHECK(f.size()==27);
+    CHECK(f.size()==31);
     for (size_t i=14;i<=25;++i) CHECK(f[i].empty());
     third.before=before; third.after=after;
     third.before.version=third.after.version=0;

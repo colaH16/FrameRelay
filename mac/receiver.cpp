@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -79,6 +80,32 @@ unsigned interface_for(Endpoint ep)
             return if_nametoindex(it->ifa_name);
     }
     return 0;
+}
+
+int receive_buffer(int fd)
+{
+    int value = 0;
+    socklen_t len = sizeof value;
+    return !getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &value, &len) && len == sizeof value ? value : -1;
+}
+
+// Must run before connect, which negotiates the TCP window scale. Returns an
+// empty string on success. A clamped size is accepted and shown as is.
+std::string enlarge_receive_buffer(int fd)
+{
+    constexpr int wanted = 8 * 1024 * 1024;
+    const int before = receive_buffer(fd);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &wanted, sizeof wanted))
+        return "macOS rejected the 8 MiB receive buffer (" +
+               std::generic_category().message(errno) + ").";
+#ifdef FR_TEST_FALLBACK
+    if (std::getenv("FR_LARGE_SOCKET_FAIL")) return "Simulated receive buffer failure.";
+#endif
+    const int actual = receive_buffer(fd);
+    if (actual < 0) return "The receive buffer size could not be verified.";
+    if (actual < wanted && actual <= before)
+        return "The receive buffer stayed at " + std::to_string(actual) + " bytes.";
+    return {};
 }
 
 const char *dial(int fd, Endpoint ep, unsigned index)
@@ -229,7 +256,7 @@ struct EditGuard {
     std::shared_ptr<std::atomic_uint> count;
     std::string local, sender;
     bool dirty = false, trace_available = false, switch_available = false, requested_split = false;
-    bool requested_qos = false;
+    bool requested_qos = false, requested_large = false;
     uint64_t session = 0;
     fr::Report saved{};
     int protocol = 5;
@@ -261,8 +288,9 @@ struct EditGuard {
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
         if (auto *p = obs_properties_get(props, "rx_switch"))
             obs_property_set_enabled(p, switch_available && !dirty);
-        if (auto *p = obs_properties_get(props, "rx_qos_switch"))
-            obs_property_set_enabled(p, requested_split && switch_available && !dirty);
+        for (auto key : {"rx_qos_switch", "rx_large_switch"})
+            if (auto *p = obs_properties_get(props, key))
+                obs_property_set_enabled(p, requested_split && switch_available && !dirty);
         if (enabled) {
             obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
             if (auto *p = obs_properties_get(props, "rx_start"))
@@ -280,8 +308,9 @@ struct EditGuard {
             e.hold(e.address_edit);
             if (auto *p = obs_properties_get(props, "rx_switch"))
                 obs_property_set_enabled(p, e.switch_available && !e.dirty);
-            if (auto *p = obs_properties_get(props, "rx_qos_switch"))
-                obs_property_set_enabled(p, e.requested_split && e.switch_available && !e.dirty);
+            for (auto key : {"rx_qos_switch", "rx_large_switch"})
+                if (auto *p = obs_properties_get(props, key))
+                    obs_property_set_enabled(p, e.requested_split && e.switch_available && !e.dirty);
             if (auto *p = obs_properties_get(props, "rx_start"))
                 obs_property_set_enabled(p, !e.dirty && e.trace_available);
             return false;
@@ -355,6 +384,11 @@ class Receiver {
     bool want_qos = false;
     uint64_t retired_readers = 0;
     QoSState qos_state = QoSState::Idle;
+    // Socket buffer and FIFO change together. Never saved in settings.
+    bool want_large = false, large_active = false;
+    int large_actual = 0;
+    std::string large_failure; // Current session only, consumed by run().
+    std::string large_error;   // Shown until the next explicit change.
     fr::rx::DeliveryStats delivery;
     std::thread worker;
 
@@ -374,6 +408,8 @@ class Receiver {
         phase = Phase::Offline;
         if (qos_state == QoSState::Raised || qos_state == QoSState::AlreadyHigh)
             qos_state = QoSState::Idle;
+        large_active = false;
+        large_actual = 0;
         clear_media_locked();
         sender_label.clear();
         if (remote.current.revision) force_refresh = true;
@@ -487,8 +523,17 @@ class Receiver {
         ~MediaPriority() { transition(false); }
     };
 
+    // A replaced session must not cancel a newer request, and an existing
+    // Split stall keeps its own fallback to Inline.
+    std::string fail_large(uint64_t session, std::string reason)
+    {
+        std::lock_guard guard(lock);
+        if (generation == session && !delivery.failed) large_failure = reason;
+        return reason;
+    }
+
     std::string receive(int fd, uint64_t session, int protocol, fr::rx::Cursor &cursor,
-                        bool split, bool raise, QoSState &state)
+                        bool split, bool raise, QoSState &state, bool large)
     {
         using fr::rx::read_all;
         obs_source_frame video{};
@@ -588,18 +633,30 @@ class Receiver {
 #endif
             pipe = std::make_unique<fr::rx::Delivery>(delivery,
                 [&](fr::rx::Packet &p) {
-                    const bool ok = !deliver(p.header, p.bytes, p.token ? &p.row : nullptr);
+                    bool ok = false;
+                    try {
+                        ok = !deliver(p.header, p.bytes, p.token ? &p.row : nullptr);
+                    } catch (const std::bad_alloc &) {
+                        if (!large) throw;
+                        fail_large(session, "Media buffer unavailable for conversion.");
+                    }
 #ifdef FR_TEST_FALLBACK
-                    if (std::getenv("FR_FAIL_RUNTIME") || (raise && std::getenv("FR_QOS_STALL")))
+                    if (std::getenv("FR_FAIL_RUNTIME") || (raise && std::getenv("FR_QOS_STALL")) ||
+                        (large && std::getenv("FR_LARGE_STALL")))
                         std::this_thread::sleep_for(1100ms);
 #endif
                     return ok;
                 },
                 [&](fr::rx::Packet &p) { trace.push(p.token, p.row); },
-                [fd] { shutdown(fd, SHUT_RDWR); });
+                [fd] { shutdown(fd, SHUT_RDWR); }, fr::rx::Delivery::timeout,
+                large ? fr::rx::large_depth : fr::rx::normal_depth);
+#ifdef FR_TEST_FALLBACK
+            if (large && std::getenv("FR_LARGE_SETUP_FAIL")) throw std::bad_alloc();
+#endif
             std::lock_guard guard(lock);
             if (session != generation) return {};
             using_split = true;
+            large_active = large;
             refresh = true;
         }
         MediaPriority priority{{}, state, raise && state != QoSState::RestoreFailed};
@@ -610,7 +667,10 @@ class Receiver {
             fr::Header header{};
             auto *row = cursor.begin();
             const fr::rx::ProbeGate gate{&trace, cursor.token()};
-            if (row) row->split = split;
+            if (row) {
+                row->split = split;
+                row->large = large;
+            }
             if (finish_gap) {
                 pipe->header_started(row ? row->header.start : fr::rx::now());
                 finish_gap = false;
@@ -637,7 +697,7 @@ class Receiver {
                 // Protocol 5 reports omit the trailing capture fields, which stay zero.
                 fr::Report report{};
                 if (!read_all(fd, &report, fr::report_size(protocol))) return "Incomplete Windows report.";
-                if (pipe && !pipe->drain()) return {};
+                if (pipe && !pipe->drain(row ? cursor.token() : 0)) return {};
                 bool restart = false;
                 {
                     std::lock_guard guard(lock);
@@ -665,7 +725,7 @@ class Receiver {
                 last_picture.width != header.width || last_picture.height != header.height ||
                 last_picture.fps != header.fps);
             if (pipe && (!media_packet || new_format || profile != header.profile) &&
-                !pipe->drain()) return {};
+                !pipe->drain(row ? cursor.token() : 0)) return {};
             if (header.type == fr::Speed) return measure(fd, session);
             if (picture) last_picture = header;
             profile = header.profile;
@@ -759,10 +819,24 @@ class Receiver {
         if (fd < 0) return "Socket creation failed.";
         const auto index = interface_for(target);
         if (!index) return "Check local interface and sender subnet.";
+        bool large;
+        {
+            // Every change starts a new generation, so this stays valid below.
+            std::lock_guard guard(lock);
+            if (session != generation) return {};
+            large = want_split && want_large;
+        }
+        if (large)
+            if (auto reason = enlarge_receive_buffer(fd); !reason.empty())
+                return fail_large(session, std::move(reason));
         if (auto error = dial(fd, target, index)) return error;
+        // TCP can round the size while connecting. Show the final value.
+        const int actual = large ? receive_buffer(fd) : 0;
+        if (actual < 0) return fail_large(session, "The connected receive buffer size could not be verified.");
         {
             std::lock_guard guard(lock);
             if (session != generation) return {};
+            large_actual = actual;
         }
 
         constexpr size_t length = sizeof(fr::hello)-1;
@@ -804,7 +878,7 @@ class Receiver {
             delivery.failed = false;
         }
         try {
-            if (!split) return receive(fd, session, protocol, cursor, false, false, state);
+            if (!split) return receive(fd, session, protocol, cursor, false, false, state, false);
             // Both Split arms have the same lifetime. The connection owner
             // waits without the state lock. Only the reader consumes packets.
             const bool retired_before = state == QoSState::RestoreFailed;
@@ -813,7 +887,7 @@ class Receiver {
             std::thread reader([&] {
                 try {
                     fr::rx::Cursor local(trace); // Thread identity changes on reconnect.
-                    result = receive(fd, session, protocol, local, true, raise, state);
+                    result = receive(fd, session, protocol, local, true, raise, state, large);
                 } catch (...) {
                     error = std::current_exception();
                 }
@@ -828,9 +902,11 @@ class Receiver {
             if (error) std::rethrow_exception(error);
             return result;
         } catch (const std::system_error &) {
+            if (large && !delivery.failed) return fail_large(session, "Could not start delivery worker.");
             if (split) delivery.failed = true;
             return "Could not start delivery worker.";
         } catch (const std::bad_alloc &) {
+            if (large && !delivery.failed) return fail_large(session, "Media buffer unavailable.");
             if (split) delivery.failed = true;
             return "Media buffer unavailable.";
         }
@@ -863,11 +939,21 @@ class Receiver {
                 if (!fallback || protocol == 3 || session != generation) break;
                 --protocol;
             }
-            if (delivery.failed.exchange(false) && want_split) {
+            const bool stopped = delivery.failed.exchange(false);
+            if (auto failure = std::exchange(large_failure, {}); !failure.empty()) {
+                // Clear the request first. The next socket is normal Split and
+                // only an explicit click can try again.
+                if (generation == session) {
+                    want_large = false;
+                    large_error = std::move(failure);
+                    result = "Large buffers failed. " + large_error + " Retrying normal Split.";
+                }
+            } else if (stopped && want_split) {
                 split_error = using_split ? "Split stopped. Delivery stalled or failed." :
                                             "Split setup failed.";
-                want_split = want_qos = false;
+                want_split = want_qos = want_large = false;
                 qos_state = QoSState::Idle;
+                large_error.clear();
                 if (generation == session) result = split_error + " Retrying Inline.";
                 refresh = true;
             }
@@ -995,8 +1081,9 @@ public:
         if (want_split != expected_split || trace.busy() || edits->load() ||
             phase != Phase::Receiving || remote.pending.id || delivery.failed) return false;
         want_split = !want_split;
-        want_qos = false;
+        want_qos = want_large = false;
         qos_state = QoSState::Idle;
+        large_error.clear();
         split_error.clear();
         reset_locked();
         return true;
@@ -1010,6 +1097,18 @@ public:
             return false;
         want_qos = !want_qos;
         qos_state = QoSState::Idle;
+        reset_locked();
+        return true;
+    }
+
+    bool switch_large(bool expected)
+    {
+        std::lock_guard guard(lock);
+        if (!want_split || !using_split || expected != want_large || trace.busy() ||
+            edits->load() || phase != Phase::Receiving || remote.pending.id || delivery.failed)
+            return false;
+        want_large = !want_large;
+        large_error.clear();
         reset_locked();
         return true;
     }
@@ -1129,6 +1228,8 @@ public:
         bool recording = false, can_trace = false;
         std::string trace_status = "Off";
         bool split = false, can_switch = false, raise = false;
+        bool large = false;
+        std::string buffers = "Large buffers · Normal";
         std::string priority = "Receiver priority · Normal";
         std::string mode = "Receiver · Inline";
     };
@@ -1145,6 +1246,15 @@ public:
         if (want_qos)
             out.priority = std::string("Receiver priority · Raise requested · ") +
                            fr::rx::qos_status(qos_state);
+        out.large = want_large;
+        if (want_large) {
+            out.buffers = std::string("Large buffers · ") + (large_active ? "Active" : "Pending");
+            if (large_actual)
+                out.buffers += " · Actual receive buffer " + std::to_string(large_actual) + " bytes";
+            if (large_active) out.buffers += " · Up to 18 waiting video frames and 350 ms audio";
+        } else if (!large_error.empty()) {
+            out.buffers = "Large buffers · Failed, reverted to normal · " + large_error;
+        }
         out.can_switch = out.can_trace && !delivery.failed;
         out.mode = std::string("Receiver · Requested ") + (want_split ? "Split" : "Inline") +
                    " · Active " + (out.receiving ? (using_split ? "Split" : "Inline") : "—");
@@ -1240,7 +1350,8 @@ obs_properties_t *properties(void *context)
     auto *mode = obs_properties_add_text(props, "rx_mode", state.mode.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(mode, true);
     auto *mode_warning = obs_properties_add_text(props, "rx_warning",
-        "Changing receiver mode or priority reconnects immediately and interrupts recordings. "
+        "Changing receiver mode, priority or buffers reconnects immediately and leaves a gap in "
+        "video and audio, including in recordings. Large buffers can add delay and memory use. "
         "Split is experimental. New sources start in Inline mode.", OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(mode_warning, true);
     obs_property_text_set_info_type(mode_warning, OBS_TEXT_INFO_WARNING);
@@ -1264,12 +1375,24 @@ obs_properties_t *properties(void *context)
                        static_cast<Receiver *>(data)->switch_qos(edit->requested_qos);
             }, context);
         obs_property_set_enabled(button, state.can_switch);
+        label = obs_properties_add_text(props, "rx_large", state.buffers.c_str(), OBS_TEXT_INFO);
+        obs_property_text_set_info_word_wrap(label, true);
+        button = obs_properties_add_button2(props, "rx_large_switch",
+            state.large ? "Restore normal buffers and reconnect" :
+                          "Use large buffers and reconnect (experimental)",
+            [](obs_properties_t *p, obs_property_t *, void *data) {
+                auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
+                return data && edit && edit->switch_available && edit->requested_split &&
+                       static_cast<Receiver *>(data)->switch_large(edit->requested_large);
+            }, context);
+        obs_property_set_enabled(button, state.can_switch);
     }
     if (context) {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         edit.switch_available = state.can_switch;
         edit.requested_split = state.split;
         edit.requested_qos = state.raise;
+        edit.requested_large = state.large;
     }
     auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
         return data && static_cast<Receiver *>(data)->trace_clicked(

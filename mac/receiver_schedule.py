@@ -189,7 +189,7 @@ def compare(pairs, timeline, fps):
         # Only the immediately preceding packet qualifies for this comparison.
         prior_video = receiver if write["kind"] in packets.VIDEO_KINDS else None
     result = {"win_stream": w0["stream"], "mac_stream": m0["stream"], "split": m0["split"],
-              "qos_requested": requested, "qos_state": state,
+              "qos_requested": requested, "qos_state": state, "large_buffers": m0.get("large_buffers"),
               "first_video_ordinal": w0["ordinal"], "fps": fps, "kind": w0["kind"],
               "body_bytes": w0["body_bytes"], "skipped_ticks": skipped,
               "missing_write_timings": missing_writes,

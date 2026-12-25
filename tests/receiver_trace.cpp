@@ -422,6 +422,10 @@ int main()
     split.queue_depth = 1;
     split.queue_wait = 500;
     split.backpressure = 300;
+    split.large = true;
+    split.queued_video = 2; split.queued_audio = 960; split.queued_bytes = 4096;
+    split.high_video = 18; split.high_audio = 16800; split.high_bytes = 8192;
+    split.saturated = 3; split.saturated_ns = 700; split.drains = 4; split.drain_ns = 900;
     split.next = split.body.end + 1'000;
     split.obs_begin = split.next;
     split.obs_end = split.obs_begin + 2'000;
@@ -439,8 +443,19 @@ int main()
     CHECK(b.at("queue_wait_ns") == "500" && b.at("backpressure_ns") == "300");
     CHECK(b.at("read_gap_ns") == "1000" && b.at("obs_ns") == "2000" && b.at("post_obs_ns").empty());
     CHECK(!b.at("body_max_call").empty() && !b.at("body_max_offset_bytes").empty());
+    // New columns are appended after every column of the previous build.
+    const auto schema = columns();
+    CHECK(schema.find("\tqos_state\tlarge_buffers\tqueued_video\t") != std::string::npos);
+    CHECK(schema.ends_with("\tdrain_waits\tdrain_wait_ns\n"));
+    const std::array<std::pair<const char *, const char *>, 11> buffers{{
+        {"large_buffers","1"}, {"queued_video","2"}, {"queued_audio_frames","960"}, {"queued_bytes","4096"},
+        {"high_video","18"}, {"high_audio_frames","16800"}, {"high_bytes","8192"},
+        {"saturated_packets","3"}, {"saturated_wait_ns","700"}, {"drain_waits","4"}, {"drain_wait_ns","900"}}};
+    for (const auto &[name, value] : buffers) CHECK(b.at(name) == value);
+    CHECK(a.at("large_buffers") == "0" && a.at("queued_video").empty() && a.at("drain_wait_ns").empty());
     split.delivered = split.queue_wait = split.queue_depth = 0;
     const auto cancelled = fields(line(split, 0));
+    CHECK(cancelled.at("large_buffers") == "1" && cancelled.at("high_bytes").empty());
     CHECK(cancelled.at("delivered") == "0" && cancelled.at("queue_wait_ns").empty());
 
     CHECK(w.start(20s));

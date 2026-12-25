@@ -138,3 +138,60 @@ with TemporaryDirectory() as folder:
     m23[i] = m23[i][:-1] + "4"
     arms = run(folder, w20, m23)["receiver"]["by_qos"]
     assert arms["raised"]["packets"] == 3 and arms["unconfirmed"]["packets"] == 1
+
+    # #24. Buffer settings per run. "-" is a blank field.
+    def add(rows, names, values):
+        out = [rows[0] + "\t" + names.replace(" ", "\t")]
+        for row, extra in zip(rows[1:-1], values):
+            out.append("\t".join([row] + ["" if v == "-" else v for v in extra.split()]))
+        return out + [rows[-1]]
+
+    def check(sent, received, warning=None):
+        result = run(folder, sent, received)
+        assert result["pairing"]["matched"] == 6
+        assert (result["receiver"]["by_mode"] is None) == bool(warning)
+        assert (result["receiver"]["video_sampling"] is None) == bool(warning)
+        assert any(warning in w for w in result["warnings"]) if warning else not result["warnings"]
+        return result["pairing"]["runs"][0]["observed"]
+
+    legacy = check(w20, m20)
+    assert legacy["windows"]["arms"] == legacy["mac"]["arms"] == ["legacy"]
+    assert legacy["windows"]["video_repeat"] == {"fresh": 0, "repeated": 0, "unknown": 5}
+    assert legacy["windows"]["peak_inflight_proxy_bytes"] is None
+
+    mib = 1 << 20
+    sndbuf = "sndbuf_requested_bytes sndbuf_effective_bytes sndbuf_state"
+    applied = f"{32*mib} {32*mib} 1"
+    sent = add(w20, sndbuf + " video_repeat inflight_before inflight_after",
+               [f"{applied} {tail}" for tail in ("0 5 9", "1 70 8", "- 0 0", "0 - -", "1 1 1", "0 2 3")])
+    seen = check(sent, m20)["windows"]
+    assert seen["arms"] == ["applied"] and seen["sndbuf_effective_bytes"] == [32*mib]
+    assert seen["video_repeat"] == {"fresh": 3, "repeated": 2, "unknown": 0}
+    assert seen["peak_inflight_proxy_bytes"] == 70
+    assert check(add(w20, sndbuf, ["0 - 0"]*6), m20)["windows"]["arms"] == ["automatic"]
+    for odd in (f"{128*mib} {128*mib} 1", f"{32*mib} {64*mib} 1"):
+        check(add(w20, sndbuf, [applied]*5 + [odd]), m20, "mixed sndbuf")
+    check(add(w20, sndbuf, [f"{32*mib} - 2"]*6), m20, "fallback sndbuf_state")
+    for odd in (f"{32*mib} {16*mib} 1", f"{32*mib} - 3", f"{32*mib} - -"):
+        check(add(w20, sndbuf, [odd]*6), m20, "unconfirmed sndbuf_state")
+
+    split_at = m20[0].split("\t").index("split")
+    split = [m20[0]]
+    for row in m20[1:-1]:
+        bits = row.split("\t")
+        bits[split_at] = "1"
+        split.append("\t".join(bits))
+    split.append(m20[-1])
+    names = "large_buffers rcvbuf_bytes unread_bytes high_video high_audio_frames high_bytes"
+    def large(size, last="1"):
+        return [f"1 {size} 40 1 0 8"] + ["1 - - 3 480 24"]*4 + [f"{last} {size} 12 4 480 32"]
+
+    seen = check(w20, add(split, names, large(8*mib)))["mac"]
+    assert seen["arms"] == ["large"] and seen["unread_bytes"] == {"samples": 2, "max": 40}
+    assert seen["rcvbuf_bytes"] == {"samples": 2, "min": 8*mib, "max": 8*mib}
+    assert seen["split_high_water"] == {"high_video": 4, "high_audio_frames": 480, "high_bytes": 32}
+    check(w20, add(split, names, large(4*mib)), "clamped large_buffers")
+    check(w20, add(split, names, large("-")), "unconfirmed large_buffers")
+    check(w20, add(split, names, large(8*mib, "0")), "mixed large_buffers")
+    check(w20, add(m20, names, large(8*mib)), "unconfirmed large_buffers")  # Inline rows
+    assert check(w20, add(m20, names, ["0 131072 0 - - -"]*6))["mac"]["arms"] == ["normal"]

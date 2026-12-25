@@ -149,7 +149,7 @@ After the last idle check, Homebrew handles the normal quit separately. Keep out
 
 ### Mac receiver experiment (plugin build 19 and later)
 
-Use the same Windows sender (build 18) for both paths. New sources and a
+Use the same Windows sender build and launch options for both paths. New sources and a
 restarted OBS default to **Inline**. The receiver setting is local and
 temporary. It survives reconnects and a speed test on that source.
 
@@ -167,7 +167,7 @@ temporary. It survives reconnects and a speed test on that source.
 
 Split maintains wire order and sender timestamps. It waits for room when the
 bounded queue fills. This can slow the sender. A change of session may discard
-pending packets. Up to three 3440×1440 v210 payloads use about 38 MiB per source.
+pending packets. With normal buffers, up to three 3440×1440 v210 payloads use about 38 MiB per source.
 The plugin caps its media payload and conversion buffers across sources at
 960 MB. OBS, driver, thread and allocator memory are separate.
 
@@ -176,7 +176,7 @@ settings fixed. Compare the two paths first with receiver diagnostics off.
 Check recording continuity and sound sync separately. A successful OBS call
 does not guarantee a frame in the recording.
 
-### Compare Split receiver priority (Mac build 23)
+### Compare Split receiver priority (Mac build 23 and later)
 
 Select **Split** in source properties and wait for **Active Split**. Run a
 baseline with **Receiver priority · Normal**. Between recordings, choose
@@ -192,19 +192,106 @@ restores its original request before processing control or speed-test data.
 A failed restoration retires that reader. If a request fails, check the
 status and toggle back to normal before retrying. The choice survives ordinary
 reconnects but clears on Inline, fallback to Inline, source recreation or restart.
-The sender, TCP buffers and delivery queue limits are unchanged.
+Changing priority does not alter the sender, TCP buffers or delivery queue limits.
 
 For isolated loopback testing, add `FR_SPLIT=1 FR_QOS=1 FR_TRACE=1` to
 the test command. Exercise failed requests or failed restoration with the
 test-only build by adding `FR_TEST_FALLBACK=1` and either
 `FR_QOS_APPLY_FAIL=1` or `FR_QOS_RESTORE_FAIL=1`.
 
+### Compare larger buffers (experimental, build 24)
+
+Larger buffers are off by default on both ends. The Windows and Mac options
+are independent and are never saved. Keep build 24 on both ends for every run,
+including the automatic baseline.
+
+**Windows send buffer.** Exit the running sender, then launch one of these
+from PowerShell.
+
+| Command | Send buffer |
+|---|---|
+| `./FrameRelay.exe --profile` | Windows automatic (baseline) |
+| `./FrameRelay.exe --profile --send-buffer-mib 32` | Request 32 MiB |
+| `./FrameRelay.exe --profile --send-buffer-mib 128` | Request 128 MiB |
+| `./FrameRelay.exe --profile --send-buffer-mib 256` | Request 256 MiB |
+
+Only these sizes are accepted. The option requires `--profile` and must come
+last, after at most one WGC or probe option. Use the same such option in the
+baseline. The sender window shows the requested and effective size once a Mac
+connects. If Windows rejects the size or reports a smaller one, the sender
+closes that connection and uses automatic buffering until it exits. The Mac
+reconnects by itself. Treat that run as failed and restart the sender to retry.
+
+**Mac buffers.** Select **Split** and wait until it is active and receiving.
+Between recordings, click **Use large buffers and reconnect (experimental)**.
+This requests an 8 MiB TCP receive buffer and raises the Split queue limit from
+one waiting video frame and 100 ms of audio to 18 frames and 350 ms.
+
+- **Large buffers · Active** also shows the actual receive buffer in bytes.
+  macOS may grant less than 8 MiB. **Pending** means the mode is not yet in use.
+- **Failed, reverted to normal** gives the reason. The source retries with
+  normal Split buffers and tries large buffers again only when you click.
+  A stalled delivery still falls back to Inline.
+- **Restore normal buffers and reconnect** returns to the baseline. The choice
+  survives ordinary reconnects and clears on Inline, source recreation or an
+  OBS restart.
+
+**Run the comparison.**
+
+1. Record a baseline with Windows automatic buffering and normal Split buffers.
+2. Change one end at a time, starting with 32 MiB on Windows. Try 128 and 256
+   only if the smaller size leaves a question open. Test both ends together last.
+3. After every restart or reconnect, confirm the status on both ends. Then allow
+   the same warmup each time, for example one minute, before starting receiver
+   diagnostics. Mac payload memory is allocated on first use, so a later backlog
+   can still allocate. Check `grow_ns` for this.
+4. Use a separate Mac trace for each configuration. Keep scene, FPS, format,
+   recording load and receiver priority fixed. Repeat the baseline at the end to
+   expose drift.
+
+**Read the metadata with care.**
+
+- Windows `sndbuf_requested_bytes` is the requested capacity and
+  `sndbuf_effective_bytes` the size Windows reported. Neither shows bytes in use.
+  `sndbuf_state` is 0 for automatic, 1 for applied and 2 for automatic after a
+  failure. Exclude state 2.
+- Windows `video_repeat` is 0 for a fresh readback, 1 for a repeat of the last
+  buffer and blank for audio. It does not compare picture content.
+- Windows `inflight_*` and `sndwnd_*` are TCP snapshots before and after a write.
+  They can miss peaks and are only a proxy for send buffer occupancy.
+- Mac `high_video`, `high_audio_frames` and `high_bytes` are exact peaks of the
+  Split queue for one recording and connection. They exclude the packet being
+  delivered, the packet being read and data in the TCP receive buffer.
+- `saturated_*` counts packets that waited for room and their wait time.
+  `drain_*` covers waits at control or format changes. Both are cumulative, so
+  do not add rows together.
+- `pair_traces.py` lists each matched run under `pairing.runs[].observed`. This
+  covers both ends' settings, fresh and repeated video, peak in-flight bytes
+  (proxy only), sampled Mac unread bytes and the Split queue peaks. The queue
+  peaks count from the start of the recording on that connection, so they can
+  predate the run.
+- The script warns and sets `by_mode` and `video_sampling` to null if matched
+  packets mix Windows send buffer or Mac `large_buffers` settings, or if a request
+  failed or is unconfirmed. This includes `sndbuf_state` 2 and a large Mac mode
+  whose sampled `rcvbuf_bytes` is missing or below 8 MiB. Older traces without
+  these columns are labeled `legacy` and still compared.
+
+**Memory and risks.** The Windows size is a requested capacity, not a guaranteed
+memory cap. Actual system memory use can differ. On the Mac, up to 20 video
+payloads per source can be allocated, about 252 MiB at 3440×1440 v210 or 422 MiB at 3840×2160 v210. Audio, conversion and the TCP
+buffer are extra. The 960 MB plugin cap still applies, so several sources can
+exhaust it. Memory from a past backlog stays allocated until the session ends.
+A larger queue can hide a slow stage and add delay without raising sustained
+throughput. Pending Mac packets are discarded on disconnect. Stop if memory
+pressure, audio sync or recording continuity gets worse. To undo everything,
+restore normal buffers on the Mac and relaunch Windows without options.
+
 ### Mac receiver diagnostics (plugin build 18 and later)
 
 1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
 2. Check **Recording**, then close the properties window to avoid the extra preview. Open it again to **Stop receiver diagnostics**, or let the five-minute timer expire. The button takes effect immediately, even if you later cancel the dialog. The choice is never saved in a scene.
 3. After **Saved**, use the newest `receiver-*.packets.tsv` in `~/Library/Logs/FrameRelay/`. **Lost** counts missing diagnostic records. **Failed to save** means the trace is unreliable. The receiver continues on a full queue or file error. No trace is written by default. Source destruction waits for the final disk flush.
-4. For matching, start Windows build 18 with `--profile` before the Mac trace and exit the sender normally after the trace. Keep the Windows summary CSV to distinguish synthetic trials. An older sender can still stream. It cannot provide the matching packet file.
+4. For matching, start Windows build 18 or later with `--profile` before the Mac trace and exit the sender normally after the trace. Keep the Windows summary CSV to distinguish synthetic trials. An older sender can still stream. It cannot provide the matching packet file.
 
 The file contains numeric packet metadata including original sender timestamps and local timing, without addresses, names or media. Keep these logs private. The next header read after starting arms the first row. A packet already being read can be absent at either edge. Only complete media bodies count. Each connection, changed settings revision or capture mode, blocked interval and speed-test restart separates media segments. Control packets and speed-test bytes do not enter the media totals.
 
@@ -300,9 +387,9 @@ A blocked thread alone does not identify a network delay.
 For local testing, set `FR_SPLIT=1` for the separate delivery worker and
 omit it for Inline. Set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
 
-### Windows build 18 WGC and TCP diagnostics
+### Windows WGC and TCP diagnostics (build 18 and later)
 
-Normal launches and `--profile` now request an 8 ms minimum update interval
+Normal launches and `--profile` request an 8 ms minimum update interval
 for WGC with two buffers. An unavailable or rejected setting uses a new
 session at the system interval. A normal launch creates no diagnostic file.
 
@@ -368,8 +455,8 @@ These samples cannot identify a specific receiver function or account for
 activity between writes. A failed final packet may have no completed row.
 See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
 
-Use the exact options and order above. Combined trials and unrecognized
-arguments exit with code 87 to avoid starting live capture on a typo.
+Use the exact options and order above. In build 24, only the send buffer option
+can follow one of these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses

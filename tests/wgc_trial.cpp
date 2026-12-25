@@ -17,6 +17,22 @@ int main() {
     CHECK(parse(L"--profile --wgc8ms").invalid);
     CHECK(parse(L"--profile --unknown").invalid);
 
+    CHECK(!parse(L"").sendBufferMib && !parse(L"--profile").sendBufferMib);
+    CHECK(parse(L"--profile --send-buffer-mib 32").sendBufferMib==32);
+    CHECK(parse(L"--profile --send-buffer-mib 128").sendBufferMib==128);
+    const auto large=parse(L"--profile --wgc-12ms --send-buffer-mib 256");
+    CHECK(large.profile && !large.invalid && large.mode==Mode::interval12 && large.sendBufferMib==256);
+    for (auto s : {L"--send-buffer-mib 32", L" --send-buffer-mib 32", L"--profile --send-buffer-mib",
+                   L"--profile --send-buffer-mib ", L"--profile --send-buffer-mib 64",
+                   L"--profile --send-buffer-mib 032", L"--profile --send-buffer-mib -32",
+                   L"--profile --send-buffer-mib 32 ", L"--profile --send-buffer-mib=32",
+                   L"--profile --send-buffer-mib 4294967328", L"--self-test --send-buffer-mib 32",
+                   L"--profile --send-buffer-mib 32 --send-buffer-mib 32",
+                   L"--profile --send-buffer-mib 32 --wgc-8ms", L"--profile --bad --send-buffer-mib 32"}) {
+        const auto bad=parse(s);
+        CHECK(bad.invalid && !bad.profile && !bad.sendBufferMib);
+    }
+
     // AC-043. Standalone opt-in only. A failed readback must rebuild the session.
     const auto trial=parse(L"--profile --wgc-12ms");
     CHECK(trial.profile && !trial.invalid && trial.mode==Mode::interval12 && trial.probe==Probe::off);

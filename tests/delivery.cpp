@@ -73,7 +73,7 @@ static Packet &prepare(Delivery &delivery, const Header &h)
     return *packet;
 }
 
-static bool submit(Delivery &delivery, Packet &packet)
+static bool submit(Delivery &delivery, Packet &packet, uint64_t token = 0)
 {
     const auto &h = packet.header;
     Row row{};
@@ -82,7 +82,7 @@ static bool submit(Delivery &delivery, Packet &packet)
     row.kind = h.type;
     row.body_bytes = h.size;
     row.body.end = now();
-    if (!delivery.submit(packet, &row, h.sequence)) return false;
+    if (!delivery.submit(packet, &row, token ? token : h.sequence)) return false;
     delivery.header_started(now());
     return true;
 }
@@ -395,8 +395,127 @@ static void count_media_allocations()
     g_media_bytes.store(0);
 }
 
+// Eighteen videos wait behind the one in delivery and a twentieth can be
+// filled. Peaks and waits stay visible after the burst within one recording.
+static void large_video_fifo()
+{
+    DeliveryStats stats;
+    Gate burst, control;
+    std::vector<Row> rows;
+    uint64_t next = 1;
+    const uint64_t size = media(Video, 1).size;
+    {
+        Delivery delivery(stats, [&](Packet &packet) {
+            verify_payload(packet, media(Video, next));
+            if (next == 1) burst.pause();
+            if (next == 21) control.pause();
+            ++next;
+            return true;
+        }, [&](Packet &packet) { rows.push_back(packet.row); }, [] { CHECK(false); },
+        8'000'000'000, large_depth);
+
+        CHECK(submit(delivery, prepare(delivery, media(Video, 1)), 7));
+        burst.wait_until_entered(); // No prefill. Delivery starts with one packet.
+        for (uint64_t i = 2; i <= 19; ++i)
+            CHECK(submit(delivery, prepare(delivery, media(Video, i)), 7));
+        auto &filled = prepare(delivery, media(Video, 20));
+        CHECK(!stats.waits && media_bytes() == 20 * size);
+        auto producer = std::async(std::launch::async, [&] { return submit(delivery, filled, 7); });
+        eventually([&] { return stats.waits == 1; });
+        CHECK(producer.wait_for(0s) == std::future_status::timeout);
+        burst.release.set_value();
+        CHECK(producer.get() && delivery.drain(7));
+
+        CHECK(submit(delivery, prepare(delivery, media(Video, 21)), 7));
+        control.wait_until_entered();
+        const auto waits = stats.waits.load();
+        auto drain = std::async(std::launch::async, [&] { return delivery.drain(7); });
+        eventually([&] { return stats.waits == waits + 1; });
+        control.release.set_value();
+        CHECK(drain.get());
+        CHECK(submit(delivery, prepare(delivery, media(Video, 22)), 7) && delivery.drain());
+        // A new recording starts with fresh totals.
+        CHECK(submit(delivery, prepare(delivery, media(Video, 23)), 8) && delivery.drain());
+        CHECK(media_bytes() == 20 * size); // Slots are reused, not reallocated.
+    }
+    CHECK(rows.size() == 23 && stats.completed == 23 && !stats.discarded && !stats.failed);
+    for (size_t i = 0; i < rows.size(); ++i) CHECK(rows[i].sequence == i + 1);
+    CHECK(rows[18].queued_video == 18 && rows[18].queued_bytes == 18 * size && !rows[18].saturated);
+    CHECK(rows[19].saturated == 1 && rows[19].saturated_ns == rows[19].backpressure);
+    CHECK(rows[21].queued_video == 1 && rows[21].queued_bytes == size);
+    CHECK(rows[21].high_video == 18 && rows[21].high_bytes == 18 * size && rows[21].saturated == 1);
+    CHECK(rows[21].drains > rows[19].drains && rows[21].drain_ns > 0);
+    CHECK(rows[22].high_video == 1 && !rows[22].saturated && !rows[22].drains);
+    CHECK(media_bytes() == 0);
+}
+
+// 350 ms waits behind one packet, for ordinary and for small device periods.
+static void large_audio_fifo_and_cancel()
+{
+    for (const uint32_t frames : {480u, 128u}) {
+        DeliveryStats stats;
+        Gate gate;
+        std::vector<Row> rows;
+        const uint64_t waiting = sample_rate * 35 / 100 / frames;
+        {
+            Delivery delivery(stats, [&](Packet &) { gate.pause(); return true; },
+                [&](Packet &packet) { rows.push_back(packet.row); }, [] { CHECK(false); },
+                8'000'000'000, large_depth);
+            CHECK(submit(delivery, prepare(delivery, media(Audio, 1, frames)), 7));
+            gate.wait_until_entered();
+            for (uint64_t i = 2; i <= waiting + 1; ++i)
+                CHECK(submit(delivery, prepare(delivery, media(Audio, i, frames)), 7));
+            auto &blocked = prepare(delivery, media(Audio, waiting + 2, frames));
+            CHECK(!stats.waits);
+            auto producer = std::async(std::launch::async, [&] { return submit(delivery, blocked, 7); });
+            eventually([&] { return stats.waits == 1; });
+            stats.cancel = true;
+            CHECK(producer.wait_for(3s) == std::future_status::ready && !producer.get());
+            gate.release.set_value();
+        }
+        CHECK(stats.completed == 1 && stats.discarded == waiting + 1 && !stats.failed);
+        CHECK(rows.size() == waiting + 1 && rows.back().queued_audio == waiting * frames &&
+              rows.back().high_audio == waiting * frames && !rows.back().queued_video);
+        CHECK(media_bytes() == 0 && !stats.since);
+    }
+}
+
+// Other sources can leave too little room for the full FIFO. The rejected slot
+// must release every reservation before a normal session starts.
+static void large_fifo_respects_shared_cap()
+{
+    const auto h = media(Video, 1);
+    const size_t others = kMaxMediaBytes - 2 * h.size;
+    g_media_bytes.store(others);
+    DeliveryStats stats;
+    Gate gate;
+    {
+        Delivery delivery(stats, [&](Packet &packet) {
+            if (packet.header.sequence == 1) gate.pause();
+            return true;
+        }, [](Packet &) {}, [] { CHECK(false); }, 8'000'000'000, large_depth);
+        CHECK(submit(delivery, prepare(delivery, h)));
+        gate.wait_until_entered();
+        CHECK(submit(delivery, prepare(delivery, media(Video, 2))));
+        auto *slot = delivery.acquire(media(Video, 3), nullptr);
+        CHECK(slot && rejects_resize(slot->bytes, h.size) && media_bytes() == kMaxMediaBytes);
+        gate.release.set_value();
+    }
+    CHECK(media_bytes() == others);
+    stats.reset();
+    {
+        Delivery delivery(stats, [](Packet &) { return true; }, [](Packet &) {}, [] { CHECK(false); });
+        CHECK(submit(delivery, prepare(delivery, h)) && delivery.drain() && stats.completed == 1);
+    }
+    CHECK(media_bytes() == others);
+    g_media_bytes.store(0);
+}
+
 int main()
 {
+    large_video_fifo();
+    large_audio_fifo_and_cancel();
+    large_fifo_respects_shared_cap();
     split_progress_and_order();
     cancel_audio_backpressure_and_start_new_session();
     wait_for_audio_slot();

@@ -2,6 +2,7 @@
 // capture, audio or tray code. Both ends are IPv4 loopback on an OS-chosen port.
 #include "../windows/negotiate.hpp"
 #include "../windows/control.hpp"
+#include "../windows/send_buffer.hpp"
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -165,6 +166,81 @@ void commands()
     }
 }
 
+int send_buffer_size(SOCKET fd)
+{
+    int bytes=0, len=sizeof(bytes);
+    require(getsockopt(fd,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<char*>(&bytes),&len)==0,
+            "send buffer query failed");
+    return bytes;
+}
+
+void send_buffers()
+{
+    using namespace fr::send_buffer;
+    int calls=0;
+    // Automatic mode never touches the socket.
+    loopback([&](SOCKET, SOCKET server) {
+        Trial off;
+        const int before=send_buffer_size(server);
+        require(off.prepare(server,[&](SOCKET,int) { ++calls; return Attempt{}; }) && !calls &&
+                !off.active() && off.text().empty() && off.state()==State::automatic &&
+                send_buffer_size(server)==before,"automatic buffer changed");
+    });
+    // Real options on accepted sockets, reapplied on each connection.
+    for (uint32_t mib : {32u,128u,256u}) {
+        Trial trial;
+        trial.request(mib);
+        for (int connection=0; connection<2; ++connection) {
+            loopback([&](SOCKET client, SOCKET server) {
+                const bool ready=trial.prepare(server,apply);
+                std::printf("%s\n",trial.text().c_str());
+                require(ready && trial.state()==State::applied &&
+                        trial.effective()>=static_cast<int>(mib<<20) &&
+                        trial.effective()==send_buffer_size(server),"large send buffer not effective");
+                write_all(server,"media",5);
+                char data[5]{};
+                require(recv(client,data,5,MSG_WAITALL)==5 && std::string_view(data,5)=="media",
+                        "send after buffer change failed");
+            });
+            trial.disconnected();
+            require(trial.state()==State::pending && trial.effective()==-1,"stale effective buffer");
+        }
+    }
+    const auto invalid=apply(INVALID_SOCKET,32<<20);
+    require(invalid.failed && invalid.error==WSAENOTSOCK,"socket error lost");
+
+    // A failure closes after identity and before media. Later connections
+    // stay automatic, without another attempt.
+    const Attempt failures[]={{"setsockopt",WSAENOBUFS},{"getsockopt",WSAEINVAL},{nullptr,0,65536}};
+    const char* reasons[]={"setsockopt error 10055","getsockopt error 10022","only 65536 bytes"};
+    for (int i=0; i<3; ++i) {
+        Trial trial;
+        trial.request(128);
+        calls=0;
+        for (int connection=0; connection<3; ++connection) {
+            loopback([&](SOCKET client, SOCKET server) {
+                const int before=send_buffer_size(server);
+                write_all(client,fr::hello6,13);
+                require(fr::negotiate(server,[](int) {},write_all),"trial greeting failed");
+                const bool ready=trial.prepare(server,[&](SOCKET,int) { ++calls; return failures[i]; });
+                require(ready==(connection!=0) && calls==1,"send buffer retry loop");
+                require(send_buffer_size(server)==before,"fallback socket changed");
+                require(trial.state()==State::fallback && trial.effective()==-1 &&
+                        trial.text().find(reasons[i])!=std::string::npos,"missing fallback reason");
+                require(shutdown(server,SD_SEND)==0,"fallback shutdown failed");
+                const auto id=fr::identity(FR_VERSION,FR_BUILD);
+                std::string reply(id.size(),'\0');
+                const int size=static_cast<int>(reply.size());
+                char extra;
+                require(recv(client,reply.data(),size,MSG_WAITALL)==size &&
+                        reply==std::string(id.data(),id.size()) &&
+                        recv(client,&extra,1,0)==0,"fallback must close after identity");
+            });
+            trial.disconnected();
+        }
+    }
+}
+
 void labels()
 {
     char buffer[512]{};
@@ -194,6 +270,7 @@ int main()
         verify("FrameRelay/4\n", 0, false);
         verify("FrameRelay/5\n", 0, false);
         commands();
+        send_buffers();
         labels();
     } catch (const fr::Disconnect&) {
         std::fprintf(stderr,"Unexpected control disconnect\n");

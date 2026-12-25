@@ -2,11 +2,13 @@
 #pragma once
 #include "media_buffer.hpp"
 #include "trace_row.hpp"
-#include <array>
+#include <algorithm>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace fr::rx {
 
@@ -32,23 +34,46 @@ struct Packet {
     bool occupied{};
 };
 
+// Two more video slots cover the packet in delivery and the one being filled.
+// Payloads grow on first use and count toward the shared MediaBuffer cap.
+struct Depth {
+    size_t waiting_videos, audio_slots;
+    uint32_t audio_frames;
+};
+inline constexpr Depth normal_depth{1, 18, sample_rate / 10};
+// 350 ms even with 128-frame packets, plus delivery and fill.
+inline constexpr Depth large_depth{18, 134, sample_rate * 35 / 100};
+
 class Delivery {
-    static constexpr size_t videos = 3, slots = videos + 18;
-    static constexpr uint32_t audio_limit = sample_rate / 10;
     DeliveryStats &stats;
     const uint64_t limit;
+    const Depth depth;
+    const size_t videos = depth.waiting_videos + 2, slots = videos + depth.audio_slots;
     std::function<bool(Packet&)> output;
     std::function<void(Packet&)> publish;
     std::function<void()> interrupt;
-    std::array<Packet, slots> pool{};
-    std::array<Packet*, slots> queue{};
+    std::unique_ptr<Packet[]> pool = std::make_unique<Packet[]>(slots);
+    std::vector<Packet*> queue = std::vector<Packet*>(slots);
     std::mutex mutex;
     std::condition_variable cv;
     size_t front{}, count{}, video_count{};
     uint32_t audio_frames{};
+    uint64_t queued_bytes{};
     bool busy{}, stopping{};
     Packet *awaiting_header{};
-    std::thread worker;
+    // Producer only, and only while recording. Restarts with each recording.
+    struct Meter {
+        uint64_t token{}, video{}, audio{}, bytes{}, saturated{}, saturated_ns{}, drains{}, drain_ns{};
+    } totals;
+    std::thread worker; // Last. Everything above must exist before it starts.
+
+    Meter &meter(uint64_t token) noexcept {
+        if (totals.token != token) {
+            totals = {};
+            totals.token = token;
+        }
+        return totals;
+    }
 
     bool halted() const noexcept { return stats.cancel || stats.failed; }
     static bool audio(const Packet &p) noexcept { return p.header.type == Audio; }
@@ -62,6 +87,7 @@ class Delivery {
             Packet &p = *queue[front];
             front = (front + 1) % slots;
             --count;
+            queued_bytes -= p.header.size;
             if (audio(p)) audio_frames -= p.header.frames;
             else --video_count;
             busy = true;
@@ -99,7 +125,7 @@ class Delivery {
     }
 
     template<typename Ready>
-    bool wait(std::unique_lock<std::mutex> &lock, Ready ready, Row *row) {
+    bool wait(std::unique_lock<std::mutex> &lock, Ready ready, uint64_t *waited) {
         if (halted()) return false;
         if (ready()) return true;
         const auto start = now();
@@ -119,7 +145,7 @@ class Delivery {
         const auto ns = now() - start;
         stats.wait_ns += ns;
         if (ns > stats.max_wait_ns) stats.max_wait_ns = ns;
-        if (row) row->backpressure += ns;
+        if (waited) *waited += ns;
         return !halted();
     }
 
@@ -127,8 +153,8 @@ public:
     static constexpr uint64_t timeout = 1'000'000'000;
     Delivery(DeliveryStats &s, std::function<bool(Packet&)> deliver,
              std::function<void(Packet&)> record, std::function<void()> wake,
-             uint64_t timeout_ns = timeout)
-        : stats(s), limit(timeout_ns), output(std::move(deliver)), publish(std::move(record)),
+             uint64_t timeout_ns = timeout, Depth size = normal_depth)
+        : stats(s), limit(timeout_ns), depth(size), output(std::move(deliver)), publish(std::move(record)),
           interrupt(std::move(wake)), worker(&Delivery::run, this) {}
     Delivery(const Delivery&) = delete;
     ~Delivery() {
@@ -151,7 +177,7 @@ public:
             for (size_t i = sound ? videos : 0; i < (sound ? slots : videos); ++i)
                 if (!pool[i].occupied) { slot = &pool[i]; return true; }
             return false;
-        }, row)) return nullptr;
+        }, row ? &row->backpressure : nullptr)) return nullptr;
         slot->occupied = true;
         slot->header = h;
         slot->token = 0;
@@ -168,18 +194,38 @@ public:
         }
         std::unique_lock lock(mutex);
         if (!wait(lock, [&] {
-            return audio(p) ? !audio_frames || audio_frames + p.header.frames <= audio_limit
-                            : !video_count;
-        }, token ? &p.row : nullptr)) {
+            return audio(p) ? !audio_frames || audio_frames + p.header.frames <= depth.audio_frames
+                            : video_count < depth.waiting_videos;
+        }, token ? &p.row.backpressure : nullptr)) {
             ++stats.discarded;
             return false;
         }
         if (!busy && !count) stats.since = now();
         if (audio(p)) audio_frames += p.header.frames;
         else ++video_count;
+        queued_bytes += p.header.size;
         queue[(front + count++) % slots] = &p;
         if (token) {
             p.row.queue_depth = count;
+            // Occupancy only rises here, so this observes every peak.
+            auto &m = meter(token);
+            m.video = std::max<uint64_t>(m.video, video_count);
+            m.audio = std::max<uint64_t>(m.audio, audio_frames);
+            m.bytes = std::max(m.bytes, queued_bytes);
+            if (p.row.backpressure) {
+                ++m.saturated;
+                m.saturated_ns += p.row.backpressure;
+            }
+            p.row.queued_video = video_count;
+            p.row.queued_audio = audio_frames;
+            p.row.queued_bytes = queued_bytes;
+            p.row.high_video = m.video;
+            p.row.high_audio = m.audio;
+            p.row.high_bytes = m.bytes;
+            p.row.saturated = m.saturated;
+            p.row.saturated_ns = m.saturated_ns;
+            p.row.drains = m.drains;
+            p.row.drain_ns = m.drain_ns;
             awaiting_header = &p;
         }
         cv.notify_all();
@@ -196,9 +242,17 @@ public:
         cv.notify_all();
     }
 
-    bool drain() {
+    // Control and format boundaries. A traced wait appears on the next media row.
+    bool drain(uint64_t token = 0) {
         std::unique_lock lock(mutex);
-        return wait(lock, [&] { return !count && !busy; }, nullptr);
+        uint64_t waited = 0;
+        const bool ok = wait(lock, [&] { return !count && !busy; }, token ? &waited : nullptr);
+        if (waited) {
+            auto &m = meter(token);
+            ++m.drains;
+            m.drain_ns += waited;
+        }
+        return ok;
     }
 };
 } // namespace fr::rx

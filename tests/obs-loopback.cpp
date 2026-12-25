@@ -45,6 +45,13 @@ const bool raise_qos=getenv("FR_QOS") && !std::strcmp(getenv("FR_QOS"),"1");
 const bool qos_stall=getenv("FR_QOS_STALL")!=nullptr;
 const bool restore_fail=getenv("FR_QOS_RESTORE_FAIL")!=nullptr;
 const bool apply_fail=getenv("FR_QOS_APPLY_FAIL")!=nullptr;
+// The three faults require a FR_TEST_FALLBACK=1 plugin build.
+const bool large=getenv("FR_LARGE_BUFFERS") && !std::strcmp(getenv("FR_LARGE_BUFFERS"),"1");
+const bool large_socket_fail=large && getenv("FR_LARGE_SOCKET_FAIL");
+const bool large_setup_fail=large && getenv("FR_LARGE_SETUP_FAIL");
+const bool large_stall=large && getenv("FR_LARGE_STALL");
+const bool large_fault=large_socket_fail || large_setup_fail || large_stall;
+int large_size=0;
 std::vector<fr::Header> sent;
 bool unread_supported{};
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
@@ -173,6 +180,9 @@ static bool enabled(obs_properties_t *p,const char *name) {
     auto *item=obs_properties_get(p,name);
     return item && obs_property_enabled(item);
 }
+static bool switches_off(obs_properties_t *p) {
+    return !enabled(p,"rx_switch") && !enabled(p,"rx_qos_switch") && !enabled(p,"rx_large_switch");
+}
 static bool click(obs_source_t *src) {
     auto *p=obs_source_properties(src);
     auto *button=obs_properties_get(p,"speed");
@@ -198,7 +208,7 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             bool paused=rate && std::string(obs_property_description(rate))=="Media statistics unavailable";
             auto *mode=obs_properties_get(props,"capture_mode");
             paused &= mode && std::string(obs_property_description(mode)).ends_with("Unavailable");
-            paused &= (!enabled(props,"rx_switch") && !enabled(props,"rx_qos_switch")); // AC-047. Speed test interlock.
+            paused &= switches_off(props); // AC-047. Speed test interlock.
             if(raise_qos) paused &= prop(props,"rx_qos").find("Waiting for media")!=std::string::npos;
             if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
@@ -377,6 +387,79 @@ static int switch_to_split(obs_source_t *src,int srv,int fd,bool packed,bool boo
     return fd;
 }
 
+// Toggle the socket buffer and FIFO together through the source button. A
+// failed trial must reach a fresh normal Split socket without another click.
+static int exercise_large(obs_source_t *src,int srv,int fd,bool packed) {
+    constexpr int wanted=8*1024*1024;
+    int probe=socket(AF_INET,SOCK_STREAM,0);
+    socklen_t length=sizeof large_size;
+    require(probe>=0 && !setsockopt(probe,SOL_SOCKET,SO_RCVBUF,&wanted,sizeof wanted) &&
+            !getsockopt(probe,SOL_SOCKET,SO_RCVBUF,&large_size,&length),
+            "this Mac rejects an 8 MiB SO_RCVBUF (see kern.ipc.maxsockbuf)");
+    close(probe);
+    expect_label(src,"rx_large","Normal");
+    auto toggle=[&] {
+        auto *p=obs_source_properties(src);
+        auto *button=obs_properties_get(p,"rx_large_switch");
+        require(prop(p,"rx_warning").find("gap")!=std::string::npos,"missing media gap notice");
+        require(enabled(p,"rx_large_switch") && obs_property_button_clicked(button,src),"toggle large buffers");
+        require(!obs_property_button_clicked(button,src),"stale large buffer request");
+        obs_properties_destroy(p);
+        expect_disconnect(fd,1500);
+    };
+    auto resume=[&](unsigned frames,const char *mode) {
+        fd=connect_client(srv);
+        require(fd>=0,"large buffer reconnect");
+        inject(fd,packed,frames,true);
+        expect_label(src,"status","Receiving");
+        expect_label(src,"rx_mode",mode);
+    };
+    auto active=[&] {
+        expect_label(src,"rx_large","Active");
+        auto *p=obs_source_properties(src);
+        const auto text=prop(p,"rx_large");
+        obs_properties_destroy(p);
+        constexpr std::string_view key="Actual receive buffer ";
+        const auto pos=text.find(key);
+        require(pos!=std::string::npos && std::atoi(text.c_str()+pos+key.size())>=large_size,
+                "effective receive buffer size");
+        std::printf("%s\n",text.c_str());
+    };
+    toggle();
+    if(large_stall) {
+        // The existing watchdog still falls back to Inline and clears the trial.
+        resume(1,"Active Split");
+        active();
+        expect_disconnect(fd,3000);
+        expect_label(src,"rx_mode","Split stopped");
+        resume(3,"Active Inline");
+        auto *p=obs_source_properties(src);
+        require(!obs_properties_get(p,"rx_large_switch"),"large buffers leaked to Inline");
+        obs_properties_destroy(p);
+        return fd;
+    }
+    if(large_setup_fail) {
+        fd=connect_client(srv);
+        require(fd>=0,"large buffer setup connection");
+        expect_disconnect(fd,2500);
+    }
+    if(large_fault) {
+        resume(3,"Active Split");
+        expect_label(src,"rx_large",large_socket_fail?"Simulated receive buffer failure":"Media buffer unavailable");
+        expect_label(src,"rx_large","reverted to normal");
+        return fd;
+    }
+    resume(3,"Active Split");
+    active();
+    toggle();
+    resume(3,"Active Split");
+    expect_label(src,"rx_large","Normal");
+    toggle();
+    resume(3,"Active Split");
+    active();
+    return fd;
+}
+
 // AC-051. Invalid address pairs must stay disconnected even with a visible,
 // active source. All actual connection attempts in this fixture are loopback.
 static void reject_bad_endpoints(int srv) {
@@ -391,7 +474,7 @@ static void reject_bad_endpoints(int srv) {
         obs_source_inc_active(src);
         expect_label(src,"status","Enter the two private IPv4 addresses");
         auto *props=obs_source_properties(src);
-        require((!enabled(props,"rx_switch") && !enabled(props,"rx_qos_switch")) && !enabled(props,"speed"),"invalid endpoint controls");
+        require(switches_off(props) && !enabled(props,"speed"),"invalid endpoint controls");
         obs_properties_destroy(props);
         pollfd waiting{srv,POLLIN,0};
         require(poll(&waiting,1,150)==0,"invalid endpoints connected to the loopback peer");
@@ -431,7 +514,7 @@ static void trace_click(obs_source_t *src,bool start) {
     expect_label(src,"rx_status",trace_fail?"Failed":start?"Recording":"Saved");
     if(start && !trace_fail) {
         auto *recording=obs_source_properties(src);
-        require((!enabled(recording,"rx_switch") && !enabled(recording,"rx_qos_switch")),"mode switch enabled during trace");
+        require(switches_off(recording),"mode switch enabled during trace");
         obs_properties_destroy(recording);
     }
 }
@@ -473,7 +556,10 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
             header.find("\tlost_before\t")!=std::string::npos && header.ends_with(
             "\tbody_cpu_ns\tbody_detail\tbody_max_cpu_ns\tbody_max_unread_before_bytes"
             "\tbody_max_unread_after_bytes\ttrace_session\treceiver_pid\treceiver_tid"
-            "\tbody_max_start_ns\tbody_max_end_ns\tqos_requested\tqos_state"),"trace schema");
+            "\tbody_max_start_ns\tbody_max_end_ns\tqos_requested\tqos_state"
+            "\tlarge_buffers\tqueued_video\tqueued_audio_frames\tqueued_bytes"
+            "\thigh_video\thigh_audio_frames\thigh_bytes"
+            "\tsaturated_packets\tsaturated_wait_ns\tdrain_waits\tdrain_wait_ns"),"trace schema");
     const auto names=columns(header);
     const auto column=[&](std::string_view name) {
         const auto pos=std::find(names.begin(),names.end(),name);
@@ -494,6 +580,11 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     const size_t max_start=column("body_max_start_ns"),max_end=column("body_max_end_ns");
     const size_t body_start=column("body_start_ns");
     const size_t requested=column("qos_requested"),state=column("qos_state");
+    const size_t large_col=column("large_buffers"),rcvbuf=column("rcvbuf_bytes");
+    const size_t first_buffer=column("queued_video"); // Ten adjacent columns.
+    const bool large_active=large && !large_fault;
+    size_t size_samples=0;
+    std::array<uint64_t,10> buffers{};
     uint64_t session_id=0, receiver_tid=0;
     timespec cpu_clock{};
     const bool cpu_supported=clock_gettime(CLOCK_THREAD_CPUTIME_ID,&cpu_clock)==0;
@@ -521,10 +612,23 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
         require(value(split_col)==split && value(delivered)==1,"trace receive mode or delivery");
         require(value(requested)==raise_qos &&
                 value(state)==(restore_fail?6:apply_fail?4:raise_qos?1:0),"unexpected QoS state");
+        require(value(large_col)==large_active,"unexpected large buffer state");
+        if(large_active && !fields[rcvbuf].empty()) {
+            require(value(rcvbuf)>=uint64_t(large_size),"traced receive buffer size");
+            ++size_samples;
+        }
         if(split) {
             value(queue_wait);
-            value(queue_depth);
+            const auto previous=buffers;
+            for(size_t i=0;i<buffers.size();++i)buffers[i]=value(first_buffer+i);
+            require(buffers[0]<=(large_active?18u:1u) && buffers[0]<=value(queue_depth) &&
+                    buffers[2]>=value(6),"split queue occupancy");
+            for(size_t i=0;i<3;++i)require(buffers[i]<=buffers[i+3],"occupancy above its high-water mark");
+            if(rows && stream==value(0))for(size_t i=3;i<buffers.size();++i)
+                require(buffers[i]>=previous[i],"cumulative buffer measurement decreased");
         } else {
+            for(size_t i=0;i<buffers.size();++i)
+                require(fields[first_buffer+i].empty(),"inline buffer measurements");
             require(fields[queue_wait].empty() && fields[queue_depth].empty(),"inline queue measurements");
         }
         obs_total+=value(obs_time);
@@ -594,6 +698,10 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
     require(line=="#end\t0" && input.peek()==EOF && next==sent.size() &&
             obs_total && (!reconnect || streams>1) && (!split || overlaps),
             "incomplete trace, OBS timings, overlap or reconnect");
+    require(!large_active || size_samples,"missing receive buffer samples");
+    if(split)std::printf("Split high-water: %llu video, %llu audio frames, %llu bytes\n",
+        static_cast<unsigned long long>(buffers[3]),static_cast<unsigned long long>(buffers[4]),
+        static_cast<unsigned long long>(buffers[5]));
     require(detailed_rows && detailed_rows<video_rows,"missing selected or unselected video rows");
     std::printf("Receiver trace: %zu packets, %zu streams, %zu overlapping reads\n",rows,streams,overlaps);
     std::printf("Video body probes: %zu/%zu selected, %zu unselected slow calls\n",
@@ -619,7 +727,7 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
     require(!enabled(props,"remote_apply") && enabled(props,"remote_edit"),"initial editor state");
     require(obs_property_button_clicked(obs_properties_get(props,"remote_edit"),src),"begin edit");
     require(!enabled(props,"speed") && !enabled(props,"remote_refresh"),"protect rate edits");
-    require((!enabled(props,"rx_switch") && !enabled(props,"rx_qos_switch")),"mode switch enabled during remote edit");
+    require(switches_off(props),"mode switch enabled during remote edit");
     auto *draft=obs_data_create();
     obs_data_set_string(draft,"local","127.0.0.1");
     obs_data_set_string(draft,"sender","127.0.0.1");
@@ -636,7 +744,7 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
         obs_property_button_clicked(obs_properties_get(props,"speed"),src);
         auto *pending=obs_source_properties(src);
         require(!enabled(pending,"speed") && !enabled(pending,"remote_apply"),"pending interlock");
-        require((!enabled(pending,"rx_switch") && !enabled(pending,"rx_qos_switch")),"mode switch enabled during a pending remote write");
+        require(switches_off(pending),"mode switch enabled during a pending remote write");
         obs_properties_destroy(pending);
     }
     obs_properties_destroy(props);
@@ -795,7 +903,11 @@ int main(int argc,char **argv) {
             "run elevated stall separately");
     require(!fallback || (split && !trace && !(fail_setup && fail_runtime)),
             "run one split failure fixture at a time with recording disabled");
-    alarm(speed?210:getenv("FR_ERRORS")?40:25);
+    require(!large || (split && !fallback && !qos_stall && !restore_fail && !apply_fail &&
+            large_socket_fail+large_setup_fail+large_stall<=1),
+            "large buffers need FR_SPLIT=1 and at most one fault");
+    require(!large_stall || (!trace && !control && !speed && !cancel),"run large buffer stall separately");
+    alarm((speed?210:getenv("FR_ERRORS")?40:25)+(large?15:0));
     if(control) {
         base_get_log_handler(&original_log,&log_context);
         base_set_log_handler(check_log,nullptr);
@@ -893,7 +1005,8 @@ int main(int argc,char **argv) {
         }
         obs_source_release(other);
     }
-    const bool arm_during_stream = trace && !cancel && !speed && !errors;
+    if(large)fd=exercise_large(src,srv,fd,packed);
+    const bool arm_during_stream =trace && !cancel && !speed && !errors;
     if(trace && !arm_during_stream) {
         inject(fd,packed,15,true);
         expect_label(src,"status","Receiving");
@@ -941,7 +1054,10 @@ int main(int argc,char **argv) {
     auto *speed_button=obs_properties_get(props,"speed");
     std::string msg=status?obs_property_description(status):"";
     bool controls=identity(src) && speed_button && obs_property_enabled(speed_button);
-    if(raise_qos && !qos_stall)
+    if(large && !large_stall)
+        require(prop(props,"rx_large").find(large_fault?"reverted to normal":"Active")!=std::string::npos,
+                "large buffer status on resumed media");
+    if(raise_qos && !qos_stall && !large_stall)
         require(prop(props,"rx_qos").find(restore_fail?"Restore failed":apply_fail?"Request rejected":
                 "User Initiated request confirmed")!=std::string::npos,"QoS status on resumed media");
     auto rates=prop(props,"media_stats");
@@ -962,10 +1078,11 @@ int main(int argc,char **argv) {
                        &hz,&mbps,&gaps)==3 && hz>0 && mbps>0 && gaps==(errors?2u:0u);
     // A setup failure occurs before the split connection receives any media.
     const unsigned qos_reconnects=!raise_qos?0u:apply_fail?1u:(restore_fail||qos_stall)?2u:3u;
-    const unsigned reconnects=qos_reconnects+(control ? 2u : speed||cancel||errors ? 1u : 0u)+(split ? 1u : 0u)+(fail_runtime ? 1u : 0u);
+    const unsigned large_reconnects=!large?0u:large_stall?2u:large_fault?1u:3u;
+    const unsigned reconnects=qos_reconnects+large_reconnects+(control ? 2u : speed||cancel||errors ? 1u : 0u)+(split ? 1u : 0u)+(fail_runtime ? 1u : 0u);
     controls &= diag.starts_with("Reconnects "+std::to_string(reconnects)+" ");
-    if(!control && !fallback && !qos_stall)controls &= diag.find(errors || restore_fail?"Connection lost":"Last error: none")!=std::string::npos;
-    controls &= rx_mode.find(split && !fallback && !qos_stall?"Active Split":"Active Inline")!=std::string::npos;
+    if(!control && !fallback && !qos_stall && !large_fault)controls &= diag.find(errors || restore_fail?"Connection lost":"Last error: none")!=std::string::npos;
+    controls &= rx_mode.find(split && !fallback && !qos_stall && !large_stall?"Active Split":"Active Inline")!=std::string::npos;
     controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
     controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
     if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;
@@ -984,7 +1101,7 @@ int main(int argc,char **argv) {
         obs_data_release(draft);
         // Even a stale Start button must not send a test request to the old IP.
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
-        controls &= (!enabled(editing,"rx_switch") && !enabled(editing,"rx_qos_switch"));
+        controls &= switches_off(editing);
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"rx_switch"),src);
         std::atomic_uint updates{0};
         auto count_updates=+[](void *opaque,calldata_t *) { ++*static_cast<std::atomic_uint *>(opaque); };

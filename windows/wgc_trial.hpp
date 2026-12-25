@@ -17,8 +17,19 @@ struct Options {
     bool profile{}, invalid{};
     Mode mode=Mode::interval8;
     Probe probe=Probe::off;
+    uint32_t sendBufferMib{}; // Zero leaves Windows send buffering automatic.
 };
 constexpr Options parse(std::wstring_view args) noexcept {
+    // The send buffer option is last and can follow any one profile trial.
+    constexpr std::wstring_view flag=L" --send-buffer-mib ";
+    if (const auto at=args.find(flag); at!=args.npos) {
+        const auto value=args.substr(at+flag.size());
+        const uint32_t mib=value==L"32" ? 32 : value==L"128" ? 128 : value==L"256" ? 256 : 0;
+        auto options=parse(args.substr(0,at));
+        if (!mib || !options.profile) return {false,true};
+        options.sendBufferMib=mib;
+        return options;
+    }
     if (args == L"--profile") return {true, false, Mode::interval8};
     if (args == L"--profile --wgc-default") return {true, false, Mode::normal};
     if (args == L"--profile --probe-none") return {true, false, Mode::interval8, Probe::none};

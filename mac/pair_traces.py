@@ -14,13 +14,21 @@ SLOW_NS = 16_670_000
 VIDEO_KINDS = (1, 4)  # wire enum: Video, Packed
 IDENT = ("stream", "ordinal", "media_end", "kind", "sequence", "timestamp", "body_bytes")
 WIN = ("header_ns", "body_ns", "rwin_ms")
+SNDBUF = ("sndbuf_requested_bytes", "sndbuf_effective_bytes", "sndbuf_state")
+WIN_OPTIONAL = SNDBUF + ("sndbuf_bytes", "inflight_before", "inflight_after", "video_repeat")
+LARGE_RCVBUF = 8 * 1024 * 1024  # requested by the Mac large buffer mode
+MAC_SOCKET = ("rcvbuf_bytes", "unread_bytes")  # sampled about once per second
+HIGH_WATER = ("high_video", "high_audio_frames", "high_bytes")
 MAC = ("read_gap_ns", "obs_ns", "lock_wait_ns", "lock_hold_ns", "grow_ns",
        "convert_ns", "post_obs_ns", "header_recv_ns", "body_recv_ns")
 MAC_DURATIONS = ("queue_wait_ns", "backpressure_ns", "body_max_ns",
-                 "body_sample_recv_ns", "body_sample_cpu_ns")
-MAC_COUNTS = ("queue_depth", "body_max_call", "body_max_offset_bytes", "body_max_request_bytes",
+                 "body_sample_recv_ns", "body_sample_cpu_ns", "saturated_wait_ns", "drain_wait_ns")
+MAC_COUNTS = ("queued_video", "queued_audio_frames", "queued_bytes",
+              # Cumulative for one recording and connection.
+              "high_video", "high_audio_frames", "high_bytes", "saturated_packets", "drain_waits",
+              "queue_depth", "body_max_call", "body_max_offset_bytes", "body_max_request_bytes",
               "body_sample_unread_before_bytes", "body_sample_unread_after_bytes")
-MAC_FLAGS = ("split", "delivered")
+MAC_FLAGS = ("split", "delivered", "large_buffers")
 QOS = ("qos_requested", "qos_state")
 MAC_OPTIONAL = MAC_DURATIONS + MAC_COUNTS + MAC_FLAGS + QOS + ("body_max_return_bytes", "body_sample_call")
 # These probes belong to body_max_call, independent of the legacy first-call sample.
@@ -68,7 +76,7 @@ def load(path, side, extra, optional=()):
                         any(v is not None and v < 0 for c, v in row.items()
                             if c != "body_max_return_bytes") or
                         (row.get("body_max_return_bytes") or 0) < -1 or
-                        any(row.get(c) not in (None, 0, 1) for c in MAC_FLAGS + ("body_detail",))):
+                        any(row.get(c) not in (None, 0, 1) for c in MAC_FLAGS + ("body_detail", "video_repeat"))):
                     raise ValueError("invalid media metadata")
             except ValueError:
                 prev = None
@@ -251,11 +259,64 @@ def qos_arm(row):
     return "unconfirmed"
 
 
+def send_arm(row):
+    requested, effective, state = (row[c] for c in SNDBUF)
+    if requested is None and effective is None and state is None:
+        return "legacy"
+    if state == 0 and requested == 0 and effective is None:
+        return "automatic"
+    if state == 1 and requested and effective is not None and effective >= requested:
+        return "applied"
+    return "fallback" if state == 2 else "unconfirmed"
+
+
+def receive_arm(row, readings):
+    """Classify large_buffers using all rcvbuf_bytes samples of this Mac stream."""
+    if row["large_buffers"] is None:
+        return "legacy"
+    if not row["large_buffers"]:
+        return "normal"
+    if row["split"] != 1 or not readings:
+        return "unconfirmed"
+    return "large" if min(readings) >= LARGE_RCVBUF else "clamped"
+
+
+def peak(values):
+    return max((v for v in values if v is not None), default=None)
+
+
+def distinct(values):
+    return sorted(set(values), key=lambda v: (v is not None, v or 0))  # None = unknown
+
+
+def observed(pairs, rcvbuf):
+    """Settings and occupancy evidence for one matched run."""
+    win, mac = zip(*pairs)
+    readings = rcvbuf[mac[0]["stream"]]
+    repeats = Counter(w["video_repeat"] for w in win if w["kind"] in VIDEO_KINDS)
+    unread = [m["unread_bytes"] for m in mac if m["unread_bytes"] is not None]
+    return {
+        "windows": {
+            "arms": sorted({send_arm(w) for w in win}),
+            **{c: distinct(w[c] for w in win) for c in SNDBUF + ("sndbuf_bytes",)},
+            "video_repeat": {"fresh": repeats[0], "repeated": repeats[1], "unknown": repeats[None]},
+            # Snapshots around writes. A proxy that can miss peaks, not send buffer occupancy.
+            "peak_inflight_proxy_bytes": peak(w[c] for w in win for c in ("inflight_before", "inflight_after"))},
+        "mac": {
+            "arms": sorted({receive_arm(m, readings) for m in mac}),
+            **{c: distinct(m[c] for m in mac) for c in ("split", "large_buffers") + QOS},
+            "rcvbuf_bytes": {"samples": len(readings), "min": min(readings, default=None),
+                             "max": max(readings, default=None)},
+            "unread_bytes": {"samples": len(unread), "max": peak(unread)},
+            # Running maxima since this recording and connection began. Never sum them.
+            "split_high_water": {c: peak(m[c] for m in mac) for c in HIGH_WATER}}}
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit("usage: pair_traces.py WINDOWS.tsv MAC.tsv")
-    win, win_keys, win_info, win_warn = load(sys.argv[1], "windows", WIN)
-    mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC, MAC_OPTIONAL + MAC_VIDEO)
+    win, win_keys, win_info, win_warn = load(sys.argv[1], "windows", WIN, WIN_OPTIONAL)
+    mac, mac_keys, mac_info, mac_warn = load(sys.argv[2], "mac", MAC, MAC_OPTIONAL + MAC_VIDEO + MAC_SOCKET)
     runs, rejected = pair(win, win_keys, mac, mac_keys)
     matched = [p for r in runs for p in r["pairs"]]
     # AC-067. Keep packet evidence, but never present a pooled Split
@@ -266,6 +327,26 @@ def main():
     comparable = len(by_qos) <= 1 and "unconfirmed" not in by_qos
     if not comparable:
         mac_warn.append("mixed or unconfirmed QoS; see by_qos, pooled comparisons suppressed")
+    # A failed large buffer session can revert to normal within one recording.
+    if len({m["large_buffers"] for _, m in matched}) > 1:
+        comparable = False
+        mac_warn.append("mixed large_buffers; pooled comparisons suppressed")
+    rcvbuf = defaultdict(list)
+    for m in mac:
+        if m["rcvbuf_bytes"] is not None:
+            rcvbuf[m["stream"]].append(m["rcvbuf_bytes"])
+    bad = {receive_arm(m, rcvbuf[m["stream"]]) for _, m in matched} & {"clamped", "unconfirmed"}
+    if bad:
+        comparable = False
+        mac_warn.append(f'{"/".join(sorted(bad))} large_buffers (8 MiB rcvbuf_bytes not verified); '
+                        "pooled comparisons suppressed")
+    if len({tuple(w[c] for c in SNDBUF) for w, _ in matched}) > 1:
+        comparable = False
+        win_warn.append("mixed sndbuf settings; pooled comparisons suppressed")
+    bad = {send_arm(w) for w, _ in matched} & {"fallback", "unconfirmed"}
+    if bad:
+        comparable = False
+        win_warn.append(f'{"/".join(sorted(bad))} sndbuf_state; pooled comparisons suppressed')
     slow, details, previous = [], [], {}
     for run in runs:
         for i, (w, m) in enumerate(run["pairs"]):
@@ -292,7 +373,8 @@ def main():
                               "mac_stream": r["pairs"][0][1]["stream"],
                               "win_first_ordinal": r["pairs"][0][0]["ordinal"],
                               "packets": len(r["pairs"]), "ordinal_offset": r["offsets"][0],
-                              "media_end_offset": r["offsets"][1]} for r in runs]},
+                              "media_end_offset": r["offsets"][1],
+                              "observed": observed(r["pairs"], rcvbuf)} for r in runs]},
         "slow_writes": {"all_usable_windows": slow_counts(win),
                         "matched": slow_counts([w for w, _ in matched])},
         "receiver": {"all_matched": stats([m for _, m in matched]), "slow_packets": stats(slow),

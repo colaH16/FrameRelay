@@ -11,6 +11,7 @@
 #include "startup.hpp"
 #include "profile_writer.hpp"
 #include "wgc_trial.hpp"
+#include "send_buffer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -45,6 +46,7 @@ constexpr int capture_id = 105;
 std::atomic<HWND> window;
 std::mutex status_lock;
 std::wstring current = L"Configure both endpoints to enable capture.";
+std::wstring buffer_state; // Empty unless --send-buffer-mib was given.
 std::jthread worker;
 HWND local_edit, peer_edit, mbps_edit, fps_edit, details, monitor_text, playback_text;
 HWND startup_check, capture_check;
@@ -58,6 +60,12 @@ std::wstring message()
 {
     std::lock_guard guard(status_lock);
     return current;
+}
+
+std::wstring buffer_message()
+{
+    std::lock_guard guard(status_lock);
+    return buffer_state;
 }
 
 // Parse complete ASCII decimal fields. Reject overflow before it can wrap,
@@ -285,8 +293,10 @@ void toggle_startup(HWND hwnd)
 void refresh(HWND hwnd, DWORD action)
 {
     const auto text = message();
-    SetWindowTextW(details, text.c_str());
-    const auto tip = std::wstring(title) + L" - " + text;
+    const auto buffer = buffer_message();
+    SetWindowTextW(details, (buffer.empty() ? text : buffer + L"\r\n" + text).c_str());
+    // The tip is truncated. During a trial, its state replaces the version.
+    const auto tip = (buffer.empty() ? std::wstring(title) : L"FrameRelay - " + buffer) + L" - " + text;
     wcsncpy_s(icon.szTip, tip.c_str(), _TRUNCATE);
     if (!Shell_NotifyIconW(action, &icon) && action == NIM_ADD)
         settings(hwnd);
@@ -433,6 +443,8 @@ void menu(HWND hwnd)
     HMENU popup = CreatePopupMenu();
     AppendMenuW(popup, MF_DISABLED | MF_STRING, 0, title);
     AppendMenuW(popup, MF_DISABLED | MF_STRING, 0, message().c_str());
+    if (const auto buffer = buffer_message(); !buffer.empty())
+        AppendMenuW(popup, MF_DISABLED | MF_STRING, 0, buffer.c_str());
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(popup, MF_STRING, edit_id, L"Settings and status...");
     AppendMenuW(popup, MF_STRING, quit_id, L"Exit");
@@ -551,6 +563,16 @@ void status(std::string text)
     {
         std::lock_guard guard(status_lock);
         current.assign(text.begin(), text.end());
+    }
+    if (HWND hwnd = window.load())
+        PostMessageW(hwnd, update_status, 0, 0);
+}
+
+void send_buffer_status(std::string text)
+{
+    {
+        std::lock_guard guard(status_lock);
+        buffer_state.assign(text.begin(), text.end());
     }
     if (HWND hwnd = window.load())
         PostMessageW(hwnd, update_status, 0, 0);
@@ -940,7 +962,13 @@ bool startup_self_test()
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
-    if (options.invalid) return ERROR_INVALID_PARAMETER;
+    if (options.invalid) {
+        if (std::wcsstr(args, L"--send-buffer"))
+            MessageBoxW(nullptr, L"Invalid send buffer option. Nothing was started.\r\n\r\n"
+                                 L"Use --profile [one trial option] --send-buffer-mib 32, 128 or 256, "
+                                 L"with the send buffer option last.", title, MB_ICONERROR);
+        return ERROR_INVALID_PARAMETER;
+    }
     fr::trial::requested = options.mode;
     fr::trial::probe = options.probe;
     if (std::wcscmp(args, L"--self-test") == 0) {
@@ -1025,6 +1053,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     icon.uCallbackMessage = tray_event;
     icon.hIcon = wc.hIconSm;
+    fr::send_buffer::trial.request(options.sendBufferMib);
+    if (options.sendBufferMib) send_buffer_status(fr::send_buffer::trial.text());
     refresh(hwnd, NIM_ADD);
 
     if (options.profile) fr::perf::start_writer();
