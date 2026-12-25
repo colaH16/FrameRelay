@@ -3,8 +3,11 @@
 #include "timeline.hpp"
 #include "wgc_trial.hpp"
 #include "tcp_profile.hpp"
+#include "readback_retry.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -25,7 +28,51 @@ struct Duration {
     void add(uint64_t ns) noexcept { merge({1,ns,ns}); }
 };
 
+// AC-074. seen means at least one live WGC tick reached the retry decision.
+// Without it, or with the option inactive, the counts are unknown, not zero.
+struct RetryStats {
+    bool seen{}, enabled{};
+    uint64_t no_prior{}, prior_busy{}, success{}, busy{}, deadline{}, errors{};
+    Duration time;
+    void observe(bool on) noexcept { seen=true; enabled=on; }
+    void note(readback::Outcome outcome) noexcept {
+        using readback::Outcome;
+        switch (outcome) {
+        case Outcome::no_prior: ++no_prior; return;
+        case Outcome::deadline: ++deadline; break;
+        case Outcome::success: ++success; break;
+        case Outcome::busy: ++busy; break;
+        case Outcome::error: ++errors; break;
+        default: return;
+        }
+        ++prior_busy;
+    }
+    void merge(const RetryStats& o) noexcept {
+        if (!o.seen) return;
+        seen=true; enabled=enabled || o.enabled;
+        no_prior+=o.no_prior; prior_busy+=o.prior_busy; success+=o.success;
+        busy+=o.busy; deadline+=o.deadline; errors+=o.errors;
+        time.merge(o.time);
+    }
+};
+
+// AC-074. Tick ids of retried frames that were sent, oldest first. An id equals
+// the video packet sequence within the stream. Later ones are only counted.
+struct RetrySent {
+    std::array<uint64_t,8> ticks{};
+    uint64_t count{};
+    void add(uint64_t tick) noexcept {
+        if (count<ticks.size()) ticks[static_cast<std::size_t>(count)]=tick;
+        ++count;
+    }
+    std::size_t used() const noexcept {
+        return static_cast<std::size_t>((std::min)(count,uint64_t{ticks.size()}));
+    }
+    uint64_t omitted() const noexcept { return count-used(); }
+};
+
 struct Bucket {
+    RetryStats retry;
     MediaWrites audio_tcp,video_tcp;
     trial::Config config{};
     trial::Counts callback_intervals{};
@@ -100,6 +147,7 @@ struct Bucket {
         emit("gpu_readback",&Bucket::gpu_readback);
     }
     void merge(const Bucket& b) noexcept {
+        retry.merge(b.retry);
         audio_tcp.merge(b.audio_tcp);
         video_tcp.merge(b.video_tcp);
         if (b.config.status!=trial::Status::absent) config=b.config;
@@ -140,6 +188,7 @@ struct Row {
     Bucket data{};
     Gap gap{};
     uint64_t dropped_rows{}, repeat_pending{}, repeat_idle{}, synthetic{};
+    RetrySent retry_sent{};
 };
 static_assert(std::is_trivially_copyable_v<Row>);
 
@@ -196,6 +245,8 @@ public:
                 else ++row.repeat_idle;
             }
             row.video_bytes+=bytes;
+            // AC-074. bytes is set only after the source check and full send.
+            if (mode==Mode::WGC && b.retry.success) row.retry_sent.add(tick);
         }
         row.data.merge(b);
     }
@@ -221,6 +272,10 @@ inline std::string csv_header() {
     s+=",synthetic_sent";
     for (const auto prefix: {",tcp_audio_",",tcp_video_"})
         MediaWrites{}.fields([&](const char* name,auto,bool) { s+=prefix; s+=name; });
+    s+=",readback_retry_enabled,readback_no_prior,readback_prior_busy,readback_retry_success"
+       ",readback_retry_busy,readback_retry_deadline,readback_retry_error"
+       ",readback_retry_n,readback_retry_mean_ns,readback_retry_max_ns"
+       ",readback_retry_sent_ticks,readback_retry_sent_omitted";
     return s+'\n';
 }
 inline std::string csv_row(const Row& r) {
@@ -288,6 +343,23 @@ inline std::string csv_row(const Row& r) {
     };
     b.audio_tcp.fields(field);
     b.video_tcp.fields(field);
+    const auto& retry=b.retry;
+    if (retry.seen) value(retry.enabled); else s+=',';
+    if (retry.seen && retry.enabled) {
+        value(retry.no_prior); value(retry.prior_busy); value(retry.success);
+        value(retry.busy); value(retry.deadline); value(retry.errors);
+        value(retry.time.count);
+        if (retry.time.count) {
+            value(retry.time.total/retry.time.count);
+            value(retry.time.peak);
+        } else s+=",,";
+        s+=',';
+        for (std::size_t i=0;i<r.retry_sent.used();++i) {
+            if (i) s+='|';
+            s+=std::to_string(r.retry_sent.ticks[i]);
+        }
+        value(r.retry_sent.omitted());
+    } else s.append(11,',');
     return s+'\n';
 }
 } // namespace fr::perf

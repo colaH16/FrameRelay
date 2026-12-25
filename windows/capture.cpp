@@ -439,6 +439,7 @@ struct Capture::Impl {
     std::array<ComPtr<ID3D11Buffer>, kRingSize> staging;
     std::size_t oldest = 0;
     std::size_t pending = 0;
+    fr::readback::Pass pass;
     bool ready = false;
     bool probePacked=false, probeSeen=false;
     bool submittedAny = false;
@@ -1107,12 +1108,14 @@ struct Capture::Impl {
         }
     }
 
-    // Delivers the newest finished slot and drops anything older.
-    bool collect(std::vector<uint8_t>& out)
+    // Delivers the newest finished slot among the oldest count and drops
+    // anything older.
+    bool collect(std::vector<uint8_t>& out, std::size_t count)
     {
         auto* stats = fr::perf::active;
-        for (std::size_t i = pending; i-- > 0;) {
-            ID3D11Buffer* buffer = staging[(oldest + i) % kRingSize].Get();
+        return fr::readback::collect_newest(oldest, pending, count, kRingSize,
+            [&](std::size_t slot, std::size_t older) {
+            ID3D11Buffer* buffer = staging[slot].Get();
             D3D11_MAPPED_SUBRESOURCE mapped{};
             const auto mapStart = stats ? fr::perf::clock_ns() : 0;
             const HRESULT hr =
@@ -1120,7 +1123,7 @@ struct Capture::Impl {
             if (stats) stats->map.add(fr::perf::clock_ns() - mapStart);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                 if (stats) ++stats->map_busy;
-                continue;
+                return false;
             }
             check_gpu(hr, "Mapping a readback buffer failed");
             const MappedBuffer guard(context.Get(), buffer);
@@ -1129,19 +1132,30 @@ struct Capture::Impl {
             std::memcpy(out.data(), mapped.pData, bytes);
             if (stats) {
                 stats->memcpy_time.add(fr::perf::clock_ns() - copyStart);
-                stats->collected_id=slotIds[(oldest+i)%kRingSize];
+                stats->collected_id=slotIds[slot];
                 ++stats->collected;
-                stats->discarded += i; // Older staging slots superseded by this one.
+                stats->discarded += older; // Older staging slots superseded by this one.
             }
-            oldest = (oldest + i + 1) % kRingSize;
-            pending -= i + 1;
             return true;
-        }
-        return false;
+        });
+    }
+
+    // AC-073. No wait, acquisition, submission or flush. The slot submitted by
+    // the preceding next() is never touched.
+    bool retry_readback(std::vector<uint8_t>& out)
+    {
+        const auto count=pass.take();
+        if (!window || fr::trial::probe!=fr::trial::Probe::off || out.empty() || !count)
+            return false;
+        if (!collect(out,count)) return false;
+        // The normal pass counted this tick as waiting. It now has a frame.
+        if (auto* stats=fr::perf::active; stats && stats->gpu_wait_ticks) --stats->gpu_wait_ticks;
+        return true;
     }
 
     bool next(std::vector<uint8_t>& out)
     {
+        pass.begin();
         // AC-041. Never enter desktop duplication or the copy/pack/readback
         // path in a probe, even when diagnostics are unavailable.
         if (fr::trial::probe!=fr::trial::Probe::off) {
@@ -1163,6 +1177,7 @@ struct Capture::Impl {
             gpu.poll(device.Get(), context.Get(), *stats);
             if (pending == kRingSize) ++stats->ring_full;
         }
+        bool submitted=false;
         if (window) {
             // WGC does not coalesce: a full pool stalls on stale frames, so
             // always drain and keep the newest image until the ring has room.
@@ -1171,14 +1186,17 @@ struct Capture::Impl {
                 dirty = true;
             if (dirty && pending < kRingSize) {
                 submit();
+                submitted = true;
                 dirty = false;
             }
         } else if (pending < kRingSize && acquire_source()) {
             // With the ring full, leave the desktop frame queued; DXGI coalesces
             // updates, so a later call still gets the latest image.
             submit();
+            submitted = true;
         }
-        const bool fresh=collect(out);
+        const bool fresh=collect(out,pending);
+        pass.finish(fresh,pending,submitted);
         if (auto* stats=fr::perf::active) {
             if (!fresh && pending) ++stats->gpu_wait_ticks;
             if (dirty) ++stats->submit_wait_ticks;
@@ -1207,6 +1225,8 @@ uint32_t Capture::height() const { return impl_->height; }
 bool Capture::hdr() const { return impl_->hdr; }
 void Capture::set_packed420(bool enabled) { impl_->set_packed420(enabled); }
 bool Capture::next(std::vector<uint8_t>& out) { return impl_->next(out); }
+const fr::readback::Pass& Capture::readback_pass() const noexcept { return impl_->pass; }
+bool Capture::retry_readback(std::vector<uint8_t>& out) { return impl_->retry_readback(out); }
 bool Capture::source_current() const { return impl_->source_current(); }
 
 void check_shader()

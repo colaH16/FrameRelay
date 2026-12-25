@@ -1,5 +1,6 @@
 #pragma once
 
+#include "readback_retry.hpp"
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -53,6 +54,12 @@ public:
     // out with the newest finished frame, or returns false leaving out untouched.
     // The first call allocates the duplication and per-frame GPU resources.
     bool next(std::vector<uint8_t>& out);
+
+    // AC-073. Window capture only. After a next() without a finished frame,
+    // checks the slots submitted by earlier calls once more, newest first and
+    // without waiting. Works once per next(). Same result and errors as next().
+    const fr::readback::Pass& readback_pass() const noexcept;
+    bool retry_readback(std::vector<uint8_t>& out);
 
     // Cheap-ish periodic check that the source still matches this instance:
     // primary display identity, size, rotation and color space for the desktop;

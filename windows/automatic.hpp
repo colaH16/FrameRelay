@@ -2,6 +2,7 @@
 
 #include "capture_error.hpp"
 #include "geometry.hpp"
+#include "readback_retry.hpp"
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -38,6 +39,35 @@ struct Video {
         driver.reset();
         image.clear();
         started=0;
+    }
+
+    // Drops every captured pixel and holds this app target for the retry pause.
+    void block(const char* stage,const std::exception& error,Target wanted,uint64_t ns) {
+        discard();
+        failure=stage;
+        if (const auto* capture=dynamic_cast<const CaptureError*>(&error))
+            failure+=" - "+capture->diagnostic();
+        reason=failure;
+        retry.pause(wanted,ns);
+    }
+
+    // AC-073. Call at most once after poll() returned Picture, then recheck
+    // matches(). Only an app source with an image to repeat can qualify.
+    // On error the caller must treat the tick as Blocked.
+    template<class Clock>
+    fr::readback::Outcome retry_readback(uint64_t due,uint64_t ns,Clock read_clock) {
+        using fr::readback::Outcome;
+        if (!opened || !driver || image.empty()) return Outcome::unavailable;
+        const auto& pass=driver->readback_pass();
+        if (!pass.missed()) return Outcome::fresh;
+        if (!pass.prior()) return Outcome::no_prior;
+        if (!fr::readback::has_slack(read_clock(),due)) return Outcome::deadline;
+        try {
+            return driver->retry_readback(image) ? Outcome::success : Outcome::busy;
+        } catch (const std::exception& error) {
+            block("frame",error,opened,ns);
+            return Outcome::error;
+        }
     }
 
     // select() returns false if even the current scene cannot safely be sent.
@@ -106,16 +136,12 @@ struct Video {
                 throw std::runtime_error("Waiting for the first frame.");
             }
         } catch (const std::exception& error) {
-            discard();
             if (!wanted) {
+                discard();
                 reason.clear();
                 throw;
             }
-            failure=stage;
-            if (const auto* capture=dynamic_cast<const CaptureError*>(&error))
-                failure+=" - "+capture->diagnostic();
-            reason=failure;
-            retry.pause(wanted,ns);
+            block(stage,error,wanted,ns);
             return Result::Blocked;
         }
         // AC-028. clear() on an empty string does not allocate.

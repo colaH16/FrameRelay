@@ -487,13 +487,31 @@ bool capture_loop(Session& session) {
             finish(Phase::control,checkStart,sample.control);
         }
         const auto poll_start=recorder ? now() : 0;
-        const auto result=video.poll(selector,select_source,t,check_mode);
+        auto result=video.poll(selector,select_source,t,check_mode);
         finish(Phase::video,poll_start,sample.video_poll);
         auto source_mode=perf::Mode::Waiting;
         uint64_t sent_bytes=0;
         if (result==automatic::Result::Reconfigure) return true;
         drain_audio();
-        const auto verifyStart=recorder ? now() : 0;
+        auto verifyStart=recorder ? now() : 0;
+        // AC-073. One more look at older GPU work, after audio and before the
+        // final source check. Recording only observes the outcome.
+        if (result==automatic::Result::Picture && video.opened && !synthetic) {
+            const bool retrying=fr::readback::active(fr::readback::requested,fps);
+            if (recorder) sample.retry.observe(retrying);
+            if (retrying) {
+                const auto outcome=video.retry_readback(
+                    origin+(tick+1)*1'000'000'000/fps,t,[]{ return now(); });
+                if (recorder) {
+                    sample.retry.note(outcome);
+                    if (fr::readback::attempted(outcome)) {
+                        finish(Phase::video,verifyStart,sample.retry.time);
+                        verifyStart=now();
+                    }
+                }
+                if (outcome==fr::readback::Outcome::error) result=automatic::Result::Blocked;
+            }
+        }
         if (result==automatic::Result::Blocked) {
             source_mode=perf::Mode::Blocked;
             session.capture_state(fr::Retrying);

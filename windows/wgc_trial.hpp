@@ -18,8 +18,30 @@ struct Options {
     Mode mode=Mode::interval8;
     Probe probe=Probe::off;
     uint32_t sendBufferMib{}; // Zero leaves Windows send buffering automatic.
+    bool retryReadback{};
 };
 constexpr Options parse(std::wstring_view args) noexcept {
+    // AC-073. Valid alone, or once at either end of a live profile command.
+    // The send buffer split below also allows it directly before that option.
+    constexpr std::wstring_view retry=L"--retry-readback";
+    // Reject duplicates before recursing, so input length never sets the depth.
+    if (const auto at=args.find(retry);
+        at!=args.npos && args.find(retry,at+retry.size())!=args.npos)
+        return {false,true};
+    if (args==retry) {
+        Options options;
+        options.retryReadback=true;
+        return options;
+    }
+    const bool first=args.starts_with(L"--retry-readback ");
+    if (first || args.ends_with(L" --retry-readback")) {
+        auto options=parse(first ? args.substr(retry.size()+1)
+                                 : args.substr(0,args.size()-retry.size()-1));
+        if (!options.profile || options.retryReadback || options.probe!=Probe::off)
+            return {false,true};
+        options.retryReadback=true;
+        return options;
+    }
     // The send buffer option is last and can follow any one profile trial.
     constexpr std::wstring_view flag=L" --send-buffer-mib ";
     if (const auto at=args.find(flag); at!=args.npos) {

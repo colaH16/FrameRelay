@@ -202,8 +202,8 @@ test-only build by adding `FR_TEST_FALLBACK=1` and either
 ### Compare larger buffers (experimental, build 24)
 
 Larger buffers are off by default on both ends. The Windows and Mac options
-are independent and are never saved. Keep build 24 on both ends for every run,
-including the automatic baseline.
+are independent and are never saved. Use Windows build 24 or later and Mac build
+24, and keep the same builds for every run, including the automatic baseline.
 
 **Windows send buffer.** Exit the running sender, then launch one of these
 from PowerShell.
@@ -215,8 +215,9 @@ from PowerShell.
 | `./FrameRelay.exe --profile --send-buffer-mib 128` | Request 128 MiB |
 | `./FrameRelay.exe --profile --send-buffer-mib 256` | Request 256 MiB |
 
-Only these sizes are accepted. The option requires `--profile` and must come
-last, after at most one WGC or probe option. Use the same such option in the
+Only these sizes are accepted. The option requires `--profile` and follows
+any WGC or probe option. Only `--retry-readback` can follow the size.
+Use the same WGC or probe option in the
 baseline. The sender window shows the requested and effective size once a Mac
 connects. If Windows rejects the size or reports a smaller one, the sender
 closes that connection and uses automatic buffering until it exits. The Mac
@@ -285,6 +286,63 @@ A larger queue can hide a slow stage and add delay without raising sustained
 throughput. Pending Mac packets are discarded on disconnect. Stop if memory
 pressure, audio sync or recording continuity gets worse. To undo everything,
 restore normal buffers on the Mac and relaunch Windows without options.
+
+### Retry a late readback (experimental, Windows build 25)
+
+`--retry-readback` is off by default, never saved and works with or without
+profiling. The Mac plugin is unchanged. Exit the running sender, then compare
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback
+```
+
+Use the switch alone for a run without a CSV. With `--profile`, put it first,
+last or directly before `--send-buffer-mib`. Probes reject it. It acts only on
+live app capture (WGC) with a target of exactly 60 FPS and never affects
+desktop capture or the first frame.
+
+If a tick would repeat the previous image while GPU work from an earlier tick is
+unfinished, the sender checks those older slots once more after the usual audio
+service, newest first. It skips the slot submitted in the same tick. It adds no
+wait, capture, GPU submission or flush. The check is skipped with less than 10 ms
+left before the next scheduled tick. The source is verified again before
+sending, and an error pauses and retries app capture as usual.
+
+The summary CSV gains twelve columns at the end. `readback_retry_enabled` is 1 when
+active, 0 when off or not at 60 FPS, and blank if the row has no live WGC tick
+that reached this decision. The rest are blank unless it is 1. A zero is a
+measured count.
+
+- `readback_no_prior` counts ticks without a new frame and without older work.
+- `readback_prior_busy` counts ticks whose normal pass found only unfinished
+  older work. It equals `readback_retry_success` + `readback_retry_busy` +
+  `readback_retry_deadline` + `readback_retry_error`.
+- `readback_retry_n`, `_mean_ns` and `_max_ns` time the attempts, including the
+  image copy. Skipped checks are not timed. `map_*` and `memcpy_*` include the
+  same work, so do not add them. `map_busy` can count a slot twice in one tick.
+- `readback_retry_sent_ticks` lists up to eight video sequence numbers per
+  row separated by `|`. Each identifies a retry that passed the final source
+  check and was sent. `readback_retry_sent_omitted` counts additional ones.
+  Match by stream and sequence to check the following tick in the packet
+  trace. Report gaps, missing samples and omitted entries separately.
+
+In a WGC row with the option active, `repeat_sent` equals `readback_no_prior` +
+`readback_retry_busy` + `readback_retry_deadline`. `fresh_sent` includes
+`readback_retry_success`, so subtract it for frames found by the normal pass.
+`ticks` is `fresh_sent` + `repeat_sent`. A success also updates `collected`,
+`discarded`, `last_collected_id` and the packet trace (`video_repeat` 0), and is
+not counted in `gpu_wait_ticks`. Errors appear in blocked rows. A tick
+whose source changed after the check appears in a waiting row and was not sent.
+`missed_ticks` are skipped slots with no retry decision. Never add them to these
+counts.
+
+**Limits.** A success means only that older work finished by the second check. The
+frame might otherwise have arrived one tick later, so compare `fresh_sent`,
+`repeat_sent` and `missed_ticks` over whole runs, not successes alone. With no
+audio to send, little time passes between the checks. The 10 ms guard limits when
+a check starts, not how long the copy and video write take, so a retry can still
+contribute to a missed tick.
 
 ### Mac receiver diagnostics (plugin build 18 and later)
 
@@ -455,8 +513,8 @@ These samples cannot identify a specific receiver function or account for
 activity between writes. A failed final packet may have no completed row.
 See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
 
-Use the exact options and order above. In build 24, only the send buffer option
-can follow one of these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
+Use the exact options and order above. Only the send buffer option (build 24)
+and `--retry-readback` (build 25, not with probes) can be added to these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses
