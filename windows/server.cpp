@@ -30,6 +30,7 @@
 #include "profile.hpp"
 #include "profile_writer.hpp"
 #include "packet_trace.hpp"
+#include "frame_trace.hpp"
 #include "send_buffer.hpp"
 #include <atomic>
 #include <optional>
@@ -138,7 +139,8 @@ struct TcpSampler {
     }
 };
 void send_packet(SOCKET s, const fr::Header& h, const void* ptr,
-                 TcpSampler& sampler,fr::perf::MediaWrites* metrics,int videoRepeat=-1) {
+                 TcpSampler& sampler,fr::perf::MediaWrites* metrics,int videoRepeat=-1,
+                 fr::perf::Cell* accepted=nullptr) {
     if (!metrics) {
         if (!fr::write_media(h,ptr,[s](const void* p,int n){ send_all(s,p,n); }))
             throw std::runtime_error("Unsupported media packet.");
@@ -148,6 +150,12 @@ void send_packet(SOCKET s, const fr::Header& h, const void* ptr,
     const auto before=sampler.sample(s);
     const auto first=now();
     fr::perf::WritePart header{},body{};
+    // AC-076. Also reports the bytes of a write that ends in an exception.
+    struct Accepted {
+        const fr::perf::WritePart &header,&body;
+        fr::perf::Cell* out;
+        ~Accepted() { if (out) *out=fr::perf::cell(header.bytes+body.bytes); }
+    } const report{header,body,accepted};
     bool isHeader=true;
     if (!fr::write_media(h,ptr,[&](const void* p,int n) {
             auto& part=isHeader ? header : body;
@@ -384,7 +392,7 @@ bool capture_loop(Session& session) {
     static std::atomic<uint64_t> streams{0};
     std::optional<perf::Recorder> recorder;
     perf::Bucket sample{};
-    if (perf::enabled() || perf::tracing_packets()) {
+    if (perf::enabled() || perf::tracing_packets() || perf::tracing_frames()) {
         sampler.cursor.stream=++streams;
         if (perf::tracing_packets()) {
             int bytes=0, len=sizeof(bytes);
@@ -445,10 +453,25 @@ bool capture_loop(Session& session) {
         if (recorder) sample.audio.add(now()-begin);
     };
     uint64_t sentId=0;
+    // AC-076. Completes a trace row on every exit from a tick.
+    using perf::FrameMode;
+    using perf::FrameOutcome;
+    using perf::FrameStage;
+    perf::FrameTimes timesBefore{};
+    auto trace_mode=[&] {
+        if (synthetic) return probe==fr::trial::Probe::wgc ? FrameMode::probe_wgc : FrameMode::probe_none;
+        return video.opened ? FrameMode::wgc : FrameMode::dxgi;
+    };
+    auto close_trace=[&](perf::FrameTick& row) noexcept {
+        if (row.mode==perf::absent) row.mode=perf::cell(trace_mode());
+        row.times=perf::FrameTimes::of(sample).since(timesBefore);
+    };
     while (!stop.stop_requested()) {
+        if (recorder && perf::tracing_frames()) timesBefore=perf::FrameTimes::of(sample);
         const auto controlStart=recorder ? now() : 0;
         if (session.poll()) return true;
-        if (recorder && !perf::enabled() && !perf::tracing_packets()) recorder.reset();
+        if (recorder && !perf::enabled() && !perf::tracing_packets() && !perf::tracing_frames())
+            recorder.reset();
         finish(Phase::control,controlStart,sample.control);
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
         uint64_t t=now();
@@ -460,6 +483,13 @@ bool capture_loop(Session& session) {
         }
         std::optional<perf::Bind> binding;
         if (recorder) binding.emplace(&sample);
+        std::optional<perf::FrameScope<decltype(close_trace)>> trace;
+        if (recorder && perf::tracing_frames()) {
+            trace.emplace(perf::enqueue_frame,close_trace);
+            trace->row.start(sampler.cursor.stream,fps,tick,deadline);
+        }
+        auto enter=[&](FrameStage stage) { if (trace) trace->row.enter(stage); };
+        auto conclude=[&](FrameOutcome outcome) { if (trace) trace->row.end(outcome); };
         if (t<deadline) {
             HANDLE arrival=video.driver && video.opened && fr::capture::can_prepare(t,deadline)
                 ? video.driver->arrival_event() : nullptr;
@@ -477,21 +507,32 @@ bool capture_loop(Session& session) {
         if (recorder) sample.late.add(t>deadline ? t-deadline : 0);
         tick=(std::max)(tick, (t-origin)/1'000'000'000*fps+
                                    (t-origin)%1'000'000'000*fps/1'000'000'000);
+        if (trace) trace->row.begin(tick,origin+tick*1'000'000'000/fps,t);
         const auto gap=recorder ? timeline.start(tick,t) : perf::Gap{};
         const bool check_mode=t-last_check>=1'000'000'000;
         if (check_mode) {
             const auto checkStart=recorder ? now() : 0;
             check_route(local,peer);
             last_check=t;
-            if (!same_display(w,h)) return true;
+            if (!same_display(w,h)) {
+                conclude(FrameOutcome::reset);
+                return true;
+            }
             finish(Phase::control,checkStart,sample.control);
         }
         const auto poll_start=recorder ? now() : 0;
+        enter(FrameStage::capture);
         auto result=video.poll(selector,select_source,t,check_mode);
         finish(Phase::video,poll_start,sample.video_poll);
+        if (trace) trace->row.mode=perf::cell(
+            result==automatic::Result::Pending && !video.driver ? FrameMode::none : trace_mode());
         auto source_mode=perf::Mode::Waiting;
         uint64_t sent_bytes=0;
-        if (result==automatic::Result::Reconfigure) return true;
+        if (result==automatic::Result::Reconfigure) {
+            conclude(FrameOutcome::reconfigure);
+            return true;
+        }
+        enter(FrameStage::audio);
         drain_audio();
         auto verifyStart=recorder ? now() : 0;
         // AC-073. One more look at older GPU work, after audio and before the
@@ -499,7 +540,9 @@ bool capture_loop(Session& session) {
         if (result==automatic::Result::Picture && video.opened && !synthetic) {
             const bool retrying=fr::readback::active(fr::readback::requested,fps);
             if (recorder) sample.retry.observe(retrying);
+            if (trace) trace->row.retry_active=retrying;
             if (retrying) {
+                enter(FrameStage::retry);
                 const auto outcome=video.retry_readback(
                     origin+(tick+1)*1'000'000'000/fps,t,[]{ return now(); });
                 if (recorder) {
@@ -509,11 +552,17 @@ bool capture_loop(Session& session) {
                         verifyStart=now();
                     }
                 }
-                if (outcome==fr::readback::Outcome::error) result=automatic::Result::Blocked;
+                if (trace) trace->row.retry_result=perf::retry_cell(outcome);
+                if (outcome==fr::readback::Outcome::error) {
+                    result=automatic::Result::Blocked;
+                    if (trace) trace->row.invalidated=2;
+                }
             }
         }
+        enter(result==automatic::Result::Picture ? FrameStage::source_check : FrameStage::report);
         if (result==automatic::Result::Blocked) {
             source_mode=perf::Mode::Blocked;
+            conclude(FrameOutcome::blocked);
             session.capture_state(fr::Retrying);
             if (t>=notice_at) {
                 const auto reason=video.notice();
@@ -527,10 +576,21 @@ bool capture_loop(Session& session) {
             // Event-driven capture repeats static images only within one source.
             finish(Phase::control,verifyStart,sample.control);
             const auto send_start=recorder ? now() : 0;
+            enter(FrameStage::video_write);
+            const auto ordinal=sampler.cursor.ordinal;
             send_packet(s,{fr::signature,kind,uint32_t(video.image.size()),w,h,1,
                         origin+tick*1'000'000'000/fps,tick,fps,media_profile()}, video.image.data(),
                         sampler,recorder ? &sample.video_tcp : nullptr,
-                        synthetic ? -1 : sample.collected ? 0 : 1); // Same rule as Recorder.
+                        synthetic ? -1 : sample.collected ? 0 : 1, // Same rule as Recorder.
+                        trace ? &trace->row.video_bytes : nullptr);
+            if (trace) {
+                // The ordinal is known only if this packet entered the packet trace.
+                trace->row.sent(synthetic ? FrameOutcome::synthetic :
+                                sample.collected ? FrameOutcome::fresh : FrameOutcome::repeat,
+                                sampler.cursor.ordinal!=ordinal ? perf::cell(sampler.cursor.ordinal)
+                                                                : perf::unavailable);
+                enter(FrameStage::report);
+            }
             if (recorder) {
                 finish(Phase::video_send,send_start,sample.send);
                 if (sample.collected) sentId=sample.collected_id;
@@ -550,6 +610,9 @@ bool capture_loop(Session& session) {
             announce(std::string(label)+mode+" / "+sound);
             finish(Phase::control,statusStart,sample.control);
         } else {
+            conclude(FrameOutcome::waiting);
+            if (trace && result==automatic::Result::Picture) trace->row.invalidated=1;
+            enter(FrameStage::report);
             session.capture_state(fr::Waiting);
             announce("Waiting for capture / "+sound);
         }
@@ -558,6 +621,9 @@ bool capture_loop(Session& session) {
                 sentId=0;
                 finish(Phase::control,verifyStart,sample.control);
             }
+            // Close the row while this tick's sample is still complete.
+            enter(FrameStage::complete);
+            trace.reset();
             recorder->record(started,tick,source_mode,sample,sent_bytes,gap);
             sample={};
         }

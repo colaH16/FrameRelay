@@ -33,6 +33,7 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
+#include "frame_trace.hpp"
 #include "gpu_profile.hpp"
 #include "profile_writer.hpp"
 #include "wgc_trial.hpp"
@@ -412,6 +413,7 @@ struct Params {
 static_assert(sizeof(Params) == 16);
 
 constexpr std::size_t kRingSize = 4;
+static_assert(kRingSize == fr::perf::FrameSource::ring);
 
 } // namespace
 
@@ -475,6 +477,8 @@ struct Capture::Impl {
     uint64_t sourceId=0;
     std::array<uint64_t,kRingSize> slotIds{};
     bool dirty = false; // source holds a window image not yet submitted
+    // AC-077. Only observes. Inactive for the desktop, probes and normal runs.
+    fr::perf::FrameSource frames;
 
     Impl()
     {
@@ -509,6 +513,7 @@ struct Capture::Impl {
 
     explicit Impl(HWND target) : window(target)
     {
+        if (fr::trial::probe==fr::trial::Probe::off && fr::perf::tracing_frames()) frames.begin();
         const DpiScope dpi;
         if (!window)
             throw automatic::CaptureError("Window handle is null");
@@ -930,6 +935,7 @@ struct Capture::Impl {
 
     void drain_window(bool early)
     {
+        frames.begin_drain(early);
         if (closed->load(std::memory_order_acquire))
             throw automatic::CaptureError("Captured window was closed; recreate the capture");
         // Reset before exchanging. An arrival concurrent with this drain
@@ -939,6 +945,7 @@ struct Capture::Impl {
             ResetEvent(signal->event);
             arrivals=signal->arrivals.exchange(0,std::memory_order_relaxed);
         }
+        frames.notifications(signal ? fr::perf::cell(arrivals) : fr::perf::unavailable);
         uint64_t count=0, replaced=0;
         auto take=[&] {
             auto next=winrt_call("Polling the window frame pool failed", [&] { return pool.TryGetNextFrame(); });
@@ -957,9 +964,11 @@ struct Capture::Impl {
             candidate.drain([&] {
                 auto next=take();
                 if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
+                if (next) frames.dequeued();
                 return next;
             },count,replaced);
         }
+        frames.end_drain(count==8);
         if (auto* stats=fr::perf::active) {
             stats->config=trialConfig;
             if (signal) signal->gaps.drain(stats->callback_intervals);
@@ -980,6 +989,7 @@ struct Capture::Impl {
         try { drain_window(true); }
         catch (...) {
             candidate.clear();
+            frames.clear_held();
             // Report through the same blocked/retry path as a tick poll.
             preparationError=std::current_exception();
         }
@@ -997,6 +1007,7 @@ struct Capture::Impl {
                 const auto counter=uint64_t(q.QuadPart);
                 const auto ns=counter/freq*1'000'000'000+(counter%freq)*1'000'000'000/freq;
                 stats.observe_stamp(raw,ns,previousTime);
+                frames.stamp(raw,ns);
                 return;
             } else ++stats.clock_error;
         } catch (...) { ++stats.stamp_error; }
@@ -1009,6 +1020,7 @@ struct Capture::Impl {
         if (preparationError) std::rethrow_exception(preparationError);
         drain_window(false);
         const FrameGuard guard(candidate.take());
+        frames.take();
         if (!guard.get()) {
             if (auto* stats=fr::perf::active) {
                 ++stats->empty_ticks;
@@ -1054,6 +1066,7 @@ struct Capture::Impl {
             throw automatic::CaptureError("Client offset changed");
         const D3D11_BOX box{clientBox.left, clientBox.top, 0, clientBox.right, clientBox.bottom, 1};
         copy_source(texture.Get(), &box);
+        frames.copied();
         return true;
     }
 
@@ -1101,6 +1114,7 @@ struct Capture::Impl {
         context->Flush(); // DO_NOT_WAIT polling does not guarantee submission
         ++pending;
         submittedAny = true;
+        frames.submitted((oldest + pending - 1) % kRingSize);
         if (stats) {
             slotIds[(oldest+pending-1)%kRingSize]=sourceId;
             stats->submit.add(fr::perf::clock_ns() - start);
@@ -1117,11 +1131,13 @@ struct Capture::Impl {
             [&](std::size_t slot, std::size_t older) {
             ID3D11Buffer* buffer = staging[slot].Get();
             D3D11_MAPPED_SUBRESOURCE mapped{};
+            frames.attempt();
             const auto mapStart = stats ? fr::perf::clock_ns() : 0;
             const HRESULT hr =
                 context->Map(buffer, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
             if (stats) stats->map.add(fr::perf::clock_ns() - mapStart);
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                frames.busy();
                 if (stats) ++stats->map_busy;
                 return false;
             }
@@ -1136,6 +1152,7 @@ struct Capture::Impl {
                 ++stats->collected;
                 stats->discarded += older; // Older staging slots superseded by this one.
             }
+            frames.collected(oldest, older);
             return true;
         });
     }
@@ -1147,7 +1164,10 @@ struct Capture::Impl {
         const auto count=pass.take();
         if (!window || fr::trial::probe!=fr::trial::Probe::off || out.empty() || !count)
             return false;
-        if (!collect(out,count)) return false;
+        frames.begin_pass(true);
+        const bool found=collect(out,count);
+        frames.end_retry(pending);
+        if (!found) return false;
         // The normal pass counted this tick as waiting. It now has a frame.
         if (auto* stats=fr::perf::active; stats && stats->gpu_wait_ticks) --stats->gpu_wait_ticks;
         return true;
@@ -1156,6 +1176,7 @@ struct Capture::Impl {
     bool next(std::vector<uint8_t>& out)
     {
         pass.begin();
+        frames.enter();
         // AC-041. Never enter desktop duplication or the copy/pack/readback
         // path in a probe, even when diagnostics are unavailable.
         if (fr::trial::probe!=fr::trial::Probe::off) {
@@ -1178,6 +1199,7 @@ struct Capture::Impl {
             if (pending == kRingSize) ++stats->ring_full;
         }
         bool submitted=false;
+        frames.before(pending);
         if (window) {
             // WGC does not coalesce: a full pool stalls on stale frames, so
             // always drain and keep the newest image until the ring has room.
@@ -1195,8 +1217,10 @@ struct Capture::Impl {
             submit();
             submitted = true;
         }
+        frames.begin_pass(false);
         const bool fresh=collect(out,pending);
         pass.finish(fresh,pending,submitted);
+        frames.end_normal(pending);
         if (auto* stats=fr::perf::active) {
             if (!fresh && pending) ++stats->gpu_wait_ticks;
             if (dirty) ++stats->submit_wait_ticks;

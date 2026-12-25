@@ -19,8 +19,20 @@ struct Options {
     Probe probe=Probe::off;
     uint32_t sendBufferMib{}; // Zero leaves Windows send buffering automatic.
     bool retryReadback{};
+    bool frameTrace{};
 };
 constexpr Options parse(std::wstring_view args) noexcept {
+    // AC-076. Once, as the last option of an otherwise valid profile command.
+    // Only a first occurrence at the very end passes, so this recurses once.
+    constexpr std::wstring_view frames=L" --frame-trace";
+    if (const auto at=args.find(L"--frame-trace"); at!=args.npos) {
+        if (!at || at-1+frames.size()!=args.size() || !args.ends_with(frames))
+            return {false,true};
+        auto options=parse(args.substr(0,at-1));
+        if (!options.profile) return {false,true};
+        options.frameTrace=true;
+        return options;
+    }
     // AC-073. Valid alone, or once at either end of a live profile command.
     // The send buffer split below also allows it directly before that option.
     constexpr std::wstring_view retry=L"--retry-readback";

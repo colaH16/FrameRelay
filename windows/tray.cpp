@@ -967,8 +967,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         if (std::wcsstr(args, L"--send-buffer"))
             MessageBoxW(nullptr, L"Invalid send buffer option. Nothing was started.\r\n\r\n"
                                  L"Use --profile [one trial option] --send-buffer-mib 32, 128 or 256, "
-                                 L"with the send buffer option last. Only --retry-readback can follow it, "
-                                 L"and not with a probe.", title, MB_ICONERROR);
+                                 L"with the send buffer option last. Only --retry-readback (not with a probe) "
+                                 L"and then --frame-trace can follow it.", title, MB_ICONERROR);
         return ERROR_INVALID_PARAMETER;
     }
     fr::trial::requested = options.mode;
@@ -1060,7 +1060,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (options.sendBufferMib) send_buffer_status(fr::send_buffer::trial.text());
     refresh(hwnd, NIM_ADD);
 
-    if (options.profile) fr::perf::start_writer();
+    if (options.profile) fr::perf::start_writer(options.frameTrace);
     const auto saved = store.load();
     if (saved.valid()) {
         {

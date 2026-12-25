@@ -1,6 +1,7 @@
 #include "profile_writer.hpp"
 #include "profile.hpp"
 #include "packet_trace.hpp"
+#include "frame_trace.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -129,9 +130,61 @@ bool write_text(HANDLE file, const std::string& text) noexcept {
     return WriteFile(file,text.data(),static_cast<DWORD>(text.size()),&n,nullptr)
         && n==text.size();
 }
+
+struct FrameWriter {
+    FrameQueue<4096> queue;
+    std::atomic<bool> running{false};
+    std::thread thread;
+    ~FrameWriter() {
+        if (thread.joinable()) {
+            queue.finish();
+            thread.join();
+        }
+    }
+};
+std::unique_ptr<FrameWriter> frames;
+
+// Each optional sidecar has its own failure boundary and cannot fill the
+// summary queue or stop the other. Senders start only after initialization.
+void start_packets(const GUID& id) noexcept {
+    try {
+        auto trace=create_log(id,L".packets.tsv");
+        if (!trace || !write_text(trace.get(),packet_header())) return;
+        auto worker=std::make_unique<PacketWriter>();
+        worker->running.store(true);
+        worker->thread=std::thread([p=worker.get(),file=std::move(trace)] {
+            try {
+                p->queue.drain([&](const std::string& text) {
+                    return write_text(file.get(),text);
+                });
+            } catch (...) {}
+            p->running.store(false);
+        });
+        packets=std::move(worker);
+    } catch (...) {}
 }
 
-void start_writer() noexcept
+void start_frames(const GUID& id) noexcept {
+    try {
+        auto trace=create_log(id,L".frames.tsv");
+        const auto header=frame_header();
+        if (!trace || !write_text(trace.get(),header)) return;
+        auto worker=std::make_unique<FrameWriter>();
+        worker->running.store(true);
+        worker->thread=std::thread([p=worker.get(),file=std::move(trace),used=header.size()] {
+            try {
+                p->queue.drain([&](const std::string& text) {
+                    return write_text(file.get(),text);
+                },used);
+            } catch (...) {}
+            p->running.store(false);
+        });
+        frames=std::move(worker);
+    } catch (...) {}
+}
+}
+
+void start_writer(bool frame_trace) noexcept
 {
     if (writer)
         return;
@@ -147,21 +200,8 @@ void start_writer() noexcept
         });
         if (!next->running.load()) return;
         writer = std::move(next);
-        // The optional sidecar has its own failure boundary and cannot fill
-        // the summary queue. The sender starts only after initialization.
-        auto trace=create_log(id,L".packets.tsv");
-        if (!trace || !write_text(trace.get(),packet_header())) return;
-        auto worker=std::make_unique<PacketWriter>();
-        worker->running.store(true);
-        worker->thread=std::thread([p=worker.get(),file=std::move(trace)] {
-            try {
-                p->queue.drain([&](const std::string& text) {
-                    return write_text(file.get(),text);
-                });
-            } catch (...) {}
-            p->running.store(false);
-        });
-        packets=std::move(worker);
+        start_packets(id);
+        if (frame_trace) start_frames(id);
     } catch (...) {
         // No output file or worker is required to stream.
     }
@@ -188,8 +228,19 @@ void enqueue_packet(const Packet& packet) noexcept
     if (tracing_packets()) packets->queue.push(packet);
 }
 
+bool tracing_frames() noexcept
+{
+    return frames && frames->running.load();
+}
+
+void enqueue_frame(const FrameTick& tick) noexcept
+{
+    if (tracing_frames()) frames->queue.push(tick);
+}
+
 void stop_writer() noexcept
 {
+    frames.reset();
     packets.reset();
     writer.reset();
 }

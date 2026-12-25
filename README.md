@@ -216,7 +216,7 @@ from PowerShell.
 | `./FrameRelay.exe --profile --send-buffer-mib 256` | Request 256 MiB |
 
 Only these sizes are accepted. The option requires `--profile` and follows
-any WGC or probe option. Only `--retry-readback` can follow the size.
+any WGC or probe option. Only `--retry-readback` and then `--frame-trace` can follow the size.
 Use the same WGC or probe option in the
 baseline. The sender window shows the requested and effective size once a Mac
 connects. If Windows rejects the size or reports a smaller one, the sender
@@ -343,6 +343,60 @@ frame might otherwise have arrived one tick later, so compare `fresh_sent`,
 audio to send, little time passes between the checks. The 10 ms guard limits when
 a check starts, not how long the copy and video write take, so a retry can still
 contribute to a missed tick.
+
+### Trace every video tick (experimental, Windows build 26)
+
+Add `--frame-trace` once, as the last option of a valid `--profile` command.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback --frame-trace
+```
+
+It applies to that process only and adds a `.frames.tsv` file beside the summary CSV
+and `.packets.tsv`, whose formats do not change. The file holds numbers only and stops
+at 64 MiB. Exit normally to flush it. If it cannot be written, streaming and the
+other two files continue.
+
+- Each executed tick has one row, including ticks that end early. A gap in `row` is
+  log loss, counted in the next row's `lost_before`. `skipped` counts scheduling
+  slots skipped from `skipped_first`. These are not log loss.
+- The last line is `#end`, status, rows written and rows lost. Status is 0 for a normal
+  stop, 1 for the size limit and 2 for a write failure, which can leave a
+  partial line above the footer. No footer means the trace is incomplete.
+- Blank means the field does not apply or the stage did not finish. Check `stage` and
+  `outcome` for an interrupted stage. A measured zero is 0. -1 means unavailable, except in the signed
+  columns `late_ns`, `selected_schedule_ns` and `selected_age_ns`. An id of 0 means none.
+- `outcome` is 1 fresh, 2 repeat, 3 synthetic, 4 waiting, 5 blocked, 6 reconfigure,
+  7 display reset, 8 aborted, 9 partial video write, 10 video write failed before any
+  byte, 11 capture failed. `stage` is the last step entered: 1 wait, 2 checks, 3 capture,
+  4 audio, 5 retry, 6 source check, 7 video write, 8 status, 9 complete.
+- `mode` is 0 none, 1 DXGI, 2 WGC, 3 `probe_none`, 4 `probe_wgc`. Only WGC has the
+  provenance below.
+- A `generation` is one window capture. Candidate ids restart in each generation, so
+  always compare both. They differ from the CSV's `last_*_id`. `early_*` is the
+  drain before the tick and can belong to a previous generation. `tick_*` is the
+  regular one. State is 1 completed or 2 failed. Dequeued ids run from `first_id` to
+  `last_id`. `choice_id` was kept, and any other dequeued or held id was replaced.
+- `selected_state` is 1 valid, 2 zero, 3 future, 4 unknown. `selected_schedule_ns` is the
+  Windows frame timestamp minus `slot_ns`, the tick's scheduled time.
+- `dirty_*` is a copied frame waiting for submission. `overwritten_id` is one lost before it.
+  `first_result` and `retry_result` are 1 nothing eligible, 2 busy, 3 skipped (deadline),
+  4 success, 5 error. `discarded_id1` to `3` list the exact older readbacks dropped.
+- `image_id` is the picture ready to send. `sent_id` is set only after a complete local
+  write, and a repeat names the earlier frame. `invalidated` is 1 if the final source
+  check rejected a ready picture and 2 if the retry failed.
+- Join to packets on `stream` and `sent_ordinal` = `ordinal`. The times ending in `_ns`
+  after `video_bytes_accepted` are this tick's share of the CSV stages. They overlap.
+
+A map result describes the state when checked. The exact GPU completion time is unknown.
+A sent row confirms local socket acceptance. Verify receipt separately on the Mac.
+For blocked ticks (outcome 5), `image_id` may still refer to a discarded picture.
+Only outcomes 1–3 represent a complete media write. For WGC use `generation` and
+`sent_id` together. Match `stream` and `tick` to packet stream and video sequence.
+The Windows QPC times `due_ns`, `slot_ns` and `actual_ns` denote the expected deadline,
+the selected tick's scheduled timestamp and the actual start. Subtract the stream
+origin (`slot_ns` minus the integer part of `tick * 1000000000 / fps`) to get
+stream-relative times. Keep the Mac and Windows clocks separate.
 
 ### Mac receiver diagnostics (plugin build 18 and later)
 
@@ -513,8 +567,8 @@ These samples cannot identify a specific receiver function or account for
 activity between writes. A failed final packet may have no completed row.
 See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
 
-Use the exact options and order above. Only the send buffer option (build 24)
-and `--retry-readback` (build 25, not with probes) can be added to these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
+Use the exact options and order above. Only the send buffer option (build 24),
+`--retry-readback` (build 25, not with probes) and a final `--frame-trace` (build 26) can be added to these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses
