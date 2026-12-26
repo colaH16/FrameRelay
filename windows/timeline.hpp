@@ -7,7 +7,8 @@
 namespace fr::perf {
 // AC-033. A skipped slot k has lost its entire interval [k,k+1).
 // The phase occupying it describes observed elapsed time, not causality.
-enum class Phase { control, video, audio_read, audio_send, video_send, wake, mixed, unknown, count };
+// AC-082. New phases go after unknown. The numbers and columns are logged.
+enum class Phase { control, video, audio_read, audio_send, video_send, wake, mixed, unknown, retry_wait, count };
 struct Gap {
     std::array<uint64_t,static_cast<std::size_t>(Phase::count)> counts{};
     uint64_t first{}, last{}, late_ns{};

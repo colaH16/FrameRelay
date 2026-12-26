@@ -7,6 +7,9 @@
 namespace fr::readback {
 // Process-local. Set once in wWinMain before starting any worker.
 inline bool requested=false;
+// AC-080. Only with requested. Moves the one retry pass later in the tick.
+inline bool delayed=false;
+constexpr unsigned mode_code(bool on,bool late) noexcept { return on ? late ? 2 : 1 : 0; }
 
 // AC-073. Slack required before the next scheduled tick, inclusive. Leaves
 // headroom at 60 fps for the readback copy and the video write that follows.
@@ -40,15 +43,66 @@ bool collect_newest(std::size_t& oldest,std::size_t& pending,std::size_t count,
 // Result of the normal pass of one tick. take() grants at most one retry.
 class Pass {
     bool missed_=false;
+    bool submitted_=false;
     std::size_t prior_=0;
+    uint64_t missed_at_=0;
 public:
     void begin() noexcept { *this={}; }
-    void finish(bool fresh,std::size_t pending,bool submitted) noexcept {
+    // at is the time right after a missed collection, on the sender's clock.
+    void finish(bool fresh,std::size_t pending,bool submitted,uint64_t at=0) noexcept {
         missed_=!fresh;
+        submitted_=submitted;
         prior_=fresh ? 0 : pending-(submitted ? 1u : 0u);
+        missed_at_=fresh ? 0 : at;
     }
     bool missed() const noexcept { return missed_; }
     std::size_t prior() const noexcept { return prior_; }
+    uint64_t missed_at() const noexcept { return missed_at_; }
+    // AC-080. Older work is pending and this tick queued more behind it.
+    bool eligible() const noexcept { return missed_ && prior_ && submitted_; }
     std::size_t take() noexcept { return std::exchange(prior_,std::size_t{0}); }
 };
+
+// AC-080/081. The retry aims at this time after the first miss. A wait also
+// needs the margin on top of the guard that the retry itself requires.
+constexpr uint64_t delay_ns=1'000'000, delay_margin_ns=500'000;
+
+// Values are written to the frame trace. Every state except stopped continues
+// with the ordinary retry and its own slack check.
+enum class DelayState {
+    none, no_submission, elapsed, no_slack, waited, timed_out, failed, stopped
+};
+struct Delay {
+    DelayState state{};
+    uint64_t requested{}, begin{}, end{}; // Zero unless a wait was started.
+    bool waited() const noexcept { return requested!=0; }
+    uint64_t duration() const noexcept { return end>begin ? end-begin : 0; }
+    uint64_t oversleep() const noexcept {
+        return duration()>requested ? duration()-requested : 0;
+    }
+};
+
+// Calls wait(ns) at most once. It must be bounded, must not throw and returns
+// waited, timed_out or failed. The caller must not retry or send if stopped.
+template<class Clock,class Stopped,class Wait>
+Delay delay(const Pass& pass,uint64_t due,Clock read_clock,Stopped stopped,Wait wait) {
+    Delay d;
+    if (!pass.missed() || !pass.prior()) return d;
+    if (stopped()) { d.state=DelayState::stopped; return d; }
+    if (!pass.eligible()) { d.state=DelayState::no_submission; return d; }
+    const uint64_t at=read_clock();
+    const uint64_t passed=at>pass.missed_at() ? at-pass.missed_at() : 0;
+    if (passed>=delay_ns) { d.state=DelayState::elapsed; return d; }
+    const uint64_t rest=delay_ns-passed;
+    if (due<=at || due-at<guard_ns+rest+delay_margin_ns) {
+        d.state=DelayState::no_slack;
+        return d;
+    }
+    d.requested=rest;
+    d.begin=at;
+    d.state=wait(rest);
+    d.end=read_clock();
+    if (stopped()) d.state=DelayState::stopped;
+    return d;
+}
 } // namespace fr::readback

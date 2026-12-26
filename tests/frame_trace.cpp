@@ -58,17 +58,25 @@ void options() {
     for (auto s:{L"--profile --frame-trace",L"--profile --wgc-12ms --frame-trace",
                  L"--profile --retry-readback --frame-trace",L"--retry-readback --profile --frame-trace",
                  L"--profile --probe-none --frame-trace",
+                 L"--profile --retry-readback-delayed --frame-trace",
+                 L"--retry-readback-delayed --profile --frame-trace",
                  L"--profile --send-buffer-mib 256 --retry-readback --frame-trace"}) {
         const auto o=parse(s);
         CHECK(o.frameTrace && o.profile && !o.invalid);
     }
     const auto all=parse(L"--profile --wgc-8ms --send-buffer-mib 256 --retry-readback --frame-trace");
     CHECK(all.sendBufferMib==256 && all.retryReadback && all.mode==fr::trial::Mode::interval8 && all.frameTrace);
+    const auto late=parse(L"--profile --send-buffer-mib 256 --retry-readback-delayed --frame-trace");
+    CHECK(late.sendBufferMib==256 && late.retryReadbackDelayed && !late.retryReadback && late.frameTrace);
     for (auto s:{L"--frame-trace",L" --frame-trace",L"--frame-trace --profile",L"--self-test --frame-trace",
                  L"--retry-readback --frame-trace",L"--profile --frame-trace --retry-readback",
                  L"--profile --frame-trace --send-buffer-mib 256",L"--profile --frame-trace --frame-trace",
                  L"--profile --frame-trace ",L"--profile  --frame-trace",L"--profile --frame-traces",
                  L"--profile --frame-trace=1",L"--profile--frame-trace",L"--profile --bad --frame-trace",
+                 L"--retry-readback-delayed --frame-trace",
+                 L"--profile --frame-trace --retry-readback-delayed",
+                 L"--profile --retry-readback --retry-readback-delayed --frame-trace",
+                 L"--profile --probe-wgc --retry-readback-delayed --frame-trace",
                  L"--profile --probe-wgc --retry-readback --frame-trace"}) {
         const auto o=parse(s);
         CHECK(o.invalid && !o.frameTrace && !o.profile);
@@ -106,10 +114,45 @@ void format() {
     b.control.add(7);
     b.map.add(0);
     b.retry.time.add(11);
+    b.retry.wait.add(900); // Never part of retry_ns or control_ns.
     t.times=FrameTimes::of(b).since(before);
     c=parse_row(frame_line(t));
     CHECK(c["control_ns"]=="7" && c["map_ns"]=="0" && c["retry_ns"]=="11");
     CHECK(c["timer_wait_ns"].empty() && c["video_send_ns"].empty());
+}
+
+// AC-082. New cells follow all earlier ones.
+void retry_cells() {
+    using fr::readback::Delay;
+    using fr::readback::DelayState;
+    CHECK(frame_header().ends_with("\tretry_ns\tvideo_send_ns\tretry_mode\tretry_eligible\tretry_delay_state"
+        "\tretry_due_ns\tmiss_to_retry_ns\tretry_slack_ns\tretry_wait_requested_ns\tretry_wait_ns"
+        "\tretry_wait_oversleep_ns\n"));
+    auto cells=[](std::size_t pending,bool submitted,const Delay& delay,uint64_t at) {
+        fr::readback::Pass pass;
+        pass.finish(false,pending,submitted,1000);
+        FrameTick t;
+        t.retried(pass,delay,20'000,at);
+        return parse_row(frame_line(t));
+    };
+    auto c=cells(2,true,{DelayState::waited,500,1500,2100},2100);
+    CHECK(c["retry_eligible"]=="1" && c["retry_delay_state"]=="4" && c["retry_due_ns"]=="20000");
+    CHECK(c["miss_to_retry_ns"]=="1100" && c["retry_slack_ns"]=="17900");
+    CHECK(c["retry_wait_requested_ns"]=="500" && c["retry_wait_ns"]=="600" && c["retry_wait_oversleep_ns"]=="100");
+    // Past the next tick. Here -1 is a value.
+    c=cells(2,true,{DelayState::timed_out,500,1500,20'001},20'001);
+    CHECK(c["retry_delay_state"]=="5" && c["retry_slack_ns"]=="-1");
+    // Stopped during the wait, so there was no retry decision.
+    c=cells(2,true,{DelayState::stopped,500,1500,2000},0);
+    CHECK(c["retry_delay_state"]=="7" && c["retry_wait_ns"]=="500" && c["retry_wait_oversleep_ns"]=="0");
+    CHECK(c["miss_to_retry_ns"].empty() && c["retry_slack_ns"].empty());
+    // Immediate mode has the same eligibility and no delay cells.
+    c=cells(2,true,{},1000);
+    CHECK(c["retry_eligible"]=="1" && c["miss_to_retry_ns"]=="0" && c["retry_slack_ns"]=="19000");
+    CHECK(c["retry_delay_state"].empty() && c["retry_wait_requested_ns"].empty() && c["retry_wait_ns"].empty());
+    CHECK(cells(2,false,{},1000)["retry_eligible"]=="0");
+    c=cells(1,true,{},0);
+    CHECK(c["retry_eligible"]=="0" && c["retry_due_ns"].empty() && c["miss_to_retry_ns"].empty());
 }
 
 void outcomes() {
@@ -453,6 +496,7 @@ void queue() {
 int main() {
     options();
     format();
+    retry_cells();
     outcomes();
     provenance();
     stamps();

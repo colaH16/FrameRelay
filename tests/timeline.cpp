@@ -26,7 +26,7 @@ int main() {
     for (unsigned fps:{1u,60u,120u,240u}) {
         auto at=[&](uint64_t n) { return base+(n*1'000'000'000+fps-1)/fps; };
         for (auto phase:{Phase::video,Phase::audio_read,Phase::audio_send,
-                         Phase::video_send,Phase::control,Phase::wake}) {
+                         Phase::video_send,Phase::control,Phase::wake,Phase::retry_wait}) {
             Timeline t(base,fps);
             CHECK(sum(t.start(0,base))==0);
             t.mark(Phase::unknown,at(1));

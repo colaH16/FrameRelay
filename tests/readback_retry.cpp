@@ -1,4 +1,4 @@
-// AC-073/074. Drives the production retry policy and its diagnostics without
+// AC-073/074 and AC-080..082. Drives the production retry policy and its diagnostics without
 // Windows or a GPU.
 #include "../windows/automatic.hpp"
 #include "../windows/profile.hpp"
@@ -21,6 +21,7 @@ struct Fake {
     static inline int last_id=0, error_id=0;
     static inline std::size_t discarded=0;
     static inline bool produce=true;
+    static inline uint64_t clock=0; // Time of a missed first pass.
     static inline std::set<int> done;
     static inline std::vector<int> mapped;
 
@@ -55,7 +56,7 @@ struct Fake {
             submitted=true;
         }
         const bool fresh=collect(out,pending);
-        pass.finish(fresh,pending,submitted);
+        pass.finish(fresh,pending,submitted,clock);
     }
     const fr::readback::Pass& readback_pass() const { return pass; }
     bool retry_readback(std::vector<uint8_t>& out) {
@@ -68,11 +69,17 @@ std::array<fr::perf::Row,4> rows{};
 std::size_t row_count=0;
 void sink(const fr::perf::Row& row) noexcept { rows.at(row_count++)=row; }
 
-// The twelve appended columns, including the preceding comma.
-std::string tail(const std::string& line) {
+// The last n columns, including the preceding comma.
+std::string last(const std::string& line,int n) {
     auto at=line.size();
-    for (int i=0;i<12;++i) at=line.rfind(',',at-1);
+    for (int i=0;i<n;++i) at=line.rfind(',',at-1);
     return line.substr(at);
+}
+// Build 27 appended 28 columns behind the twelve of AC-074.
+constexpr int added=28;
+std::string tail(const std::string& line) {
+    const auto both=last(line,12+added);
+    return both.substr(0,both.size()-last(line,added).size())+'\n';
 }
 
 void options() {
@@ -106,6 +113,114 @@ void options() {
                         L"--profile"+repeated+L" --send-buffer-mib 256"}) {
         const auto o=parse(s);
         CHECK(o.invalid && !o.retryReadback && !o.profile);
+    }
+}
+
+// AC-080. Same positions as the immediate option, but never both.
+void delayed_options() {
+    using fr::trial::Mode;
+    using fr::trial::parse;
+    CHECK(!fr::readback::delayed && !parse(L"").retryReadbackDelayed);
+    CHECK(!parse(L"--retry-readback").retryReadbackDelayed);
+    const auto plain=parse(L"--retry-readback-delayed");
+    CHECK(plain.retryReadbackDelayed && !plain.retryReadback && !plain.profile && !plain.invalid);
+    CHECK(plain.mode==Mode::interval8 && !plain.sendBufferMib);
+    for (auto s:{L"--profile --send-buffer-mib 256 --retry-readback-delayed",
+                 L"--profile --retry-readback-delayed --send-buffer-mib 256",
+                 L"--retry-readback-delayed --profile --send-buffer-mib 256"}) {
+        const auto o=parse(s);
+        CHECK(o.retryReadbackDelayed && !o.retryReadback && o.profile && !o.invalid && o.sendBufferMib==256);
+    }
+    const auto trial=parse(L"--profile --wgc-12ms --retry-readback-delayed");
+    CHECK(trial.retryReadbackDelayed && trial.profile && trial.mode==Mode::interval12);
+    std::wstring repeated;
+    for (int i=0;i<200'000;++i) repeated+=L" --retry-readback-delayed";
+    const std::wstring huge=L"--profile"+repeated;
+    for (std::wstring_view s:{std::wstring_view(huge),
+            std::wstring_view(L" --retry-readback-delayed"),std::wstring_view(L"--retry-readback-delayed "),
+            std::wstring_view(L"--retry-readback-delay"),std::wstring_view(L"--retry-readback-delayed=1"),
+            std::wstring_view(L"--retry-readback -delayed"),
+            std::wstring_view(L"--retry-readback-delayed --retry-readback-delayed"),
+            std::wstring_view(L"--retry-readback --retry-readback-delayed"),
+            std::wstring_view(L"--retry-readback-delayed --retry-readback"),
+            std::wstring_view(L"--retry-readback --profile --retry-readback-delayed"),
+            std::wstring_view(L"--retry-readback-delayed --profile --retry-readback"),
+            std::wstring_view(L"--retry-readback-delayed --send-buffer-mib 256"),
+            std::wstring_view(L"--self-test --retry-readback-delayed"),
+            std::wstring_view(L"--profile --probe-none --retry-readback-delayed"),
+            std::wstring_view(L"--retry-readback-delayed --profile --probe-wgc")}) {
+        const auto o=parse(s);
+        CHECK(o.invalid && !o.retryReadback && !o.retryReadbackDelayed && !o.profile);
+    }
+}
+
+// AC-080/081. The wait decision with a simulated clock and timer.
+void delays() {
+    using namespace fr::readback;
+    static_assert(mode_code(false,false)==0 && mode_code(true,false)==1 && mode_code(true,true)==2);
+    static constexpr uint64_t us=1000, miss=5'000'000, far=miss+50'000'000;
+    auto finished=[](std::size_t pending,bool submitted,bool fresh=false) {
+        Pass p;
+        p.finish(fresh,pending,submitted,miss);
+        return p;
+    };
+    const auto both=finished(2,true), older=finished(2,false);
+    CHECK(both.eligible() && both.missed_at()==miss && !older.eligible());
+
+    uint64_t clock=0, asked=0;
+    int waits=0, checks=0;
+    auto run=[&](const Pass& p,uint64_t start,uint64_t due,uint64_t sleep,
+                 DelayState result=DelayState::waited,int stop_at=0) {
+        clock=start; asked=0; waits=checks=0;
+        return fr::readback::delay(p,due,[&] { return clock; },[&] { return ++checks==stop_at; },
+            [&](uint64_t ns) { ++waits; asked=ns; clock+=sleep; return result; });
+    };
+
+    // Only the rest of the millisecond is requested, once.
+    auto d=run(both,miss+300*us,far,750*us);
+    CHECK(d.state==DelayState::waited && waits==1 && asked==700*us && checks==2);
+    CHECK(d.waited() && d.requested==700*us && d.begin==miss+300*us);
+    CHECK(d.duration()==750*us && d.oversleep()==50*us);
+    d=run(both,miss+300*us,far,600*us);
+    CHECK(waits==1 && d.duration()==600*us && !d.oversleep());
+    d=run(both,miss+delay_ns-1,far,1);
+    CHECK(d.state==DelayState::waited && asked==1);
+    d=run(both,miss+delay_ns,far,1);
+    CHECK(d.state==DelayState::elapsed && !waits && !d.waited());
+    // A clock that reads before the miss never asks for more than the target.
+    run(both,miss-10,far,delay_ns);
+    CHECK(waits==1 && asked==delay_ns);
+
+    // Without this tick's submission the retry is immediate.
+    d=run(older,miss,far,1);
+    CHECK(d.state==DelayState::no_submission && !waits);
+    for (const auto& p:{finished(1,true),finished(0,false),finished(2,true,true),Pass{}}) {
+        d=run(p,miss,far,1);
+        CHECK(d.state==DelayState::none && !waits && !d.waited());
+    }
+
+    // The slack boundary is inclusive.
+    const uint64_t at=miss+300*us, need=guard_ns+700*us+delay_margin_ns;
+    CHECK(run(both,at,at+need,1).state==DelayState::waited && waits==1);
+    for (auto due:{at+need-1,at,at-1}) {
+        d=run(both,at,due,1);
+        CHECK(d.state==DelayState::no_slack && !waits && !d.waited());
+    }
+
+    // Failures are reported and never waited for again.
+    d=run(both,miss,far,2000*us,DelayState::timed_out);
+    CHECK(d.state==DelayState::timed_out && waits==1 && d.waited() && d.oversleep()==1000*us);
+    d=run(both,miss,far,0,DelayState::failed);
+    CHECK(d.state==DelayState::failed && waits==1 && d.waited() && !d.duration() && !d.oversleep());
+
+    // A stop is seen before the wait and after it, also after a failed one.
+    for (const auto& p:{both,older}) {
+        d=run(p,miss,far,1,DelayState::waited,1);
+        CHECK(d.state==DelayState::stopped && !waits && !d.waited());
+    }
+    for (auto result:{DelayState::waited,DelayState::timed_out,DelayState::failed}) {
+        d=run(both,miss,far,delay_ns,result,2);
+        CHECK(d.state==DelayState::stopped && waits==1 && d.waited());
     }
 }
 
@@ -235,6 +350,195 @@ void capture() {
     CHECK(Fake::mapped.empty() && video.image.empty());
 }
 
+// AC-080/081. The same capture with the wait in front of the retry.
+void delayed_capture() {
+    using namespace automatic;
+    using fr::readback::DelayState;
+    using Ids=std::vector<int>;
+    constexpr uint64_t ms=1'000'000, audio=300'000, rest=700'000;
+    constexpr uint64_t margin=fr::readback::delay_margin_ns;
+    const Target a{101,1};
+    Selector live;
+    uint64_t ns=0, clock=0;
+    Fake::last_id=Fake::error_id=0;
+    Fake::produce=true;
+    Fake::done.clear();
+    auto select=[&] { return live.update(Scene::Fullscreen,a,true,ns); };
+    Video<Fake> video(std::make_unique<Fake>(),false);
+    fr::readback::Delay delay;
+    Outcome outcome{};
+    Ids first;
+    int waits=0;
+    bool stop=false, sent=false;
+    // during() runs inside the wait and returns the result of the timer.
+    auto tick=[&](uint64_t at,Result expected,auto during,uint64_t sleep=700'000,uint64_t slack=16'000'000) {
+        ns=Fake::clock=at*ms;
+        Fake::mapped.clear();
+        waits=0;
+        CHECK(video.poll(live,select,ns,false)==expected);
+        first=std::exchange(Fake::mapped,{});
+        clock=ns+audio;
+        const auto due=ns+slack;
+        delay=video.delay_readback(due,[&] { return clock; },[&] { return stop; },[&](uint64_t wanted) {
+            CHECK(wanted==rest && Fake::mapped.empty());
+            ++waits;
+            clock+=sleep;
+            return during();
+        });
+        outcome=delay.state==DelayState::stopped ? Outcome::unavailable
+                                                 : video.retry_readback(due,ns,[&] { return clock; });
+        sent=!stop && outcome!=Outcome::error && expected==Result::Picture && video.matches(live,select);
+    };
+    auto idle=[] { return DelayState::waited; };
+    auto image=[&] { return video.image.empty() ? 0 : int(video.image[0]); };
+
+    // Nothing to repeat yet, although the second tick has older work.
+    tick(1,Result::Pending,idle);
+    CHECK(delay.state==DelayState::none && !waits);
+    tick(17,Result::Pending,idle);
+    CHECK(delay.state==DelayState::none && !waits && outcome==Outcome::unavailable);
+    Fake::done={1};
+    tick(34,Result::Picture,idle);
+    CHECK(delay.state==DelayState::none && !waits && outcome==Outcome::fresh && image()==1);
+
+    // Older work finishes during the wait. This tick's own slot stays queued.
+    tick(50,Result::Picture,[] { Fake::done={3,4}; return DelayState::waited; });
+    CHECK(waits==1 && first==Ids({4,3,2}) && Fake::mapped==Ids({3}));
+    CHECK(outcome==Outcome::success && sent && image()==3 && video.driver->pending==1);
+
+    // The retry checks the real time again. Its boundary is inclusive.
+    Fake::done.clear();
+    constexpr uint64_t least=audio+rest+margin+guard_ns;
+    tick(67,Result::Picture,idle,rest+margin,least);
+    CHECK(waits==1 && outcome==Outcome::busy && Fake::mapped==Ids({4}) && sent);
+    tick(84,Result::Picture,[] { Fake::done={4,5}; return DelayState::waited; },rest+margin+1,least);
+    CHECK(waits==1 && outcome==Outcome::deadline && Fake::mapped.empty() && sent && image()==3);
+    CHECK(video.driver->pending==3);
+
+    // Without a submission the older work is checked at once.
+    Fake::done.clear();
+    Fake::produce=false;
+    tick(100,Result::Picture,idle);
+    CHECK(delay.state==DelayState::no_submission && !waits);
+    CHECK(outcome==Outcome::busy && Fake::mapped==Ids({6,5,4}));
+    Fake::produce=true;
+
+    // A stop during the wait maps and sends nothing.
+    tick(117,Result::Picture,[&] { stop=true; Fake::done={4,5,6}; return DelayState::waited; });
+    CHECK(delay.state==DelayState::stopped && waits==1 && !sent);
+    CHECK(Fake::mapped.empty() && image()==3 && video.driver->pending==4);
+    stop=false;
+
+    // No older work, no wait.
+    Fake::done={7};
+    tick(134,Result::Picture,idle);
+    CHECK(outcome==Outcome::fresh && image()==7 && !video.driver->pending);
+    tick(150,Result::Picture,idle);
+    CHECK(delay.state==DelayState::none && !waits && outcome==Outcome::no_prior && Fake::mapped.empty());
+
+    // A failed timer falls back to the ordinary retry.
+    tick(167,Result::Picture,[] { Fake::done={8}; return DelayState::failed; },0);
+    CHECK(delay.state==DelayState::failed && waits==1);
+    CHECK(outcome==Outcome::success && Fake::mapped==Ids({8}) && image()==8 && sent);
+
+    // An error after the wait still discards everything.
+    tick(184,Result::Picture,[] { Fake::error_id=9; return DelayState::waited; });
+    CHECK(waits==1 && outcome==Outcome::error && !sent && !video.driver && video.image.empty());
+    CHECK(video.reason=="frame - Map failed (HRESULT 0x887A0005)");
+    Fake::error_id=0;
+    auto refuse=[&] {
+        const auto d=video.delay_readback(UINT64_MAX,[&] { return ns; },[] { return false; },
+            [](uint64_t) { CHECK(false); return DelayState::failed; });
+        return d.state==DelayState::none;
+    };
+    CHECK(refuse());
+
+    // Desktop capture never waits, even with older work and a submission.
+    Fake::done={11};
+    auto desktop=[&] { return live.display_only(); };
+    for (uint64_t at:{200,217,234}) {
+        ns=Fake::clock=at*ms;
+        CHECK(video.poll(live,desktop,ns,false)==Result::Picture && !video.opened);
+    }
+    CHECK(video.driver->readback_pass().eligible() && refuse());
+}
+
+// AC-082. Appended columns only. Both modes count eligible ticks alike.
+void delay_recording() {
+    using namespace fr::perf;
+    using fr::readback::Delay;
+    using fr::readback::DelayState;
+    using fr::readback::Pass;
+    constexpr uint64_t due=20'000;
+    Pass both, older;
+    both.finish(false,2,true,1000);
+    older.finish(false,2,false,1000);
+    auto make=[&](bool late,const Pass& pass,const Delay& delay,Outcome outcome,uint64_t at) {
+        Bucket b{};
+        b.retry.observe(true,late);
+        b.retry.note(outcome);
+        b.retry.decide(pass,delay,outcome,due,at);
+        if (outcome==Outcome::success) b.collected=1;
+        return b;
+    };
+    row_count=0;
+    {
+        Recorder r({1,3440,1440,60,true,false},0,sink);
+        r.record(1,0,Mode::WGC,make(true,both,{DelayState::waited,500,1500,2100},Outcome::success,2100),10);
+        r.record(2,1,Mode::WGC,make(true,both,{DelayState::failed,300,1700,1800},Outcome::busy,1800),10);
+        r.record(3,2,Mode::WGC,make(true,both,{DelayState::no_slack},Outcome::deadline,19'000),10);
+        r.record(4,3,Mode::WGC,make(true,older,{DelayState::no_submission},Outcome::busy,1100),10);
+    }
+    CHECK(row_count==1);
+    const auto& s=rows[0].data.retry;
+    CHECK(s.prior_busy==s.eligible+s.delay_count(DelayState::no_submission));
+    CHECK(s.eligible==s.eligible_success+s.eligible_busy+s.eligible_deadline+s.eligible_errors);
+    CHECK(last(csv_row(rows[0]),added)==",2,3,1,1,1,0,1,4,5000,18000,14000,1000"
+        ",1,0,1,1,0,1,2,400,500,2,350,600,2,50,100,0\n");
+    // The wait is not part of the timed attempts, and none was timed here.
+    CHECK(tail(csv_row(rows[0]))==",1,0,4,1,2,1,0,0,,,0,0\n");
+
+    Row row{};
+    CHECK(last(csv_row(row),added)==std::string(27,',')+",0\n");
+    row.data.retry.observe(false);
+    CHECK(last(csv_row(row),added)==",0"+std::string(26,',')+",0\n");
+    row.data=make(false,both,{},Outcome::busy,1200);
+    CHECK(last(csv_row(row),added)==",1,1,0,1,0,0,0,1,200,200,18800,18800"+std::string(15,',')+",0\n");
+    row.data={};
+    row.data.retry.observe(true,true);
+    CHECK(last(csv_row(row),added)==",2,0,0,0,0,0,0,0,,,,,0,0,0,0,0,0,0,,,0,,,0,,,0\n");
+    // Late decisions clamp to zero slack instead of wrapping.
+    row.data=make(false,both,{},Outcome::deadline,due+5);
+    CHECK(!row.data.retry.slack_total && !row.data.retry.slack_min);
+
+    const auto header=csv_header();
+    CHECK(last(header,added)==",readback_retry_mode,readback_eligible,readback_eligible_success"
+        ",readback_eligible_busy,readback_eligible_deadline,readback_eligible_error,readback_eligible_sent"
+        ",readback_miss_to_retry_n,readback_miss_to_retry_mean_ns,readback_miss_to_retry_max_ns"
+        ",readback_retry_slack_mean_ns,readback_retry_slack_min_ns"
+        ",readback_delay_no_submission,readback_delay_elapsed,readback_delay_no_slack"
+        ",readback_delay_waited,readback_delay_timeout,readback_delay_failed"
+        ",readback_wait_requested_n,readback_wait_requested_mean_ns,readback_wait_requested_max_ns"
+        ",readback_wait_n,readback_wait_mean_ns,readback_wait_max_ns"
+        ",readback_wait_oversleep_n,readback_wait_oversleep_mean_ns,readback_wait_oversleep_max_ns"
+        ",miss_retry_wait\n");
+
+    // Slots lost to the wait use the new column. The eight old ones stay zero.
+    Gap gap{};
+    gap.last=1;
+    gap.counts[static_cast<std::size_t>(Phase::retry_wait)]=2;
+    gap.trace[gap.used++]={Phase::retry_wait,2};
+    row_count=0;
+    {
+        Recorder r({1,3440,1440,60,true,false},0,sink);
+        r.record(1,2,Mode::WGC,{},10,gap);
+    }
+    const auto line=csv_row(rows[0]);
+    CHECK(row_count==1 && rows[0].missed==2 && last(line,1)==",2\n");
+    CHECK(line.find(",9:2,0,0,0,0,0,0,0,0,0,,")!=std::string::npos);
+    CHECK(std::count(line.begin(),line.end(),',')==std::count(header.begin(),header.end(),','));
+}
+
 void recording() {
     using namespace fr::perf;
     auto make=[](Outcome outcome) {
@@ -291,8 +595,9 @@ void sent_ticks() {
     auto list=[](const Row& row) {
         const auto line=csv_row(row), header=csv_header();
         CHECK(std::count(line.begin(),line.end(),',')==std::count(header.begin(),header.end(),','));
-        const auto at=line.rfind(',',line.rfind(',')-1);
-        return line.substr(at+1,line.size()-at-2);
+        const auto old=tail(line);
+        const auto at=old.rfind(',',old.rfind(',')-1);
+        return old.substr(at+1,old.size()-at-2);
     };
     Bucket hit{}, repeat{};
     hit.retry.observe(true);
@@ -331,9 +636,13 @@ void sent_ticks() {
 
 int main() {
     options();
+    delayed_options();
     policy();
+    delays();
     capture();
     recording();
     sent_ticks();
+    delayed_capture();
+    delay_recording();
     std::cout << "Readback retry checks passed\n";
 }

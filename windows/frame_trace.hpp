@@ -14,7 +14,8 @@
 namespace fr::perf {
 // Blank in the file means not applicable, -1 unavailable, 0 a measured zero.
 // The signed columns late_ns, selected_schedule_ns and selected_age_ns are
-// never "unavailable". They are blank and selected_state says why.
+// never "unavailable". They are blank and selected_state says why. The same
+// holds for the signed retry_slack_ns, blank without a retry decision.
 using Cell=int64_t;
 inline constexpr Cell absent=INT64_MIN, unavailable=INT64_MIN+1;
 constexpr Cell cell(uint64_t n) noexcept { return static_cast<Cell>(n); }
@@ -108,7 +109,26 @@ struct FrameTick {
     std::array<Cell,3> discards{absent,absent,absent};
     Cell image=absent, invalidated=absent, sent_id=absent, ordinal=absent, video_bytes=absent;
     FrameTimes times;
+    // AC-082. retry_mode is 0 off, 1 immediate, 2 delayed. delay_state follows
+    // readback::DelayState. retry_slack is signed and never "unavailable".
+    Cell retry_mode=absent, eligible=absent, delay_state=absent, retry_due=absent;
+    Cell since_miss=absent, retry_slack=absent;
+    Cell wait_requested=absent, wait=absent, oversleep=absent;
 
+    // at is the time of the retry decision, or zero if there was none.
+    void retried(const readback::Pass& pass,const readback::Delay& d,uint64_t due_ns,uint64_t at) noexcept {
+        eligible=pass.eligible();
+        if (pass.prior()) retry_due=cell(due_ns);
+        if (d.state!=readback::DelayState::none) delay_state=cell(d.state);
+        if (d.waited()) {
+            wait_requested=cell(d.requested);
+            wait=cell(d.duration());
+            oversleep=cell(d.oversleep());
+        }
+        if (!at) return;
+        since_miss=at>pass.missed_at() ? cell(at-pass.missed_at()) : 0;
+        retry_slack=cell(due_ns)-cell(at);
+    }
     void start(uint64_t stream_id,uint32_t rate,uint64_t expected_tick,uint64_t due_ns) noexcept {
         stream=cell(stream_id); fps=cell(uint64_t{rate});
         expected=cell(expected_tick); due=cell(due_ns);
@@ -170,6 +190,12 @@ struct FrameTick {
             const auto& part=times.parts[i++];
             put("",name,part.count ? cell(part.total) : absent);
         });
+        // Appended in build 27. retry_ns above excludes retry_wait_ns.
+        put("","retry_mode",retry_mode); put("","retry_eligible",eligible);
+        put("","retry_delay_state",delay_state); put("","retry_due_ns",retry_due);
+        put("","miss_to_retry_ns",since_miss); put("","retry_slack_ns",retry_slack);
+        put("","retry_wait_requested_ns",wait_requested); put("","retry_wait_ns",wait);
+        put("","retry_wait_oversleep_ns",oversleep);
     }
 };
 static_assert(std::is_trivially_copyable_v<FrameTick>);

@@ -216,7 +216,7 @@ from PowerShell.
 | `./FrameRelay.exe --profile --send-buffer-mib 256` | Request 256 MiB |
 
 Only these sizes are accepted. The option requires `--profile` and follows
-any WGC or probe option. Only `--retry-readback` and then `--frame-trace` can follow the size.
+any WGC or probe option. After the size you may add one readback option for live capture, then an optional final `--frame-trace`.
 Use the same WGC or probe option in the
 baseline. The sender window shows the requested and effective size once a Mac
 connects. If Windows rejects the size or reports a smaller one, the sender
@@ -344,6 +344,59 @@ audio to send, little time passes between the checks. The 10 ms guard limits whe
 a check starts, not how long the copy and video write take, so a retry can still
 contribute to a missed tick.
 
+### Delay the existing readback check (experimental, Windows build 27)
+
+Use a separate launch for each comparison. Exit the sender from the tray between runs.
+Keep the receiver, send buffer and diagnostics the same in both runs.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback --frame-trace
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-delayed --frame-trace
+```
+
+The second command changes the timing of the single retry. For a run without
+diagnostics, use `./FrameRelay.exe --retry-readback-delayed` alone. Both switches
+are process-local and off by default. Combining them, repeating either one or
+using one with a probe is invalid. The receiver needs no update.
+
+In live 60 FPS WGC capture, the delayed mode can wait once when the first
+readback found no ready image, there is a previous image to send, and both an
+older job and a new submission are pending. It targets 1 ms after the first
+miss. Audio service counts toward that interval. The retry still checks only
+older jobs. With only older work, it uses the immediate policy. With no older
+work it skips the retry.
+
+Waiting requires time for the remaining interval plus 10 ms for the usual
+guard and 0.5 ms of extra margin. If there is too little time to wait or the
+timer fails, the normal guard still applies. The sender checks the remaining
+time again before retrying. Windows can wake the thread late. Neither the
+actual delay nor the time needed to copy and send the frame is guaranteed.
+The scheduled timestamps stay fixed. Compare full-run repeats, the following
+tick, skipped slots, game performance and audio continuity before drawing
+conclusions from a successful retry.
+
+Build 27 appends the following diagnostics. Existing columns keep their positions.
+
+- CSV `readback_retry_mode` and frame trace `retry_mode` use 0 for off,
+  1 for immediate and 2 for delayed. Blank means the decision was not reached.
+- `readback_eligible` counts ticks that meet the same work criteria in either
+  active mode, before checking the time budget. Compare `readback_eligible_sent`
+  with `readback_eligible_success` to distinguish local writes from readbacks.
+  Use the per-tick `retry_eligible` flag to inspect the matching source IDs.
+- In the frame trace, `retry_delay_state` is blank without a delay decision.
+  Values are 1 no current submission, 2 interval already elapsed, 3 insufficient
+  margin to wait, 4 timer signalled, 5 timeout, 6 timer failure and 7 stopped.
+  A timeout can return early. Analyze state 5 separately from signalled waits
+  when evaluating the 1 ms target. Check `retry_result` to see if the retry ran.
+- `retry_due_ns` is the next scheduled tick. `miss_to_retry_ns` includes
+  audio service and any wait up to the retry decision. `retry_slack_ns` is
+  the signed time left at that decision. The CSV clamps negative slack to zero.
+  The interval and slack summaries include deadline skips.
+- `retry_wait_requested_ns`, `retry_wait_ns` and `retry_wait_oversleep_ns`
+  show requested time, elapsed time and any excess. These values are blank
+  without a timer attempt. The CSV groups these under `readback_wait*`.
+  The existing `retry_ns` excludes the timer wait.
+
 ### Trace every video tick (experimental, Windows build 26)
 
 Add `--frame-trace` once, as the last option of a valid `--profile` command.
@@ -365,7 +418,7 @@ other two files continue.
   partial line above the footer. No footer means the trace is incomplete.
 - Blank means the field does not apply or the stage did not finish. Check `stage` and
   `outcome` for an interrupted stage. A measured zero is 0. -1 means unavailable, except in the signed
-  columns `late_ns`, `selected_schedule_ns` and `selected_age_ns`. An id of 0 means none.
+  columns `late_ns`, `selected_schedule_ns`, `selected_age_ns` and `retry_slack_ns`. An id of 0 means none.
 - `outcome` is 1 fresh, 2 repeat, 3 synthetic, 4 waiting, 5 blocked, 6 reconfigure,
   7 display reset, 8 aborted, 9 partial video write, 10 video write failed before any
   byte, 11 capture failed. `stage` is the last step entered: 1 wait, 2 checks, 3 capture,
@@ -385,8 +438,8 @@ other two files continue.
 - `image_id` is the picture ready to send. `sent_id` is set only after a complete local
   write, and a repeat names the earlier frame. `invalidated` is 1 if the final source
   check rejected a ready picture and 2 if the retry failed.
-- Join to packets on `stream` and `sent_ordinal` = `ordinal`. The times ending in `_ns`
-  after `video_bytes_accepted` are this tick's share of the CSV stages. They overlap.
+- Join to packets on `stream` and `sent_ordinal` = `ordinal`. The durations from
+  `timer_wait_ns` through `video_send_ns` are this tick's share of the CSV stages. They overlap.
 
 A map result describes the state when checked. The exact GPU completion time is unknown.
 A sent row confirms local socket acceptance. Verify receipt separately on the Mac.
@@ -394,7 +447,8 @@ For blocked ticks (outcome 5), `image_id` may still refer to a discarded picture
 Only outcomes 1–3 represent a complete media write. For WGC use `generation` and
 `sent_id` together. Match `stream` and `tick` to packet stream and video sequence.
 The Windows QPC times `due_ns`, `slot_ns` and `actual_ns` denote the expected deadline,
-the selected tick's scheduled timestamp and the actual start. Subtract the stream
+the selected tick's scheduled timestamp and the actual start. When present,
+`retry_due_ns` is also an absolute QPC timestamp. Subtract the stream
 origin (`slot_ns` minus the integer part of `tick * 1000000000 / fps`) to get
 stream-relative times. Keep the Mac and Windows clocks separate.
 
@@ -568,7 +622,7 @@ activity between writes. A failed final packet may have no completed row.
 See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
 
 Use the exact options and order above. Only the send buffer option (build 24),
-`--retry-readback` (build 25, not with probes) and a final `--frame-trace` (build 26) can be added to these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
+one live readback option (immediate or delayed) and a final `--frame-trace` (build 26) can be added to these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses
@@ -624,11 +678,12 @@ Timing fields use count, mean and maximum in nanoseconds.
   For each skipped slot the sender examines its whole scheduled interval,
   including intervening audio service and the previous tick. `miss_first`
   through `miss_last` are inclusive. `miss_late_ns` is elapsed time since the
-  first missed slot was due. The eight `miss_*` phase counts sum to
+  first missed slot was due. The nine `miss_*` phase counts in build 27 sum to
   `missed_ticks`. In `miss_trace` each run is phase number and length, e.g.
   `4:2|7:1` for two slots spent in audio send followed by a mixed slot. Codes in
   order are 1 control/checks, 2 video processing, 3 audio read, 4 audio send,
-  5 video send, 6 wake overshoot, 7 multiple measured stages, 8 unknown.
+  5 video send, 6 wake overshoot, 7 multiple measured stages, 8 unknown,
+  9 readback timer wait (`miss_retry_wait`, added in build 27).
   Runs beyond the first 16 still contribute to the counts. Their slot count
   appears in `miss_trace_omitted`. Unmeasured gaps are never assigned to
   the next socket write.

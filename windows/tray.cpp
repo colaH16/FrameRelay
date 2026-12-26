@@ -967,13 +967,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         if (std::wcsstr(args, L"--send-buffer"))
             MessageBoxW(nullptr, L"Invalid send buffer option. Nothing was started.\r\n\r\n"
                                  L"Use --profile [one trial option] --send-buffer-mib 32, 128 or 256, "
-                                 L"with the send buffer option last. Only --retry-readback (not with a probe) "
-                                 L"and then --frame-trace can follow it.", title, MB_ICONERROR);
+                                 L"with the send buffer option last. Only one of --retry-readback "
+                                 L"and --retry-readback-delayed (not with a probe) and then --frame-trace can follow it.", title, MB_ICONERROR);
         return ERROR_INVALID_PARAMETER;
     }
     fr::trial::requested = options.mode;
     fr::trial::probe = options.probe;
-    fr::readback::requested = options.retryReadback;
+    fr::readback::requested = options.retryReadback || options.retryReadbackDelayed;
+    fr::readback::delayed = options.retryReadbackDelayed;
     if (std::wcscmp(args, L"--self-test") == 0) {
         // AC-006. Exercise the settings decoder without touching HKCU.
         const auto legacy = Settings::decode(L"local peer");

@@ -29,6 +29,7 @@
 #include "rates.hpp"
 #include "profile.hpp"
 #include "profile_writer.hpp"
+#include "qpc.hpp"
 #include "packet_trace.hpp"
 #include "frame_trace.hpp"
 #include "send_buffer.hpp"
@@ -68,15 +69,21 @@ struct Timer {
         if (arrival && result==WAIT_OBJECT_0+1) return true;
         throw std::runtime_error("Capture timer failed.");
     }
+    // AC-081. One short wait. A failure only means the caller continues early
+    // or late, so it is reported instead of thrown.
+    fr::readback::DelayState pause(uint64_t ns) noexcept {
+        using fr::readback::DelayState;
+        if (!handle) return DelayState::failed;
+        LARGE_INTEGER delay{};
+        delay.QuadPart = -static_cast<long long>((ns+99)/100);
+        if (!SetWaitableTimer(handle,&delay,0,nullptr,nullptr,FALSE)) return DelayState::failed;
+        const auto result=WaitForSingleObject(handle,2);
+        if (result==WAIT_OBJECT_0) return DelayState::waited;
+        CancelWaitableTimer(handle);
+        return result==WAIT_TIMEOUT ? DelayState::timed_out : DelayState::failed;
+    }
 };
-uint64_t now() {
-    static const uint64_t frequency = []{
-        LARGE_INTEGER f; QueryPerformanceFrequency(&f); return uint64_t(f.QuadPart);
-    }();
-    LARGE_INTEGER t; QueryPerformanceCounter(&t);
-    uint64_t ticks = t.QuadPart;
-    return (ticks/frequency)*1'000'000'000+(ticks%frequency)*1'000'000'000/frequency;
-}
+uint64_t now() { return fr::qpc_ns(); }
 sockaddr_in endpoint(const std::string& ip) {
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -539,20 +546,50 @@ bool capture_loop(Session& session) {
         // final source check. Recording only observes the outcome.
         if (result==automatic::Result::Picture && video.opened && !synthetic) {
             const bool retrying=fr::readback::active(fr::readback::requested,fps);
-            if (recorder) sample.retry.observe(retrying);
-            if (trace) trace->row.retry_active=retrying;
+            const bool delayed=retrying && fr::readback::delayed;
+            if (recorder) sample.retry.observe(retrying,delayed);
+            if (trace) {
+                trace->row.retry_active=retrying;
+                trace->row.retry_mode=fr::readback::mode_code(retrying,delayed);
+            }
             if (retrying) {
                 enter(FrameStage::retry);
-                const auto outcome=video.retry_readback(
-                    origin+(tick+1)*1'000'000'000/fps,t,[]{ return now(); });
+                const auto retryDue=origin+(tick+1)*1'000'000'000/fps;
+                const auto pass=video.driver->readback_pass(); // A copy. The retry consumes it.
+                fr::readback::Delay pause{};
+                if (delayed) {
+                    // AC-081. At most one wait, then the ordinary retry below.
+                    pause=video.delay_readback(retryDue,[]{ return now(); },
+                        [&]{ return stop.stop_requested(); },
+                        [&](uint64_t ns){ return timer.pause(ns); });
+                    if (recorder && pause.waited()) {
+                        sample.control.add(pause.begin-verifyStart);
+                        timeline.span(Phase::control,verifyStart,pause.begin);
+                        timeline.span(Phase::retry_wait,pause.begin,pause.end);
+                        verifyStart=pause.end;
+                    }
+                }
+                uint64_t retryAt=0; // Stays 0 without older work to retry.
+                auto outcome=fr::readback::Outcome::unavailable;
+                if (pause.state!=fr::readback::DelayState::stopped)
+                    outcome=video.retry_readback(retryDue,t,[&]{ return retryAt=now(); });
                 if (recorder) {
                     sample.retry.note(outcome);
+                    sample.retry.decide(pass,pause,outcome,retryDue,retryAt);
                     if (fr::readback::attempted(outcome)) {
                         finish(Phase::video,verifyStart,sample.retry.time);
                         verifyStart=now();
                     }
                 }
-                if (trace) trace->row.retry_result=perf::retry_cell(outcome);
+                if (trace) {
+                    trace->row.retry_result=perf::retry_cell(outcome);
+                    trace->row.retried(pass,pause,retryDue,retryAt);
+                }
+                // AC-081. The stop may have arrived during the wait. Send nothing.
+                if (delayed && stop.stop_requested()) {
+                    conclude(FrameOutcome::aborted);
+                    return false;
+                }
                 if (outcome==fr::readback::Outcome::error) {
                     result=automatic::Result::Blocked;
                     if (trace) trace->row.invalidated=2;

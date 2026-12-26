@@ -33,8 +33,41 @@ struct Duration {
 struct RetryStats {
     bool seen{}, enabled{};
     uint64_t no_prior{}, prior_busy{}, success{}, busy{}, deadline{}, errors{};
-    Duration time;
-    void observe(bool on) noexcept { seen=true; enabled=on; }
+    Duration time; // Excludes the wait of the delayed mode.
+    // AC-082. eligible is counted the same way in both modes: a missed first
+    // pass with older work pending and a submission in the same tick.
+    bool delayed{};
+    uint64_t eligible{}, eligible_success{}, eligible_busy{}, eligible_deadline{};
+    uint64_t eligible_errors{}, eligible_sent{};
+    Duration since_miss, wait_requested, wait, oversleep;
+    uint64_t slack_total{}, slack_min{UINT64_MAX}; // Same count as since_miss.
+    std::array<uint64_t,static_cast<std::size_t>(readback::DelayState::stopped)+1> delays{};
+    uint64_t delay_count(readback::DelayState state) const noexcept {
+        return delays[static_cast<std::size_t>(state)];
+    }
+    void observe(bool on,bool late=false) noexcept { seen=true; enabled=on; delayed=late; }
+    // at is the time of the retry decision, or zero if there was none.
+    void decide(const readback::Pass& pass,const readback::Delay& d,readback::Outcome outcome,
+                uint64_t due,uint64_t at) noexcept {
+        using readback::Outcome;
+        if (d.state!=readback::DelayState::none) ++delays[static_cast<std::size_t>(d.state)];
+        if (d.waited()) {
+            wait_requested.add(d.requested);
+            wait.add(d.duration());
+            oversleep.add(d.oversleep());
+        }
+        if (!at) return;
+        since_miss.add(at>pass.missed_at() ? at-pass.missed_at() : 0);
+        const uint64_t slack=due>at ? due-at : 0;
+        slack_total+=slack;
+        slack_min=(std::min)(slack_min,slack);
+        if (!pass.eligible()) return;
+        ++eligible;
+        if (outcome==Outcome::success) ++eligible_success;
+        else if (outcome==Outcome::busy) ++eligible_busy;
+        else if (outcome==Outcome::deadline) ++eligible_deadline;
+        else if (outcome==Outcome::error) ++eligible_errors;
+    }
     void note(readback::Outcome outcome) noexcept {
         using readback::Outcome;
         switch (outcome) {
@@ -53,6 +86,14 @@ struct RetryStats {
         no_prior+=o.no_prior; prior_busy+=o.prior_busy; success+=o.success;
         busy+=o.busy; deadline+=o.deadline; errors+=o.errors;
         time.merge(o.time);
+        delayed=delayed || o.delayed;
+        eligible+=o.eligible; eligible_success+=o.eligible_success;
+        eligible_busy+=o.eligible_busy; eligible_deadline+=o.eligible_deadline;
+        eligible_errors+=o.eligible_errors; eligible_sent+=o.eligible_sent;
+        since_miss.merge(o.since_miss); wait_requested.merge(o.wait_requested);
+        wait.merge(o.wait); oversleep.merge(o.oversleep);
+        slack_total+=o.slack_total; slack_min=(std::min)(slack_min,o.slack_min);
+        for (std::size_t i=0;i<delays.size();++i) delays[i]+=o.delays[i];
     }
 };
 
@@ -246,7 +287,10 @@ public:
             }
             row.video_bytes+=bytes;
             // AC-074. bytes is set only after the source check and full send.
-            if (mode==Mode::WGC && b.retry.success) row.retry_sent.add(tick);
+            if (mode==Mode::WGC && b.retry.success) {
+                row.retry_sent.add(tick);
+                if (b.retry.eligible) ++row.data.retry.eligible_sent;
+            }
         }
         row.data.merge(b);
     }
@@ -276,6 +320,17 @@ inline std::string csv_header() {
        ",readback_retry_busy,readback_retry_deadline,readback_retry_error"
        ",readback_retry_n,readback_retry_mean_ns,readback_retry_max_ns"
        ",readback_retry_sent_ticks,readback_retry_sent_omitted";
+    // AC-082. Appended in build 27.
+    s+=",readback_retry_mode,readback_eligible,readback_eligible_success,readback_eligible_busy"
+       ",readback_eligible_deadline,readback_eligible_error,readback_eligible_sent"
+       ",readback_miss_to_retry_n,readback_miss_to_retry_mean_ns,readback_miss_to_retry_max_ns"
+       ",readback_retry_slack_mean_ns,readback_retry_slack_min_ns"
+       ",readback_delay_no_submission,readback_delay_elapsed,readback_delay_no_slack"
+       ",readback_delay_waited,readback_delay_timeout,readback_delay_failed";
+    header("readback_wait_requested",0);
+    header("readback_wait",0);
+    header("readback_wait_oversleep",0);
+    s+=",miss_retry_wait";
     return s+'\n';
 }
 inline std::string csv_row(const Row& r) {
@@ -297,14 +352,14 @@ inline std::string csv_row(const Row& r) {
     value(r.ticks); value(r.missed); value(r.fresh); value(r.repeats); value(r.video_bytes);
     value(b.acquired); value(b.submitted); value(b.collected); value(b.ring_full);
     value(b.map_busy); value(b.discarded); value(b.gpu_invalid); value(b.gpu_skipped);
-    auto timing=[&](const char*,auto field) {
-        const auto& duration=b.*field;
+    auto span=[&](const Duration& duration) {
         value(duration.count);
         if (duration.count) {
             value(duration.total/duration.count);
             value(duration.peak);
         } else s+=",,";
     };
+    auto timing=[&](const char*,auto field) { span(b.*field); };
     Bucket::durations(timing);
     Bucket::stages(timing);
     Bucket::counters([&](const char*,auto field) { value(b.*field); });
@@ -326,7 +381,7 @@ inline std::string csv_row(const Row& r) {
         s+=std::to_string(run.slots);
     }
     value(r.gap.omitted);
-    for (auto n:r.gap.counts) value(n);
+    for (std::size_t i=0;i<=static_cast<std::size_t>(Phase::unknown);++i) value(r.gap.counts[i]);
     if ((r.mode==Mode::WGC || r.mode==Mode::ProbeWgc) && b.config.status!=trial::Status::absent) {
         value(static_cast<unsigned>(b.config.mode));
         value(static_cast<unsigned>(b.config.status));
@@ -360,6 +415,24 @@ inline std::string csv_row(const Row& r) {
         }
         value(r.retry_sent.omitted());
     } else s.append(11,',');
+    if (retry.seen) value(readback::mode_code(retry.enabled,retry.delayed)); else s+=',';
+    if (retry.seen && retry.enabled) {
+        value(retry.eligible); value(retry.eligible_success); value(retry.eligible_busy);
+        value(retry.eligible_deadline); value(retry.eligible_errors); value(retry.eligible_sent);
+        span(retry.since_miss);
+        if (retry.since_miss.count) {
+            value(retry.slack_total/retry.since_miss.count);
+            value(retry.slack_min);
+        } else s+=",,";
+    } else s.append(11,',');
+    if (retry.seen && retry.enabled && retry.delayed) {
+        using readback::DelayState;
+        for (auto state:{DelayState::no_submission,DelayState::elapsed,DelayState::no_slack,
+                         DelayState::waited,DelayState::timed_out,DelayState::failed})
+            value(retry.delay_count(state));
+        span(retry.wait_requested); span(retry.wait); span(retry.oversleep);
+    } else s.append(15,',');
+    value(r.gap.counts[static_cast<std::size_t>(Phase::retry_wait)]);
     return s+'\n';
 }
 } // namespace fr::perf

@@ -36,6 +36,7 @@
 #include "frame_trace.hpp"
 #include "gpu_profile.hpp"
 #include "profile_writer.hpp"
+#include "qpc.hpp"
 #include "wgc_trial.hpp"
 #include "probe.hpp"
 
@@ -1219,7 +1220,9 @@ struct Capture::Impl {
         }
         frames.begin_pass(false);
         const bool fresh=collect(out,pending);
-        pass.finish(fresh,pending,submitted);
+        // AC-080. Independent of diagnostics.
+        const auto missedAt=!fresh && fr::readback::requested ? fr::qpc_ns() : 0;
+        pass.finish(fresh,pending,submitted,missedAt);
         frames.end_normal(pending);
         if (auto* stats=fr::perf::active) {
             if (!fresh && pending) ++stats->gpu_wait_ticks;
