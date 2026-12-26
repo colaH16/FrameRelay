@@ -1,8 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
-# AC-047/051. Run the same media and control checks in A by default.
-# FR_SPLIT=1 selects B through the source button after the first connection.
+# AC-047/051. Every run first checks the default Split, raised priority and
+# large buffers on the first connection. The source buttons then select the
+# receiver for the media and control checks:
+#   (none)                    Inline
+#   FR_SPLIT=1                Split with normal priority and buffers
+#   FR_QOS=1                  Keep raised priority (with FR_SPLIT=1)
+#   FR_LARGE_BUFFERS=1        Keep large buffers (with FR_SPLIT=1)
+#   FR_DEFAULTS=1             Keep all three without clicking anything
+# FR_TEST_FALLBACK=1 builds the plugin with the simulated faults and
+# FR_LARGE_REDUCED=1, which caps the receive buffer request at 4 MiB.
 if [[ ${FR_TEST_FALLBACK:-} == 1 ]]; then
     "$src/../mac/build.sh" "$@" --test-fallback
 else

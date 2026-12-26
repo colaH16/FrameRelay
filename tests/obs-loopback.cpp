@@ -37,21 +37,33 @@ const bool build7=getenv("FR_BUILD7")!=nullptr;
 const bool control=getenv("FR_CONTROL")!=nullptr;
 const bool trace=getenv("FR_TRACE") && !std::strcmp(getenv("FR_TRACE"),"1");
 const bool trace_fail=trace && getenv("FR_TRACE_FAIL") && !std::strcmp(getenv("FR_TRACE_FAIL"),"1");
-const bool split=getenv("FR_SPLIT") && !std::strcmp(getenv("FR_SPLIT"),"1");
+// Every run checks the default Split, priority and large buffer requests on
+// the first connection. FR_DEFAULTS=1 then keeps them without a single click.
+// Otherwise the flags select the final receiver and an unset flag turns that
+// option off through its button. Without FR_SPLIT the media runs Inline.
+const bool defaults=getenv("FR_DEFAULTS") && !std::strcmp(getenv("FR_DEFAULTS"),"1");
+const bool split=defaults || (getenv("FR_SPLIT") && !std::strcmp(getenv("FR_SPLIT"),"1"));
 const bool fail_setup=getenv("FR_FAIL_SETUP") && !std::strcmp(getenv("FR_FAIL_SETUP"),"1");
 const bool fail_runtime=getenv("FR_FAIL_RUNTIME") && !std::strcmp(getenv("FR_FAIL_RUNTIME"),"1");
 const bool fallback=fail_setup || fail_runtime;
-const bool raise_qos=getenv("FR_QOS") && !std::strcmp(getenv("FR_QOS"),"1");
+const bool raise_qos=defaults || (getenv("FR_QOS") && !std::strcmp(getenv("FR_QOS"),"1"));
 const bool qos_stall=getenv("FR_QOS_STALL")!=nullptr;
 const bool restore_fail=getenv("FR_QOS_RESTORE_FAIL")!=nullptr;
 const bool apply_fail=getenv("FR_QOS_APPLY_FAIL")!=nullptr;
-// The three faults require a FR_TEST_FALLBACK=1 plugin build.
-const bool large=getenv("FR_LARGE_BUFFERS") && !std::strcmp(getenv("FR_LARGE_BUFFERS"),"1");
-const bool large_socket_fail=large && getenv("FR_LARGE_SOCKET_FAIL");
-const bool large_setup_fail=large && getenv("FR_LARGE_SETUP_FAIL");
-const bool large_stall=large && getenv("FR_LARGE_STALL");
+// All faults and FR_LARGE_REDUCED require a FR_TEST_FALLBACK=1 plugin build.
+const bool large=defaults || (getenv("FR_LARGE_BUFFERS") && !std::strcmp(getenv("FR_LARGE_BUFFERS"),"1"));
+const bool large_socket_fail=getenv("FR_LARGE_SOCKET_FAIL")!=nullptr;
+const bool large_setup_fail=getenv("FR_LARGE_SETUP_FAIL")!=nullptr;
+const bool large_stall=getenv("FR_LARGE_STALL")!=nullptr;
+const bool large_reduced=getenv("FR_LARGE_REDUCED")!=nullptr;
 const bool large_fault=large_socket_fail || large_setup_fail || large_stall;
+const bool stall=fail_runtime || qos_stall || large_stall;
+const bool ends_inline=!split || fallback || stall;
+constexpr int requested_buffer=8*1024*1024;
 int large_size=0;
+// Mirror the primary source. Only connections that deliver media count.
+bool connected=false;
+unsigned reconnects=0;
 std::vector<fr::Header> sent;
 bool unread_supported{};
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
@@ -209,7 +221,7 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             auto *mode=obs_properties_get(props,"capture_mode");
             paused &= mode && std::string(obs_property_description(mode)).ends_with("Unavailable");
             paused &= switches_off(props); // AC-047. Speed test interlock.
-            if(raise_qos) paused &= prop(props,"rx_qos").find("Waiting for media")!=std::string::npos;
+            if(raise_qos && !ends_inline && !apply_fail && !restore_fail) paused &= prop(props,"rx_qos").find("Waiting for media")!=std::string::npos;
             if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
             if(!paused || !identity(src))return false;
@@ -305,158 +317,187 @@ static void expect_disconnect(int fd,int timeout) {
     close(fd);
 }
 
-static int switch_to_split(obs_source_t *src,int srv,int fd,bool packed,bool boost) {
-    inject(fd,packed,3,true);
-    expect_label(src,"status","Receiving");
-    expect_label(src,"rx_mode","Active Inline");
-    auto *props=obs_source_properties(src);
-    auto *button=obs_properties_get(props,"rx_switch");
-    const auto warning=prop(props,"rx_warning");
-    require(enabled(props,"rx_switch") && obs_property_get_type(button)==OBS_PROPERTY_BUTTON,
-            "split switch while receiving");
-    require(warning.find("reconnect")!=std::string::npos && warning.find("recording")!=std::string::npos,
-            "missing reconnect and recording warning");
-    require(obs_property_button_clicked(button,src),"split switch rejected");
-    obs_properties_destroy(props);
-    expect_disconnect(fd,1500);
-    fd=connect_client(srv);
-    require(fd>=0,"reconnect after switch");
-    // AC-049. These faults require a test-only plugin build. A setup failure
-    // closes before taking media. A stalled delivery closes after a packet.
-    if(fallback) {
-        if(fail_runtime) {
-            inject(fd,packed,1,true);
-            expect_label(src,"rx_mode","Active Split");
-        }
-        expect_disconnect(fd,2500);
-        expect_label(src,"rx_mode",fail_setup?"Split setup failed":"Split stopped");
-        fd=connect_client(srv);
-        require(fd>=0,"reconnect after split failure");
-    }
-    inject(fd,packed,3,true);
-    expect_label(src,"status","Receiving");
-    expect_label(src,"rx_mode",fallback?"Active Inline":"Active Split");
-    if(!boost)return fd;
-    require(!fallback,"QoS requires active Split");
-    expect_label(src,"rx_qos","Normal");
-    // AC-065. Toggle with a stale click check. Never save priority in settings.
-    auto toggle=[&] {
-        auto *p=obs_source_properties(src);
-        auto *q=obs_properties_get(p,"rx_qos_switch");
-        require(enabled(p,"rx_qos_switch") && obs_property_button_clicked(q,src),"toggle QoS");
-        require(!obs_property_button_clicked(q,src),"stale QoS request");
-        obs_properties_destroy(p);
-        expect_disconnect(fd,1500);
-        fd=connect_client(srv);
-        require(fd>=0,"QoS reconnect");
-        inject(fd,packed,qos_stall?1:3,true);
-        expect_label(src,"status","Receiving");
-        expect_label(src,"rx_mode","Active Split");
-    };
-    toggle();
-    if(qos_stall) {
-        // AC-066. A real Split failure must clear a previously confirmed boost.
-        expect_label(src,"rx_qos","User Initiated request confirmed");
-        expect_disconnect(fd,3000);
-        expect_label(src,"rx_mode","Split stopped");
-        fd=connect_client(srv);
-        require(fd>=0,"reconnect after elevated delivery stall");
-        inject(fd,packed,3,true);
-        expect_label(src,"rx_mode","Active Inline");
-        auto *p=obs_source_properties(src);
-        require(!obs_properties_get(p,"rx_qos_switch"),"priority leaked to Inline");
-        obs_properties_destroy(p);
-    } else if(restore_fail) {
-        // AC-066. The reader is retired, no response is sent under elevated QoS.
-        close(fd);
-        fd=connect_client(srv);
-        require(fd>=0,"restore failure reconnect");
-        inject(fd,packed,3,true);
-        expect_label(src,"rx_qos","Restore failed");
-        expect_label(src,"diagnostics","retired after QoS restore failure: 1");
-        expect_label(src,"rx_mode","Active Split");
-    } else if(apply_fail) {
-        expect_label(src,"rx_qos","Request rejected");
-    } else {
-        expect_label(src,"rx_qos","User Initiated request confirmed");
-        toggle();
-        expect_label(src,"rx_qos","Normal");
-        toggle();
-        expect_label(src,"rx_qos","User Initiated request confirmed");
-    }
-    return fd;
-}
+constexpr const char *split_mode="Requested Split · Active Split";
+constexpr const char *inline_mode="Requested Inline · Active Inline";
+constexpr const char *normal_priority="Receiver priority · Normal";
+constexpr const char *normal_buffers="Large buffers · Normal";
+constexpr const char *raised="User Initiated request confirmed";
 
-// Toggle the socket buffer and FIFO together through the source button. A
-// failed trial must reach a fresh normal Split socket without another click.
-static int exercise_large(obs_source_t *src,int srv,int fd,bool packed) {
-    constexpr int wanted=8*1024*1024;
+static void probe_receive_buffer() {
+    const int wanted=large_reduced?requested_buffer/2:requested_buffer;
     int probe=socket(AF_INET,SOCK_STREAM,0);
     socklen_t length=sizeof large_size;
     require(probe>=0 && !setsockopt(probe,SOL_SOCKET,SO_RCVBUF,&wanted,sizeof wanted) &&
             !getsockopt(probe,SOL_SOCKET,SO_RCVBUF,&large_size,&length),
             "this Mac rejects an 8 MiB SO_RCVBUF (see kern.ipc.maxsockbuf)");
     close(probe);
-    expect_label(src,"rx_large","Normal");
-    auto toggle=[&] {
-        auto *p=obs_source_properties(src);
-        auto *button=obs_properties_get(p,"rx_large_switch");
-        require(prop(p,"rx_warning").find("gap")!=std::string::npos,"missing media gap notice");
-        require(enabled(p,"rx_large_switch") && obs_property_button_clicked(button,src),"toggle large buffers");
-        require(!obs_property_button_clicked(button,src),"stale large buffer request");
-        obs_properties_destroy(p);
-        expect_disconnect(fd,1500);
-    };
-    auto resume=[&](unsigned frames,const char *mode) {
-        fd=connect_client(srv);
-        require(fd>=0,"large buffer reconnect");
-        inject(fd,packed,frames,true);
-        expect_label(src,"status","Receiving");
-        expect_label(src,"rx_mode",mode);
-    };
-    auto active=[&] {
-        expect_label(src,"rx_large","Active");
-        auto *p=obs_source_properties(src);
-        const auto text=prop(p,"rx_large");
-        obs_properties_destroy(p);
-        constexpr std::string_view key="Actual receive buffer ";
-        const auto pos=text.find(key);
-        require(pos!=std::string::npos && std::atoi(text.c_str()+pos+key.size())>=large_size,
-                "effective receive buffer size");
-        std::printf("%s\n",text.c_str());
-    };
-    toggle();
-    if(large_stall) {
-        // The existing watchdog still falls back to Inline and clears the trial.
-        resume(1,"Active Split");
-        active();
-        expect_disconnect(fd,3000);
-        expect_label(src,"rx_mode","Split stopped");
-        resume(3,"Active Inline");
-        auto *p=obs_source_properties(src);
-        require(!obs_properties_get(p,"rx_large_switch"),"large buffers leaked to Inline");
-        obs_properties_destroy(p);
+}
+
+// A new or recreated source shows its requests before it ever connects.
+static void expect_pending_defaults(obs_source_t *src) {
+    expect_label(src,"rx_mode","Requested Split · Active —");
+    expect_label(src,"rx_qos","Raise requested · Waiting for media");
+    expect_label(src,"rx_large","Requested · Queue pending · Receive buffer pending, 8388608 bytes requested");
+    auto *p=obs_source_properties(src);
+    require(switches_off(p),"receiver switches enabled without a connection");
+    obs_properties_destroy(p);
+}
+
+// The socket size is reported apart from the queue and may be reduced.
+static void expect_large_active(obs_source_t *src) {
+    expect_label(src,"rx_large","Requested · Queue active");
+    auto *p=obs_source_properties(src);
+    const auto text=prop(p,"rx_large");
+    obs_properties_destroy(p);
+    constexpr std::string_view key="Actual receive buffer ";
+    const auto pos=text.find(key);
+    require(pos!=std::string::npos,"missing receive buffer size");
+    const int actual=std::atoi(text.c_str()+pos+key.size());
+    require(actual>=large_size,"effective receive buffer size");
+    require((text.find("reduced from 8388608 requested")!=std::string::npos)==(actual<requested_buffer),
+            "reduced receive buffer status");
+    require(!large_reduced || actual<requested_buffer,"FR_LARGE_REDUCED needs FR_TEST_FALLBACK=1");
+    std::printf("%s\n",text.c_str());
+}
+
+static void expect_inline(obs_source_t *src) {
+    auto *p=obs_source_properties(src);
+    require(!obs_properties_get(p,"rx_qos_switch") && !obs_properties_get(p,"rx_large_switch"),
+            "Split options leaked to Inline");
+    require(prop(p,"rx_switch").find("raised priority and large buffers")!=std::string::npos,
+            "Split button does not name its requests");
+    obs_properties_destroy(p);
+}
+
+// Accept the next connection and require media in the expected mode.
+static int resume(obs_source_t *src,int srv,bool packed,const char *mode,unsigned frames=3) {
+    int fd=connect_client(srv);
+    require(fd>=0,"receiver did not connect");
+    if(connected)++reconnects;
+    connected=true;
+    inject(fd,packed,frames,true);
+    expect_label(src,"status","Receiving");
+    expect_label(src,"rx_mode",mode);
+    return fd;
+}
+
+// A simulated setup failure closes the connection before taking any media.
+static void expect_setup_failure(int srv) {
+    int fd=connect_client(srv);
+    require(fd>=0,"connection before setup failure");
+    expect_disconnect(fd,2500);
+}
+
+static void click_switch(obs_source_t *src,int fd,const char *key) {
+    auto *p=obs_source_properties(src);
+    auto *button=obs_properties_get(p,key);
+    const auto warning=prop(p,"rx_warning");
+    for(const char *word:{"reconnect","recording","gap","not saved"})
+        require(warning.find(word)!=std::string::npos,"incomplete receiver warning");
+    require(enabled(p,key) && obs_property_get_type(button)==OBS_PROPERTY_BUTTON &&
+            obs_property_button_clicked(button,src),key);
+    require(!obs_property_button_clicked(button,src),"stale receiver switch accepted");
+    obs_properties_destroy(p);
+    expect_disconnect(fd,1500);
+}
+
+// Follow a request for all three options, either from a new source or from
+// the Split button, through any simulated fault to its fallback.
+static int start_split(obs_source_t *src,int srv,bool packed) {
+    if(fail_setup) {
+        // AC-049. Large buffers fail first, then normal Split, then Inline runs.
+        expect_setup_failure(srv);
+        expect_label(src,"rx_large","reverted to normal");
+        expect_setup_failure(srv);
+        expect_label(src,"rx_mode","Split setup failed");
+        int fd=resume(src,srv,packed,inline_mode);
+        expect_inline(src);
         return fd;
     }
-    if(large_setup_fail) {
-        fd=connect_client(srv);
-        require(fd>=0,"large buffer setup connection");
-        expect_disconnect(fd,2500);
-    }
-    if(large_fault) {
-        resume(3,"Active Split");
+    if(large_setup_fail)expect_setup_failure(srv);
+    int fd=resume(src,srv,packed,split_mode,stall?1:3);
+    expect_label(src,"rx_qos",apply_fail?"Request rejected":raised);
+    if(large_socket_fail || large_setup_fail) {
         expect_label(src,"rx_large",large_socket_fail?"Simulated receive buffer failure":"Media buffer unavailable");
         expect_label(src,"rx_large","reverted to normal");
         return fd;
     }
-    resume(3,"Active Split");
-    active();
-    toggle();
-    resume(3,"Active Split");
-    expect_label(src,"rx_large","Normal");
-    toggle();
-    resume(3,"Active Split");
-    active();
+    expect_large_active(src);
+    if(stall) {
+        // AC-049/066. A stalled delivery clears every request, including a
+        // previously confirmed boost.
+        expect_disconnect(fd,3000);
+        expect_label(src,"rx_mode","Split stopped");
+        fd=resume(src,srv,packed,inline_mode);
+        expect_inline(src);
+    }
+    return fd;
+}
+
+// The very first connection must already use all three options. A fallback
+// survives an ordinary reconnect and only an explicit click tries again.
+static int exercise_defaults(obs_source_t *src,int srv,bool packed) {
+    int fd=start_split(src,srv,packed);
+    if(fallback || stall || large_fault) {
+        const bool to_inline=fallback || stall;
+        close(fd);
+        fd=resume(src,srv,packed,to_inline?inline_mode:split_mode);
+        if(to_inline)expect_inline(src);
+        else expect_label(src,"rx_large","reverted to normal");
+        click_switch(src,fd,to_inline?"rx_switch":"rx_large_switch");
+        return start_split(src,srv,packed);
+    }
+    if(restore_fail) {
+        // AC-066. The reader is retired, no response is sent under elevated QoS.
+        close(fd);
+        fd=resume(src,srv,packed,split_mode);
+        expect_label(src,"rx_qos","Restore failed");
+        expect_label(src,"diagnostics","retired after QoS restore failure: 1");
+        expect_large_active(src);
+    }
+    return fd;
+}
+
+// Reach the receiver selected by the environment through the source buttons.
+// Each option must keep its own state while the other one changes.
+static int select_receiver(obs_source_t *src,int srv,int fd,bool packed) {
+    if(defaults || fallback || stall)return fd;
+    const bool qos_fault=apply_fail || restore_fail;
+    if(!split || (!large_fault && !qos_fault)) {
+        click_switch(src,fd,"rx_switch");
+        fd=resume(src,srv,packed,inline_mode);
+        expect_inline(src);
+        if(!split)return fd;
+        click_switch(src,fd,"rx_switch");
+        fd=start_split(src,srv,packed); // Requests all three again.
+    }
+    auto toggle=[&](const char *key) {
+        click_switch(src,fd,key);
+        fd=resume(src,srv,packed,split_mode);
+    };
+    // AC-065. Never save priority in settings.
+    if(!qos_fault) {
+        toggle("rx_qos_switch");
+        expect_label(src,"rx_qos",normal_priority);
+        if(large_fault)expect_label(src,"rx_large","reverted to normal");
+        else expect_large_active(src);
+        if(raise_qos) {
+            toggle("rx_qos_switch");
+            expect_label(src,"rx_qos",raised);
+        }
+    }
+    if(!large_fault) {
+        const char *priority=apply_fail?"Request rejected":restore_fail?"Restore failed":
+                             raise_qos?raised:normal_priority;
+        toggle("rx_large_switch");
+        expect_label(src,"rx_large",normal_buffers);
+        expect_label(src,"rx_qos",priority);
+        if(large) {
+            toggle("rx_large_switch");
+            expect_large_active(src);
+            expect_label(src,"rx_qos",priority);
+        }
+    }
     return fd;
 }
 
@@ -882,6 +923,7 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     obs_properties_destroy(props);
     fd=connect_client(srv);
     require(fd>=0,"reconnect after lost acknowledgement");
+    ++reconnects;
     report(fd,{fr::Snapshot,0,v6?29u:27u,9000,60,width,height,{},{}});
     inject(fd,false,8,true);
     expect_label(src,"remote_rates","9000 Mbps · 60 fps");
@@ -899,15 +941,16 @@ int main(int argc,char **argv) {
     // 180-second speed test on protocol 6 with the same control fixtures.
     bool cancel=(control && !speed) || getenv("FR_CANCEL")!=nullptr;
     bool packed=getenv("FR_PACKED")!=nullptr;
-    require(!qos_stall || (raise_qos && !trace && !control && !speed && !cancel),
-            "run elevated stall separately");
-    require(!fallback || (split && !trace && !(fail_setup && fail_runtime)),
-            "run one split failure fixture at a time with recording disabled");
-    require(!large || (split && !fallback && !qos_stall && !restore_fail && !apply_fail &&
-            large_socket_fail+large_setup_fail+large_stall<=1),
-            "large buffers need FR_SPLIT=1 and at most one fault");
-    require(!large_stall || (!trace && !control && !speed && !cancel),"run large buffer stall separately");
-    alarm((speed?210:getenv("FR_ERRORS")?40:25)+(large?15:0));
+    require(!(raise_qos || large) || split,"FR_QOS=1 and FR_LARGE_BUFFERS=1 need FR_SPLIT=1");
+    require(fail_setup+fail_runtime+qos_stall+restore_fail+apply_fail+
+            large_socket_fail+large_setup_fail+large_stall<=1,"run one fault at a time");
+    require(!(qos_stall || restore_fail || apply_fail) || raise_qos,"priority faults need FR_QOS=1");
+    require(!large_fault || large,"large buffer faults need FR_LARGE_BUFFERS=1");
+    require(!fallback || (split && !trace),"run split failures with FR_SPLIT=1 and recording disabled");
+    require(!(qos_stall || large_stall) || (!trace && !control && !speed && !cancel),
+            "run delivery stalls separately");
+    alarm((speed?210:getenv("FR_ERRORS")?40:25)+15);
+    probe_receive_buffer();
     if(control) {
         base_get_log_handler(&original_log,&log_context);
         base_set_log_handler(check_log,nullptr);
@@ -934,10 +977,7 @@ int main(int argc,char **argv) {
     auto *src=obs_source_create("framerelay","Test",d,nullptr);
     obs_data_release(d);
     if(!src || !identity(src))return 7;
-    expect_label(src,"rx_mode","Requested Inline"); // AC-047. A is the initial mode.
-    auto *inactive=obs_source_properties(src);
-    require(!enabled(inactive,"rx_switch"),"mode switch enabled without a connection");
-    obs_properties_destroy(inactive);
+    expect_pending_defaults(src); // AC-047. Requested before any connection.
     if(trace) {
         auto *props=obs_source_properties(src);
         require(prop(props,"rx_status").starts_with("Off") && !enabled(props,"rx_start") &&
@@ -977,35 +1017,37 @@ int main(int argc,char **argv) {
             obs_properties_destroy(props);
         }
     }
-    int fd=connect_client(srv);
-    if(fd<0)return 10;
-    if(split)fd=switch_to_split(src,srv,fd,packed,raise_qos);
-    if(raise_qos) {
-        // A separate source created from the live settings still starts Inline.
+    int fd=exercise_defaults(src,srv,packed);
+    fd=select_receiver(src,srv,fd,packed);
+    {
+        // Neither manual changes nor fallbacks reach a source created from
+        // the live settings of this one.
         auto *copy=obs_source_get_settings(src);
         auto *other=obs_source_create("framerelay","Isolated",copy,nullptr);
         obs_data_release(copy);
         require(other,"second source");
-        expect_label(other,"rx_mode","Requested Inline");
-        auto *p=obs_source_properties(other);
-        require(!obs_properties_get(p,"rx_qos_switch"),"QoS exposed on Inline");
-        obs_properties_destroy(p);
-        if(!qos_stall && !apply_fail && !restore_fail) {
+        expect_pending_defaults(other);
+        if(raise_qos && !fallback && !stall && !apply_fail && !restore_fail && !large_fault) {
             // AC-065. Both sources are active and receiving on separate sockets.
+            const auto primary=reconnects;
+            connected=false;
             auto *second=obs_scene_add(scene,other);
-            int other_fd=connect_client(srv);
-            require(second && other_fd>=0,"second source handshake");
-            other_fd=switch_to_split(other,srv,other_fd,packed,false);
+            require(second,"second scene item");
+            int other_fd=start_split(other,srv,packed);
+            click_switch(other,other_fd,"rx_qos_switch");
+            other_fd=resume(other,srv,packed,split_mode);
             inject(fd,packed,3,true);
-            expect_label(src,"rx_qos","User Initiated request confirmed");
-            expect_label(other,"rx_qos","Normal");
-            expect_label(other,"rx_mode","Active Split");
+            expect_label(src,"rx_qos",raised);
+            expect_label(other,"rx_qos",normal_priority);
+            expect_large_active(other);
+            expect_label(other,"diagnostics","Reconnects 1 ");
             obs_sceneitem_remove(second);
             expect_disconnect(other_fd,1500);
+            connected=true;
+            reconnects=primary;
         }
         obs_source_release(other);
     }
-    if(large)fd=exercise_large(src,srv,fd,packed);
     const bool arm_during_stream =trace && !cancel && !speed && !errors;
     if(trace && !arm_during_stream) {
         inject(fd,packed,15,true);
@@ -1021,6 +1063,7 @@ int main(int argc,char **argv) {
         close(fd);
         fd=connect_client(srv);
         if(fd<0)return 19;
+        ++reconnects;
     }
     if(speed || cancel) {
         inject(fd,packed,15,true); // Peaks must come from the resumed stream.
@@ -1030,6 +1073,7 @@ int main(int argc,char **argv) {
         if(poll(&waiting,1,4000)<=0)return 13;
         fd=connect_client(srv);
         if(fd<0)return 14;
+        ++reconnects;
         if(control)report(fd,{fr::Snapshot,0,v6?29u:27u,9000,60,width,height,{},{}});
     }
     // Only count frames after the connection has been re-established.
@@ -1054,12 +1098,13 @@ int main(int argc,char **argv) {
     auto *speed_button=obs_properties_get(props,"speed");
     std::string msg=status?obs_property_description(status):"";
     bool controls=identity(src) && speed_button && obs_property_enabled(speed_button);
-    if(large && !large_stall)
-        require(prop(props,"rx_large").find(large_fault?"reverted to normal":"Active")!=std::string::npos,
-                "large buffer status on resumed media");
-    if(raise_qos && !qos_stall && !large_stall)
+    // Every selection must survive the reconnects and speed test above.
+    if(!ends_inline) {
+        require(prop(props,"rx_large").find(large_fault?"reverted to normal":large?"Queue active":
+                normal_buffers)!=std::string::npos,"large buffer status on resumed media");
         require(prop(props,"rx_qos").find(restore_fail?"Restore failed":apply_fail?"Request rejected":
-                "User Initiated request confirmed")!=std::string::npos,"QoS status on resumed media");
+                raise_qos?raised:normal_priority)!=std::string::npos,"QoS status on resumed media");
+    }
     auto rates=prop(props,"media_stats");
     auto sender=prop(props,"sender_version");
     auto diag=prop(props,"diagnostics");
@@ -1076,13 +1121,12 @@ int main(int argc,char **argv) {
     unsigned long long gaps=999;
     controls &= sscanf(rates.c_str(),"Target 60 fps · Received %lf fps · Media %lf Mbps · Skipped video ticks %llu",
                        &hz,&mbps,&gaps)==3 && hz>0 && mbps>0 && gaps==(errors?2u:0u);
-    // A setup failure occurs before the split connection receives any media.
-    const unsigned qos_reconnects=!raise_qos?0u:apply_fail?1u:(restore_fail||qos_stall)?2u:3u;
-    const unsigned large_reconnects=!large?0u:large_stall?2u:large_fault?1u:3u;
-    const unsigned reconnects=qos_reconnects+large_reconnects+(control ? 2u : speed||cancel||errors ? 1u : 0u)+(split ? 1u : 0u)+(fail_runtime ? 1u : 0u);
+    // FR_DEFAULTS=1 alone must reach all three options without a reconnect.
+    require(!defaults || control || speed || cancel || errors || fallback || stall || large_fault ||
+            restore_fail || !reconnects,"unexpected reconnect with defaults");
     controls &= diag.starts_with("Reconnects "+std::to_string(reconnects)+" ");
     if(!control && !fallback && !qos_stall && !large_fault)controls &= diag.find(errors || restore_fail?"Connection lost":"Last error: none")!=std::string::npos;
-    controls &= rx_mode.find(split && !fallback && !qos_stall && !large_stall?"Active Split":"Active Inline")!=std::string::npos;
+    controls &= rx_mode.find(ends_inline?inline_mode:split_mode)!=std::string::npos;
     controls &= msg.find(hdr?"HDR PQ":"SDR Rec.709")!=std::string::npos;
     controls &= msg.find(channels==8?"7.1":channels==6?"5.1":channels?"Stereo 2.0":"No audio")!=std::string::npos;
     if (channels && outputs!=channels) controls &= msg.find("channel layout")!=std::string::npos;
@@ -1128,13 +1172,14 @@ int main(int argc,char **argv) {
     close(fd);close(srv);
     obs_sceneitem_remove(item);
     obs_scene_release(scene);
-    if(split) {
-        // AC-047. Recreating the source from OBS settings must restore A.
+    {
+        // AC-047. Recreating the source from OBS settings, as an existing scene
+        // does, requests the defaults again whatever this instance used.
         auto *saved=obs_source_get_settings(src);
         auto *recreated=obs_source_create("framerelay","Recreated",saved,nullptr);
         obs_data_release(saved);
         require(recreated,"recreate source from OBS settings");
-        expect_label(recreated,"rx_mode","Requested Inline");
+        expect_pending_defaults(recreated);
         obs_source_release(recreated);
     }
     obs_source_release(src);

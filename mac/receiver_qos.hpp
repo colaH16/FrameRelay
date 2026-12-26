@@ -81,7 +81,7 @@ inline const char *qos_status(QoSState state) noexcept {
     case QoSState::Unavailable: return "Baseline unavailable, unchanged";
     case QoSState::Rejected: return "Request rejected, using original QoS";
     case QoSState::Unverified: return "Request unverified, using original QoS";
-    case QoSState::RestoreFailed: return "Restore failed, reader retired. Using normal Split";
+    case QoSState::RestoreFailed: return "Restore failed, reader retired. Using normal receiver priority";
     }
     return "Unknown";
 }

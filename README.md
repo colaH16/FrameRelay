@@ -149,13 +149,20 @@ After the last idle check, Homebrew handles the normal quit separately. Keep out
 
 ### Mac receiver experiment (plugin build 19 and later)
 
-Use the same Windows sender build and launch options for both paths. New sources and a
-restarted OBS default to **Inline**. The receiver setting is local and
-temporary. It survives reconnects and a speed test on that source.
+In development build 28, every source requests **Split**, **User Initiated**
+receiver priority and **large buffers** on its first connection. This includes
+sources in existing scenes when OBS starts. Check the active settings in source
+properties. Older builds through 24 start in Inline.
+
+You can turn off each option for comparison. Choices survive ordinary reconnects
+and speed tests on that source. Recreating a source or restarting OBS restores
+the three requests. Diagnostics remain off until started manually. The plugin
+does not change Windows launch options. Keep those fixed when comparing paths.
 
 - **Inline** reads and delivers each packet on one worker.
-- **Switch to Split and reconnect** puts conversion and OBS delivery on one
-  separate worker. **Switch to Inline and reconnect** restores the baseline.
+- **Split** moves conversion and OBS delivery to a separate worker.
+  **Switch to Inline and reconnect** restores the baseline. Switching back
+  to Split requests raised priority and large buffers again in one reconnect.
   Both buttons take effect immediately, even if you later cancel Properties.
   **Switch only between recordings. Reconnecting interrupts picture and sound.**
   Finish edits, diagnostics and speed tests before switching.
@@ -178,9 +185,10 @@ does not guarantee a frame in the recording.
 
 ### Compare Split receiver priority (Mac build 23 and later)
 
-Select **Split** in source properties and wait for **Active Split**. Run a
-baseline with **Receiver priority · Normal**. Between recordings, choose
-**Raise receiver priority and reconnect (experimental)**. Both priority
+Wait for **Active Split**. For a baseline, use **Restore normal receiver
+priority and reconnect** if needed and check **Receiver priority · Normal**.
+Between recordings, choose
+**Raise receiver priority and reconnect**. Both priority
 buttons reconnect immediately, interrupting video and sound. Finish edits,
 remote requests, diagnostics and speed tests before changing priority.
 
@@ -223,13 +231,14 @@ connects. If Windows rejects the size or reports a smaller one, the sender
 closes that connection and uses automatic buffering until it exits. The Mac
 reconnects by itself. Treat that run as failed and restart the sender to retry.
 
-**Mac buffers.** Select **Split** and wait until it is active and receiving.
-Between recordings, click **Use large buffers and reconnect (experimental)**.
-This requests an 8 MiB TCP receive buffer and raises the Split queue limit from
+**Mac buffers.** Wait for **Active Split**. Build 28 requests large buffers
+at startup. To re-enable them manually between recordings, choose
+**Use large buffers and reconnect**. This requests an 8 MiB TCP receive buffer and raises the Split queue limit from
 one waiting video frame and 100 ms of audio to 18 frames and 350 ms.
 
-- **Large buffers · Active** also shows the actual receive buffer in bytes.
-  macOS may grant less than 8 MiB. **Pending** means the mode is not yet in use.
+- Check **Queue active** and **Actual receive buffer** separately. macOS may
+  grant less than 8 MiB even with the larger queue active. Build 28 marks a
+  reduced grant and shows both sizes. Pending values are unconfirmed.
 - **Failed, reverted to normal** gives the reason. The source retries with
   normal Split buffers and tries large buffers again only when you click.
   A stalled delivery still falls back to Inline.
@@ -550,8 +559,10 @@ or clock conversion cannot be verified. Coverage gaps, lost events and clock
 errors over 1 ms invalidate the affected interval. Overlaps reject the file.
 A blocked thread alone does not identify a network delay.
 
-For local testing, set `FR_SPLIT=1` for the separate delivery worker and
-omit it for Inline. Set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
+For local testing, set `FR_DEFAULTS=1` to exercise the build 28 defaults
+on the first connection. Without it the harness selects Inline or, with
+`FR_SPLIT=1`, a specific Split variant using `FR_QOS=1` and/or
+`FR_LARGE_BUFFERS=1`. Set `FR_TRACE=1` before the loopback command. Use `FR_TRACE_FAIL=1` with it for a storage failure, or omit both variables for the same stream without tracing. The script isolates diagnostic files in a temporary home inside the test output folder and leaves them there for inspection. With `FR_CONTROL=1`, the simulated peer identifies as build 18 by default, or build 17 with `FR_BUILD17=1`.
 
 ### Windows WGC and TCP diagnostics (build 18 and later)
 

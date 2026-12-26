@@ -89,11 +89,16 @@ int receive_buffer(int fd)
     return !getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &value, &len) && len == sizeof value ? value : -1;
 }
 
+constexpr int large_receive_buffer = 8 * 1024 * 1024;
+
 // Must run before connect, which negotiates the TCP window scale. Returns an
-// empty string on success. A clamped size is accepted and shown as is.
+// empty string on success. A clamped size is accepted and shown as reduced.
 std::string enlarge_receive_buffer(int fd)
 {
-    constexpr int wanted = 8 * 1024 * 1024;
+    int wanted = large_receive_buffer;
+#ifdef FR_TEST_FALLBACK
+    if (std::getenv("FR_LARGE_REDUCED")) wanted /= 2; // Simulates a macOS clamp.
+#endif
     const int before = receive_buffer(fd);
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &wanted, sizeof wanted))
         return "macOS rejected the 8 MiB receive buffer (" +
@@ -378,14 +383,16 @@ class Receiver {
     int socket_fd = -1;
     fr::rx::Writer trace;
     bool traced = false, trace_busy = false;
-    // AC-047. The request belongs to this source instance, never its settings.
-    bool want_split = false, using_split = false;
+    // AC-047. Every instance requests Split, raised priority and large buffers
+    // before its first connection. Manual changes and fallbacks belong to this
+    // instance, never its settings, and nothing turns an option back on by itself.
+    bool want_split = true, using_split = false;
     std::string split_error;
-    bool want_qos = false;
+    bool want_qos = true;
     uint64_t retired_readers = 0;
     QoSState qos_state = QoSState::Idle;
     // Socket buffer and FIFO change together. Never saved in settings.
-    bool want_large = false, large_active = false;
+    bool want_large = true, large_active = false;
     int large_actual = 0;
     std::string large_failure; // Current session only, consumed by run().
     std::string large_error;   // Shown until the next explicit change.
@@ -1080,8 +1087,9 @@ public:
         std::lock_guard guard(lock);
         if (want_split != expected_split || trace.busy() || edits->load() ||
             phase != Phase::Receiving || remote.pending.id || delivery.failed) return false;
+        // Selecting Split requests all three options, as on a new source.
         want_split = !want_split;
-        want_qos = want_large = false;
+        want_qos = want_large = want_split;
         qos_state = QoSState::Idle;
         large_error.clear();
         split_error.clear();
@@ -1227,11 +1235,12 @@ public:
         std::string diagnostics = "Reconnects 0 · Last error: none";
         bool recording = false, can_trace = false;
         std::string trace_status = "Off";
-        bool split = false, can_switch = false, raise = false;
-        bool large = false;
-        std::string buffers = "Large buffers · Normal";
-        std::string priority = "Receiver priority · Normal";
-        std::string mode = "Receiver · Inline";
+        // Without an instance, describe what a new source requests.
+        bool split = true, can_switch = false, raise = true;
+        bool large = true;
+        std::string buffers = "Large buffers · Requested";
+        std::string priority = "Receiver priority · Raise requested";
+        std::string mode = "Receiver · Requested Split · Active —";
     };
 
     Display display()
@@ -1243,15 +1252,22 @@ public:
         out.can_trace = !busy && out.receiving && !remote.pending.id && !edits->load();
         out.split = want_split;
         out.raise = want_qos;
+        out.priority = "Receiver priority · Normal";
         if (want_qos)
             out.priority = std::string("Receiver priority · Raise requested · ") +
                            fr::rx::qos_status(qos_state);
         out.large = want_large;
+        out.buffers = "Large buffers · Normal";
         if (want_large) {
-            out.buffers = std::string("Large buffers · ") + (large_active ? "Active" : "Pending");
-            if (large_actual)
-                out.buffers += " · Actual receive buffer " + std::to_string(large_actual) + " bytes";
-            if (large_active) out.buffers += " · Up to 18 waiting video frames and 350 ms audio";
+            // The queue can be active while macOS grants a smaller socket buffer.
+            out.buffers = std::string("Large buffers · Requested · ") + (large_active ?
+                "Queue active, up to 18 waiting video frames and 350 ms audio" : "Queue pending");
+            const auto wanted = std::to_string(large_receive_buffer);
+            if (!large_actual)
+                out.buffers += " · Receive buffer pending, " + wanted + " bytes requested";
+            else
+                out.buffers += " · Actual receive buffer " + std::to_string(large_actual) + " bytes" +
+                    (large_actual < large_receive_buffer ? ", reduced from " + wanted + " requested" : "");
         } else if (!large_error.empty()) {
             out.buffers = "Large buffers · Failed, reverted to normal · " + large_error;
         }
@@ -1351,12 +1367,15 @@ obs_properties_t *properties(void *context)
     obs_property_text_set_info_word_wrap(mode, true);
     auto *mode_warning = obs_properties_add_text(props, "rx_warning",
         "Changing receiver mode, priority or buffers reconnects immediately and leaves a gap in "
-        "video and audio, including in recordings. Large buffers can add delay and memory use. "
-        "Split is experimental. New sources start in Inline mode.", OBS_TEXT_INFO);
+        "video and audio, including in recordings. Sources start with Split, raised priority and "
+        "large buffers requested each time they are created or OBS starts. Your changes are not "
+        "saved. An option that fails is not retried until you change it. Large buffers can add "
+        "delay and memory use. Split is experimental.", OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(mode_warning, true);
     obs_property_text_set_info_type(mode_warning, OBS_TEXT_INFO_WARNING);
     auto *change = obs_properties_add_button2(props, "rx_switch",
-        state.split ? "Switch to Inline and reconnect" : "Switch to Split and reconnect",
+        state.split ? "Switch to Inline and reconnect" :
+                      "Switch to Split with raised priority and large buffers, and reconnect",
         [](obs_properties_t *p, obs_property_t *, void *data) {
             auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
             return data && edit && edit->switch_available &&
@@ -1368,7 +1387,7 @@ obs_properties_t *properties(void *context)
         obs_property_text_set_info_word_wrap(label, true);
         auto *button = obs_properties_add_button2(props, "rx_qos_switch",
             state.raise ? "Restore normal receiver priority and reconnect" :
-                          "Raise receiver priority and reconnect (experimental)",
+                          "Raise receiver priority and reconnect",
             [](obs_properties_t *p, obs_property_t *, void *data) {
                 auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
                 return data && edit && edit->switch_available && edit->requested_split &&
@@ -1379,7 +1398,7 @@ obs_properties_t *properties(void *context)
         obs_property_text_set_info_word_wrap(label, true);
         button = obs_properties_add_button2(props, "rx_large_switch",
             state.large ? "Restore normal buffers and reconnect" :
-                          "Use large buffers and reconnect (experimental)",
+                          "Use large buffers and reconnect",
             [](obs_properties_t *p, obs_property_t *, void *data) {
                 auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
                 return data && edit && edit->switch_available && edit->requested_split &&
