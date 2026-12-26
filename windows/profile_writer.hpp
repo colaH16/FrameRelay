@@ -4,9 +4,10 @@ namespace fr::perf {
 struct Row;
 struct Packet;
 struct FrameTick;
+struct GpuEvent;
 
 // Main thread only, before starting / after joining all senders.
-void start_writer(bool frame_trace) noexcept;
+void start_writer(bool frame_trace, bool gpu_trace) noexcept;
 void stop_writer() noexcept;
 bool writer_self_test() noexcept;
 
@@ -18,4 +19,9 @@ void enqueue_packet(const Packet&) noexcept;
 // AC-076. False unless requested and its own file could be created.
 bool tracing_frames() noexcept;
 void enqueue_frame(const FrameTick&) noexcept;
+// Build 28. Same rules, with a separate file and failure boundary.
+bool tracing_gpu() noexcept;
+void enqueue_gpu(const GpuEvent&) noexcept;
+// Both use the tick and candidate ids, even if the other file failed.
+inline bool tracing_ticks() noexcept { return tracing_frames() || tracing_gpu(); }
 }

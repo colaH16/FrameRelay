@@ -34,7 +34,9 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include "frame_trace.hpp"
+#include "gpu_fence.hpp"
 #include "gpu_profile.hpp"
+#include "gpu_trace.hpp"
 #include "profile_writer.hpp"
 #include "qpc.hpp"
 #include "wgc_trial.hpp"
@@ -480,6 +482,10 @@ struct Capture::Impl {
     bool dirty = false; // source holds a window image not yet submitted
     // AC-077. Only observes. Inactive for the desktop, probes and normal runs.
     fr::perf::FrameSource frames;
+    // Build 28. Active only for WGC with --gpu-trace. The fence is also null in
+    // the baseline arm and where it is unavailable.
+    fr::perf::GpuJobs jobs;
+    std::unique_ptr<fr::perf::FenceObserver> fence;
 
     Impl()
     {
@@ -514,7 +520,7 @@ struct Capture::Impl {
 
     explicit Impl(HWND target) : window(target)
     {
-        if (fr::trial::probe==fr::trial::Probe::off && fr::perf::tracing_frames()) frames.begin();
+        if (fr::trial::probe==fr::trial::Probe::off && fr::perf::tracing_ticks()) frames.begin();
         const DpiScope dpi;
         if (!window)
             throw automatic::CaptureError("Window handle is null");
@@ -587,6 +593,7 @@ struct Capture::Impl {
     ~Impl()
     {
         close_window_session();
+        close_gpu_trace();
         if (item && closedToken.value != 0) {
             try {
                 item.Closed(closedToken);
@@ -616,6 +623,35 @@ struct Capture::Impl {
             }
             pool=nullptr;
         }
+    }
+
+    // Build 28. A failure here only leaves the diagnosis incomplete.
+    void open_gpu_trace() noexcept
+    {
+        using fr::trial::GpuTrace;
+        const auto arm = fr::trial::gpu_trace;
+        if (!window || arm == GpuTrace::off || !fr::perf::tracing_gpu()) return;
+        auto state = fr::perf::absent, error = fr::perf::absent;
+        if (arm == GpuTrace::fence) {
+            fr::perf::FenceState opened{};
+            HRESULT hr = S_OK;
+            fence = fr::perf::FenceObserver::open(device.Get(), context.Get(), opened, hr);
+            state = fr::perf::cell(opened);
+            if (FAILED(hr)) error = fr::perf::error_cell(hr);
+        }
+        jobs.open(fr::perf::enqueue_gpu, arm, frames.current(), state, error);
+    }
+
+    // Ends every open job once. Waits neither for the GPU nor for the observer.
+    void close_gpu_trace() noexcept
+    {
+        if (!jobs.active()) return;
+        fr::perf::FenceTotals totals;
+        if (fence)
+            totals = fence->close([&](const fr::perf::FenceNote& note) { jobs.fence(note); });
+        gpu.close([&](const fr::perf::GpuReading& reading) { jobs.sampled(reading); });
+        jobs.close(oldest, pending, fence ? &totals : nullptr);
+        fence.reset();
     }
 
     Impl(const Impl&) = delete;
@@ -763,6 +799,7 @@ struct Capture::Impl {
         else
             start_duplication();
         create_resources();
+        open_gpu_trace();
         ready = true;
     }
 
@@ -894,7 +931,9 @@ struct Capture::Impl {
     void copy_source(ID3D11Texture2D* texture, const D3D11_BOX* box)
     {
         auto* stats = fr::perf::active;
-        if (stats) gpu.begin_copy(context.Get(), *stats, pending < kRingSize);
+        auto sample = fr::perf::SampleState::unavailable;
+        if (stats) sample = gpu.begin_copy(context.Get(), *stats, pending < kRingSize);
+        if (jobs.active()) jobs.copying(fr::qpc_ns(), sample);
         context->CopySubresourceRegion(source.Get(), 0, 0, 0, 0, texture, 0, box);
         if (stats) gpu.stamp(context.Get(), 1);
     }
@@ -1090,6 +1129,12 @@ struct Capture::Impl {
     {
         auto* stats = fr::perf::active;
         const auto start = stats ? fr::perf::clock_ns() : 0;
+        const bool traced = jobs.active();
+        const auto stamp = [traced](fr::perf::Cell& at) noexcept {
+            if (traced) at = fr::perf::cell(fr::qpc_ns());
+        };
+        fr::perf::GpuSubmission job;
+        if (traced) job = jobs.start(fr::qpc_ns());
         ID3D11ShaderResourceView* srv = sourceView.Get();
         ID3D11UnorderedAccessView* uav = packedView.Get();
         ID3D11Buffer* constants = params.Get();
@@ -1107,12 +1152,17 @@ struct Capture::Impl {
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 
         if (stats) gpu.stamp(context.Get(), 4);
+        stamp(job.readback_copy);
         context->CopyResource(staging[(oldest + pending) % kRingSize].Get(), packed.Get());
         if (stats) {
             gpu.stamp(context.Get(), 5);
-            gpu.finish(context.Get(), true);
+            gpu.finish(context.Get(), true, job.job);
         }
+        if (fence) fence->signal(job);
+        stamp(job.flush);
         context->Flush(); // DO_NOT_WAIT polling does not guarantee submission
+        stamp(job.flushed);
+        if (fence) fence->watch(job);
         ++pending;
         submittedAny = true;
         frames.submitted((oldest + pending - 1) % kRingSize);
@@ -1121,6 +1171,10 @@ struct Capture::Impl {
             stats->submit.add(fr::perf::clock_ns() - start);
             ++stats->submitted;
         }
+        if (traced) {
+            const auto slot = (oldest + pending - 1) % kRingSize;
+            jobs.submitted(job, slot, frames.submitted_id(slot), pending);
+        }
     }
 
     // Delivers the newest finished slot among the oldest count and drops
@@ -1128,15 +1182,25 @@ struct Capture::Impl {
     bool collect(std::vector<uint8_t>& out, std::size_t count)
     {
         auto* stats = fr::perf::active;
+        const bool traced = jobs.active();
         return fr::readback::collect_newest(oldest, pending, count, kRingSize,
             [&](std::size_t slot, std::size_t older) {
             ID3D11Buffer* buffer = staging[slot].Get();
             D3D11_MAPPED_SUBRESOURCE mapped{};
             frames.attempt();
             const auto mapStart = stats ? fr::perf::clock_ns() : 0;
+            const auto mapBegin = traced ? fr::qpc_ns() : 0;
             const HRESULT hr =
                 context->Map(buffer, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            const auto mapEnd = traced ? fr::qpc_ns() : 0;
             if (stats) stats->map.add(fr::perf::clock_ns() - mapStart);
+            if (traced) {
+                using fr::perf::MapOutcome;
+                const bool busy = hr == DXGI_ERROR_WAS_STILL_DRAWING;
+                jobs.mapped(slot, mapBegin, mapEnd,
+                    busy ? MapOutcome::busy : FAILED(hr) ? MapOutcome::error : MapOutcome::success,
+                    !busy && FAILED(hr) ? fr::perf::error_cell(hr) : fr::perf::absent);
+            }
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
                 frames.busy();
                 if (stats) ++stats->map_busy;
@@ -1154,6 +1218,7 @@ struct Capture::Impl {
                 stats->discarded += older; // Older staging slots superseded by this one.
             }
             frames.collected(oldest, older);
+            jobs.collected(oldest, older);
             return true;
         });
     }
@@ -1166,6 +1231,7 @@ struct Capture::Impl {
         if (!window || fr::trial::probe!=fr::trial::Probe::off || out.empty() || !count)
             return false;
         frames.begin_pass(true);
+        jobs.begin_pass(true);
         const bool found=collect(out,count);
         frames.end_retry(pending);
         if (!found) return false;
@@ -1195,8 +1261,13 @@ struct Capture::Impl {
             if (!shader) select_mode(false);
             initialize();
         }
+        jobs.enter();
+        // Takes over what the observer has already seen. One atomic load.
+        if (fence) fence->harvest([&](const fr::perf::FenceNote& note) { jobs.fence(note); });
         if (auto* stats = fr::perf::active) {
-            gpu.poll(device.Get(), context.Get(), *stats);
+            gpu.poll(device.Get(), context.Get(), *stats, [&](const fr::perf::GpuReading& reading) {
+                if (jobs.active()) jobs.sampled(reading, fr::perf::cell(fr::qpc_ns()));
+            });
             if (pending == kRingSize) ++stats->ring_full;
         }
         bool submitted=false;
@@ -1219,6 +1290,7 @@ struct Capture::Impl {
             submitted = true;
         }
         frames.begin_pass(false);
+        jobs.begin_pass(false);
         const bool fresh=collect(out,pending);
         // AC-080. Independent of diagnostics.
         const auto missedAt=!fresh && fr::readback::requested ? fr::qpc_ns() : 0;

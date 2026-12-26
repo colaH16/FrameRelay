@@ -267,6 +267,9 @@ public:
     void enter() noexcept {
         if (auto* r=row()) { r->generation=cell(generation); r->image=cell(image); }
     }
+    // For the GPU trace. The candidate last submitted to a slot, 0 for none.
+    uint64_t current() const noexcept { return generation; }
+    uint64_t submitted_id(std::size_t slot) const noexcept { return slots[slot]; }
 
     // A drain counts as failed until it ends.
     void begin_drain(bool before_tick) noexcept {
@@ -380,15 +383,16 @@ inline constexpr uint64_t frame_footer_reserve=96;
 // One producer for the process, one file worker. push() never waits. After the
 // size limit or a write failure the worker keeps discarding, so that the
 // footer has the exact loss. A missing footer means incomplete output.
-template<std::size_t Capacity>
-class FrameQueue {
+// Row needs row and lost_before. Line formats it on the worker.
+template<class Row,std::size_t Capacity,std::string (*Line)(const Row&)>
+class TraceQueue {
     static_assert(Capacity>0);
     static constexpr uint64_t closed=uint64_t{1}<<63;
-    std::array<FrameTick,Capacity> slots{};
+    std::array<Row,Capacity> slots{};
     std::atomic<uint64_t> published{0}, consumed{0};
     uint64_t attempts=0, dropped=0, pending_loss=0; // Producer only until finish().
 public:
-    bool push(const FrameTick& tick) noexcept {
+    bool push(const Row& tick) noexcept {
         ++attempts;
         const auto i=published.load();
         if (i-consumed.load()>=Capacity) {
@@ -429,7 +433,7 @@ public:
             uint64_t batch=0;
             try {
                 while (state==FrameEnd::stop && i<last && lines.size()<65536) {
-                    const auto line=frame_line(slots[static_cast<std::size_t>(i%Capacity)]);
+                    const auto line=Line(slots[static_cast<std::size_t>(i%Capacity)]);
                     if (used+lines.size()+line.size()+frame_footer_reserve>limit) {
                         state=FrameEnd::cap;
                         break;
@@ -460,4 +464,5 @@ public:
         return store(footer) && state!=FrameEnd::failure;
     }
 };
+template<std::size_t Capacity> using FrameQueue=TraceQueue<FrameTick,Capacity,frame_line>;
 } // namespace fr::perf

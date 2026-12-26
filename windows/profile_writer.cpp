@@ -2,6 +2,7 @@
 #include "profile.hpp"
 #include "packet_trace.hpp"
 #include "frame_trace.hpp"
+#include "gpu_trace.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -131,18 +132,20 @@ bool write_text(HANDLE file, const std::string& text) noexcept {
         && n==text.size();
 }
 
-struct FrameWriter {
-    FrameQueue<4096> queue;
+template<class Queue>
+struct TraceWriter {
+    Queue queue;
     std::atomic<bool> running{false};
     std::thread thread;
-    ~FrameWriter() {
+    ~TraceWriter() {
         if (thread.joinable()) {
             queue.finish();
             thread.join();
         }
     }
 };
-std::unique_ptr<FrameWriter> frames;
+std::unique_ptr<TraceWriter<FrameQueue<4096>>> frames;
+std::unique_ptr<TraceWriter<GpuQueue<8192>>> gpu;
 
 // Each optional sidecar has its own failure boundary and cannot fill the
 // summary queue or stop the other. Senders start only after initialization.
@@ -164,12 +167,14 @@ void start_packets(const GUID& id) noexcept {
     } catch (...) {}
 }
 
-void start_frames(const GUID& id) noexcept {
+template<class Queue>
+void start_trace(const GUID& id,const wchar_t* suffix,std::string (*columns)(),
+                 std::unique_ptr<TraceWriter<Queue>>& target) noexcept {
     try {
-        auto trace=create_log(id,L".frames.tsv");
-        const auto header=frame_header();
+        auto trace=create_log(id,suffix);
+        const auto header=columns();
         if (!trace || !write_text(trace.get(),header)) return;
-        auto worker=std::make_unique<FrameWriter>();
+        auto worker=std::make_unique<TraceWriter<Queue>>();
         worker->running.store(true);
         worker->thread=std::thread([p=worker.get(),file=std::move(trace),used=header.size()] {
             try {
@@ -179,12 +184,12 @@ void start_frames(const GUID& id) noexcept {
             } catch (...) {}
             p->running.store(false);
         });
-        frames=std::move(worker);
+        target=std::move(worker);
     } catch (...) {}
 }
 }
 
-void start_writer(bool frame_trace) noexcept
+void start_writer(bool frame_trace, bool gpu_trace) noexcept
 {
     if (writer)
         return;
@@ -201,7 +206,8 @@ void start_writer(bool frame_trace) noexcept
         if (!next->running.load()) return;
         writer = std::move(next);
         start_packets(id);
-        if (frame_trace) start_frames(id);
+        if (frame_trace) start_trace(id,L".frames.tsv",frame_header,frames);
+        if (gpu_trace) start_trace(id,L".gpu.tsv",gpu_header,gpu);
     } catch (...) {
         // No output file or worker is required to stream.
     }
@@ -238,8 +244,19 @@ void enqueue_frame(const FrameTick& tick) noexcept
     if (tracing_frames()) frames->queue.push(tick);
 }
 
+bool tracing_gpu() noexcept
+{
+    return gpu && gpu->running.load();
+}
+
+void enqueue_gpu(const GpuEvent& event) noexcept
+{
+    if (tracing_gpu()) gpu->queue.push(event);
+}
+
 void stop_writer() noexcept
 {
+    gpu.reset();
     frames.reset();
     packets.reset();
     writer.reset();

@@ -399,7 +399,7 @@ bool capture_loop(Session& session) {
     static std::atomic<uint64_t> streams{0};
     std::optional<perf::Recorder> recorder;
     perf::Bucket sample{};
-    if (perf::enabled() || perf::tracing_packets() || perf::tracing_frames()) {
+    if (perf::enabled() || perf::tracing_packets() || perf::tracing_ticks()) {
         sampler.cursor.stream=++streams;
         if (perf::tracing_packets()) {
             int bytes=0, len=sizeof(bytes);
@@ -474,10 +474,10 @@ bool capture_loop(Session& session) {
         row.times=perf::FrameTimes::of(sample).since(timesBefore);
     };
     while (!stop.stop_requested()) {
-        if (recorder && perf::tracing_frames()) timesBefore=perf::FrameTimes::of(sample);
+        if (recorder && perf::tracing_ticks()) timesBefore=perf::FrameTimes::of(sample);
         const auto controlStart=recorder ? now() : 0;
         if (session.poll()) return true;
-        if (recorder && !perf::enabled() && !perf::tracing_packets() && !perf::tracing_frames())
+        if (recorder && !perf::enabled() && !perf::tracing_packets() && !perf::tracing_ticks())
             recorder.reset();
         finish(Phase::control,controlStart,sample.control);
         const uint64_t deadline=origin+tick*1'000'000'000/fps;
@@ -491,7 +491,7 @@ bool capture_loop(Session& session) {
         std::optional<perf::Bind> binding;
         if (recorder) binding.emplace(&sample);
         std::optional<perf::FrameScope<decltype(close_trace)>> trace;
-        if (recorder && perf::tracing_frames()) {
+        if (recorder && perf::tracing_ticks()) {
             trace.emplace(perf::enqueue_frame,close_trace);
             trace->row.start(sampler.cursor.stream,fps,tick,deadline);
         }

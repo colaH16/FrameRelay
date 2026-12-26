@@ -964,7 +964,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
-        if (std::wcsstr(args, L"--send-buffer"))
+        if (std::wcsstr(args, L"--gpu-trace"))
+            MessageBoxW(nullptr, L"Invalid GPU trace option. Nothing was started.\r\n\r\n"
+                                 L"Use --profile [other options] --gpu-trace baseline --frame-trace, or fence "
+                                 L"instead of baseline. Both must be last, in this order, and not with a probe.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--send-buffer"))
             MessageBoxW(nullptr, L"Invalid send buffer option. Nothing was started.\r\n\r\n"
                                  L"Use --profile [one trial option] --send-buffer-mib 32, 128 or 256, "
                                  L"with the send buffer option last. Only one of --retry-readback "
@@ -973,6 +978,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     }
     fr::trial::requested = options.mode;
     fr::trial::probe = options.probe;
+    fr::trial::gpu_trace = options.gpuTrace;
     fr::readback::requested = options.retryReadback || options.retryReadbackDelayed;
     fr::readback::delayed = options.retryReadbackDelayed;
     if (std::wcscmp(args, L"--self-test") == 0) {
@@ -1061,7 +1067,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (options.sendBufferMib) send_buffer_status(fr::send_buffer::trial.text());
     refresh(hwnd, NIM_ADD);
 
-    if (options.profile) fr::perf::start_writer(options.frameTrace);
+    if (options.profile) fr::perf::start_writer(options.frameTrace,
+                                                 options.gpuTrace != fr::trial::GpuTrace::off);
     const auto saved = store.load();
     if (saved.valid()) {
         {

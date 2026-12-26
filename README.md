@@ -224,7 +224,7 @@ from PowerShell.
 | `./FrameRelay.exe --profile --send-buffer-mib 256` | Request 256 MiB |
 
 Only these sizes are accepted. The option requires `--profile` and follows
-any WGC or probe option. After the size you may add one readback option for live capture, then an optional final `--frame-trace`.
+any WGC or probe option. After the size you may add one readback option for live capture, then optional GPU tracing for live capture (build 28) followed by `--frame-trace` or just the final `--frame-trace`.
 Use the same WGC or probe option in the
 baseline. The sender window shows the requested and effective size once a Mac
 connects. If Windows rejects the size or reports a smaller one, the sender
@@ -461,6 +461,70 @@ the selected tick's scheduled timestamp and the actual start. When present,
 origin (`slot_ns` minus the integer part of `tick * 1000000000 / fps`) to get
 stream-relative times. Keep the Mac and Windows clocks separate.
 
+### Trace GPU completion for WGC (experimental, Windows build 28)
+
+Compare these commands in separate runs. Use the same scene and sender settings.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback --gpu-trace baseline --frame-trace
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback --gpu-trace fence --frame-trace
+```
+
+Place one GPU option immediately before the final `--frame-trace` on a live
+`--profile` command. Synthetic probes are incompatible. Neither mode persists.
+Both write a separate numeric `.gpu.tsv` for WGC with the same file stem, 64 MiB
+limit and loss/footer rules as the frame trace. A run using only desktop
+duplication has no WGC jobs. Keep these local files private.
+
+Baseline (arm 1) records submissions, existing GPU samples and readback
+attempts. Fence (arm 2) also asks D3D11 to signal after the staging copy,
+before the usual Flush. An independent observer records when it sees completion.
+Compare the two modes for observer overhead before interpreting the results.
+
+Join by run, `stream`, `generation` and `job`. Use `submit_tick` for the
+submission and `tick` for the event's reporting turn. Slots can be reused.
+A new source image need not be submitted on the tick that copied it.
+Within a generation, match `candidate_id` against `submitted_id`, `image_id`
+and `sent_id` in `.frames.tsv` to check selection, repetition and transmission.
+
+| kind | Event | Interpretation |
+| --- | --- | --- |
+| 1 | Open | Check arm and fence availability for this generation. |
+| 2 | Submit | `begin_qpc_ns` is entry to submission, `flush_qpc_ns` and `end_qpc_ns` bracket Flush. `source_copy_qpc_ns` may be on an earlier tick. |
+| 3 | Map | Pass 1 is the initial read, 2 the retry. Results 1–3 mean success, busy or error. |
+| 4 | Discard | Result 1 means a newer result won, 2 means capture closed. |
+| 5 | Fence | Result 1 means observed, 2 device removed, 3 unknown on shutdown. `fence_batch` counts jobs seen together. |
+| 6 | GPU sample | Use only result 1 and a valid `gpu_hz`. Other results mean disjoint, invalid, failed, unavailable or outstanding, in that order. |
+| 7 | Close | Check totals, unresolved jobs, overflows and errors before reporting coverage. |
+
+For a successful observation, subtract the submission start from the fence
+row's `end_qpc_ns`. This upper bound includes notification and scheduling
+delay. A successful Map can be earlier. Report such cases separately.
+For GPU samples, divide the differences of timestamp pairs 0–1, 2–3 and
+4–5 by `gpu_hz` for source copy, packing and staging copy in seconds.
+Keep GPU timestamps separate from CPU times. The remaining time cannot
+identify GPU queue delay by itself.
+
+Check `fence_state` on submits in the fence arm and the same codes in
+the open row's `result`. Values 1–7 mean ready,
+unsupported, setup failed, full, signal failed, notification failed or disabled.
+Check `gpu_sample` in both arms. Values 1–5 mean sampled, not due, no
+same-tick copy, skipped or unavailable. Count missing observations separately
+and report the overlap between valid samples and slow reads.
+
+State 8 means all four observer slots are in use, retiring or quarantined.
+The active WGC capture uses one observer and can track 64 outstanding jobs.
+An older generation may still be retiring. A slot with an unresolved
+notification at timeout is quarantined for the rest of this process.
+`fence_events_abandoned` counts quarantined slots across the process at capture close.
+It excludes any
+later timeout. Unobserved jobs can include work that finished before the
+observer had a chance to run. Treat the trace as incomplete in these cases.
+The GPU log has an 8,192-row queue. Exit normally after each short run and
+check its footer. The fence arm adds work to the CPU submission path, so
+compare the individual timestamps and game performance as well as submission
+time.
+
 ### Mac receiver diagnostics (plugin build 18 and later)
 
 1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
@@ -633,7 +697,7 @@ activity between writes. A failed final packet may have no completed row.
 See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
 
 Use the exact options and order above. Only the send buffer option (build 24),
-one live readback option (immediate or delayed) and a final `--frame-trace` (build 26) can be added to these commands. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
+one live readback option (immediate or delayed) and a final `--frame-trace` (build 26) can be added to these commands. For live capture, build 28 also accepts `--gpu-trace baseline` or `--gpu-trace fence` immediately before `--frame-trace`. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses

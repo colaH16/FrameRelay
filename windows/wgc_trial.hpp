@@ -10,8 +10,11 @@
 namespace fr::trial {
 enum class Mode { normal, interval8, pool3, interval12 };
 enum class Probe { off, none, wgc };
+// Values are written to the GPU trace.
+enum class GpuTrace { off, baseline, fence };
 inline Mode requested = Mode::interval8;
 inline Probe probe = Probe::off;
+inline GpuTrace gpu_trace = GpuTrace::off;
 
 struct Options {
     bool profile{}, invalid{};
@@ -21,6 +24,7 @@ struct Options {
     bool retryReadback{};
     bool retryReadbackDelayed{}; // Never together with retryReadback.
     bool frameTrace{};
+    GpuTrace gpuTrace{}; // Only together with frameTrace.
 };
 constexpr Options parse(std::wstring_view args) noexcept {
     // AC-076. Once, as the last option of an otherwise valid profile command.
@@ -29,9 +33,22 @@ constexpr Options parse(std::wstring_view args) noexcept {
     if (const auto at=args.find(L"--frame-trace"); at!=args.npos) {
         if (!at || at-1+frames.size()!=args.size() || !args.ends_with(frames))
             return {false,true};
-        auto options=parse(args.substr(0,at-1));
-        if (!options.profile) return {false,true};
+        // Build 28. Once, directly before the frame trace option. Anything
+        // after the first occurrence other than one exact value is rejected.
+        // Everywhere else the option is unknown and therefore invalid.
+        auto rest=args.substr(0,at-1);
+        auto gpu=GpuTrace::off;
+        if (const auto first=rest.find(L"--gpu-trace"); first!=rest.npos) {
+            const auto option=rest.substr(first);
+            if (option==L"--gpu-trace baseline") gpu=GpuTrace::baseline;
+            else if (option==L"--gpu-trace fence") gpu=GpuTrace::fence;
+            if (gpu==GpuTrace::off || !first || rest[first-1]!=L' ') return {false,true};
+            rest=rest.substr(0,first-1);
+        }
+        auto options=parse(rest);
+        if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
         options.frameTrace=true;
+        options.gpuTrace=gpu;
         return options;
     }
     // AC-073/080. Valid alone, or once at either end of a live profile command.
