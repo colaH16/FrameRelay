@@ -2,6 +2,8 @@
 
 A Beam-based alternative to NDI Screen Capture for streaming HDR video and 7.1 surround audio from Windows to OBS on macOS.
 
+[FrameRelay · Project overview (cola16)](https://dev.cola16.app/#framerelay)
+
 **Experimental build.** This project pairs a Windows tray application with an Apple Silicon OBS input source. The Windows sender captures the primary desktop and the default playback device. It does not require OBS on Windows. The pair uses a dedicated TCP protocol and cannot connect to stock NDI or Beam receivers.
 
 ## Before you start
