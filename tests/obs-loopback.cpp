@@ -27,6 +27,24 @@
 #include <vector>
 
 static void trace_click(obs_source_t *, bool);
+static void require(bool,const char *);
+
+// AC-096. Observe the actual OBS rebuild signal, independently of reads made
+// through obs_source_properties() by these tests.
+class PropertyUpdates {
+    signal_handler_t *signals;
+    std::atomic_uint count{0};
+    static void increment(void *data, calldata_t *) {
+        ++static_cast<PropertyUpdates *>(data)->count;
+    }
+public:
+    explicit PropertyUpdates(obs_source_t *src) : signals(obs_source_get_signal_handler(src)) {
+        signal_handler_connect(signals,"update_properties",increment,this);
+    }
+    ~PropertyUpdates() { signal_handler_disconnect(signals,"update_properties",increment,this); }
+    void reset() { count=0; }
+    unsigned value() const { return count.load(); }
+};
 
 namespace {
 constexpr unsigned width=3440, height=1440;
@@ -119,7 +137,8 @@ void write_all(int fd,const void *data,size_t bytes) {
         bytes-=n;p+=n;
     }
 }
-void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_t *arm=nullptr) {
+void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_t *arm=nullptr,
+            PropertyUpdates *updates=nullptr) {
     std::vector<uint32_t> frame(fr::stride(width)/4*height);
     for(unsigned row=0;row<height;row++){
         auto p=frame.data()+row*fr::stride(width)/4;
@@ -153,6 +172,8 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_
     for(unsigned k=0;k<frames;k++){
         uint64_t stamp=start+uint64_t(k)*1000000000/60;
         os_sleepto_ns(stamp);
+        // Allow the first status/format and any explicit trace action to settle.
+        if (updates && k==50) updates->reset();
         if (arm && k==12) {
             // Start within the continuous stream. A standalone warmup would
             // insert a timestamp discontinuity into the OBS output test.
@@ -195,23 +216,53 @@ static bool enabled(obs_properties_t *p,const char *name) {
 static bool switches_off(obs_properties_t *p) {
     return !enabled(p,"rx_switch") && !enabled(p,"rx_qos_switch") && !enabled(p,"rx_large_switch");
 }
-static bool click(obs_source_t *src) {
+// AC-097. Repeated clicks on Prepare must not send a single byte.
+static bool click(obs_source_t *src,int fd) {
     auto *p=obs_source_properties(src);
     auto *button=obs_properties_get(p,"speed");
-    bool ok=button && obs_property_enabled(button);
-    if(ok) obs_property_button_clicked(button,src);
+    auto *confirm=obs_properties_get(p,"speed_confirm");
+    pollfd pending{fd,POLLIN,0};
+    bool ok=enabled(p,"speed") && confirm && !enabled(p,"speed_confirm") &&
+        !obs_property_button_clicked(confirm,src) && obs_property_button_clicked(button,src) &&
+        obs_property_button_clicked(button,src) && enabled(p,"speed_confirm") && !poll(&pending,1,20);
+    if(ok && getenv("FR_SPEED_EXPIRE")) {
+        // Keep media flowing across the five-second socket timeout so this
+        // checks expiry on the same connection, independently of reconnect.
+        const auto start=os_gettime_ns();
+        for (unsigned i=1; i<=3; ++i) {
+            os_sleepto_ns(start+3000000000ULL*i);
+            inject(fd,getenv("FR_PACKED")!=nullptr,1,true);
+        }
+        os_sleepto_ns(start+10100000000ULL);
+        ok=obs_property_button_clicked(confirm,src) && !enabled(p,"speed_confirm") &&
+            std::string_view(obs_property_description(confirm)).starts_with("Confirmation expired") &&
+            !poll(&pending,1,20) &&
+            obs_property_button_clicked(button,src);
+    }
+    // Starting and then abandoning an edit invalidates even another open dialog.
+    auto *other=obs_source_properties(src);
+    auto *draft=obs_data_create();
+    obs_data_set_string(draft,"local","127.");
+    obs_property_modified(obs_properties_get(other,"local"),draft);
+    obs_data_release(draft);
+    obs_properties_destroy(other);
+    ok=ok && !obs_property_button_clicked(confirm,src) && !poll(&pending,1,20) &&
+        obs_property_button_clicked(button,src) && obs_property_button_clicked(confirm,src) &&
+        !obs_property_button_clicked(confirm,src);
     obs_properties_destroy(p);
     return ok;
 }
 static std::string prop(obs_properties_t *,const char *);
 static bool benchmark(obs_source_t *src,int fd,bool cancel) {
-    if(!identity(src) || !click(src)) return false;
+    if(!identity(src) || !click(src,fd)) return false;
     char cmd{};
     if(recv(fd,&cmd,1,0)!=1 || cmd!='B')return false;
     fr::Header h{fr::signature,fr::Speed,0,0,0,0,0,0};
     write_all(fd,&h,sizeof h);
     std::array<char,12500> data{};
     uint64_t start=os_gettime_ns();
+    PropertyUpdates updates(src);
+    auto *progress=obs_source_properties(src);
     for(int i=0;i<18200;i++){
         os_sleepto_ns(start+i*10000000ULL);
         if(i==30) {
@@ -224,20 +275,30 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             if(raise_qos && !ends_inline && !apply_fail && !restore_fail) paused &= prop(props,"rx_qos").find("Waiting for media")!=std::string::npos;
             if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
-            if(!paused || !identity(src))return false;
+            require(paused && identity(src),"paused speed test state");
+            updates.reset();
         }
-        if(cancel && i==50) {
+        if(i==140) {
+            require(updates.value()==0,"AC-096 speed counter triggered a rebuild");
+            require(obs_property_button_clicked(obs_properties_get(progress,"stats_refresh"),src) &&
+                    prop(progress,"speed_result").starts_with("Running (") &&
+                    prop(progress,"speed_result").find("Average")!=std::string::npos,
+                    "AC-096 speed progress on demand");
+        }
+        if(cancel && i==150) {
             auto *editing=obs_source_properties(src);
             auto *draft=obs_source_get_settings(src);
             obs_data_set_string(draft,"local","127.");
             obs_property_modified(obs_properties_get(editing,"local"),draft);
             obs_data_release(draft);
-            bool cancelled=obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
+            bool cancelled=enabled(editing,"speed") && !obs_properties_get(editing,"speed_confirm") &&
+                obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
             obs_properties_destroy(editing);
-            if(!cancelled)return false;
+            require(cancelled,"cancel while editing");
         }
         if(send(fd,data.data(),data.size(),0)<=0)break;
     }
+    obs_properties_destroy(progress);
     usleep(100000);
     auto *props=obs_source_properties(src);
     auto *result=obs_properties_get(props,"speed_result");
@@ -548,6 +609,8 @@ static void trace_click(obs_source_t *src,bool start) {
             obs_property_text_type(status)==OBS_TEXT_INFO,"trace status property");
     const char *key=start?"rx_start":"rx_stop";
     auto *button=obs_properties_get(props,key);
+    auto *first=obs_properties_first(props);
+    require(first==button && obs_property_next(&first) && first==status,"AC-096 diagnostics first");
     require(button && obs_property_get_type(button)==OBS_PROPERTY_BUTTON && enabled(props,key) &&
             !enabled(props,start?"rx_stop":"rx_start"),"trace button interlock");
     require(obs_property_button_clicked(button,src),"trace button rejected");
@@ -777,6 +840,9 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
     if (v6) obs_data_set_bool(draft,"remote_capture",capture);
     obs_properties_apply_settings(props,draft);
     obs_data_release(draft);
+    // AC-096. Refresh keeps draft values and the original session/revision.
+    require(obs_property_button_clicked(obs_properties_get(props,"stats_refresh"),src) &&
+            !enabled(props,"speed") && !enabled(props,"remote_refresh"),"refresh during remote draft");
     require(prop(props,"remote_preview").find(preview)!=std::string::npos,"format preview");
     require(enabled(props,"remote_apply")==fits,"apply availability");
     obs_property_button_clicked(obs_properties_get(props,"remote_apply"),src);
@@ -977,6 +1043,11 @@ int main(int argc,char **argv) {
     auto *src=obs_source_create("framerelay","Test",d,nullptr);
     obs_data_release(d);
     if(!src || !identity(src))return 7;
+    auto *generic=obs_get_source_properties("framerelay");
+    require(generic && !obs_property_button_clicked(obs_properties_get(generic,"speed"),src) &&
+            !obs_property_button_clicked(obs_properties_get(generic,"speed_confirm"),src),
+            "AC-097 type-only properties cannot authorize speed tests");
+    obs_properties_destroy(generic);
     expect_pending_defaults(src); // AC-047. Requested before any connection.
     if(trace) {
         auto *props=obs_source_properties(src);
@@ -995,11 +1066,13 @@ int main(int argc,char **argv) {
     if(errors)reject_bad_endpoints(srv);
     obs_set_output_source(0,obs_scene_get_source(scene));
     if(errors) {
+        PropertyUpdates failures(src);
         for (int protocol : {6,5,4}) for (int fault=0;fault<3;fault++) {
             int bad_fd=handshake(srv,fr::hello6);
             if(protocol<6)bad_fd=downgrade(srv,bad_fd,fr::hello5);
             if(protocol==4)bad_fd=downgrade(srv,bad_fd,fr::hello4);
             if(bad_fd<0)return 16;
+            failures.reset();
             auto bad_id=fr::identity("1.2.3","7");
             bad_id[0]='?';
             if(fault==2) {
@@ -1010,6 +1083,8 @@ int main(int argc,char **argv) {
             close(bad_fd);
             usleep(180000);
             auto *props=obs_source_properties(src);
+            // The first error and subsequent changes must update an open form.
+            if(fault!=1) require(failures.value()>0,"AC-096 missed connection error transition");
             auto diagnostic=prop(props,"diagnostics");
             std::printf("Fault: %s\n",diagnostic.c_str());
             if(diagnostic.find(fault==2?"timed out":"Invalid or incomplete")==std::string::npos ||
@@ -1057,9 +1132,12 @@ int main(int argc,char **argv) {
         trace_click(src,true);
     }
     if(control)fd=exercise_control(src,srv,fd);
+    obs_properties_t *prior_session=nullptr;
     if(errors){
         inject(fd,packed,10,true);
         usleep(100000);
+        prior_session=obs_source_properties(src);
+        require(obs_property_button_clicked(obs_properties_get(prior_session,"speed"),src),"arm before disconnect");
         close(fd);
         fd=connect_client(srv);
         if(fd<0)return 19;
@@ -1079,7 +1157,11 @@ int main(int argc,char **argv) {
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
     good = visible = 0;
-    inject(fd,packed,count,false,arm_during_stream ? src : nullptr);
+    {
+        PropertyUpdates updates(src);
+        inject(fd,packed,count,false,arm_during_stream ? src : nullptr,&updates);
+        require(updates.value()==0,"AC-096 media counters triggered a rebuild");
+    }
     usleep(350000);
     if(cancel) {
         // Rebuild after Cancel with a still-uncommitted address and a live
@@ -1135,8 +1217,12 @@ int main(int argc,char **argv) {
     obs_properties_destroy(props);
     if(trace && !trace_fail)trace_click(src,false);
     if(errors) {
-        // An edited IP must not cause the statistics refresh to rebuild
-        // the dialog. The underlying rates must still decay during a stall.
+        // AC-097. An old confirmation never targets the next socket.
+        require(!obs_property_button_clicked(obs_properties_get(prior_session,"speed_confirm"),src),
+                "stale speed confirmation");
+        obs_properties_destroy(prior_session);
+        // AC-096. Settle any explicit diagnostics stop before sampling.
+        if(trace) usleep(250000);
         auto *editing=obs_source_properties(src);
         auto *draft=obs_data_create();
         obs_data_set_string(draft,"local","127.0.0.1");
@@ -1147,16 +1233,15 @@ int main(int argc,char **argv) {
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
         controls &= switches_off(editing);
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"rx_switch"),src);
-        std::atomic_uint updates{0};
-        auto count_updates=+[](void *opaque,calldata_t *) { ++*static_cast<std::atomic_uint *>(opaque); };
-        auto *signals=obs_source_get_signal_handler(src);
-        signal_handler_connect(signals,"update_properties",count_updates,&updates);
+        PropertyUpdates updates(src);
         usleep(2100000);
-        controls &= updates.load()==0;
+        controls &= updates.value()==0;
+        controls &= obs_property_button_clicked(obs_properties_get(editing,"stats_refresh"),src);
+        controls &= switches_off(editing) &&
+            prop(editing,"media_stats").find("Received 0.0 fps · Media 0.00 Mbps")!=std::string::npos;
         obs_properties_destroy(editing);
-        usleep(200000);
-        controls &= updates.load()>0;
-        signal_handler_disconnect(signals,"update_properties",count_updates,&updates);
+        usleep(1150000);
+        controls &= updates.value()==0;
         auto *idle=obs_source_properties(src);
         auto stalled=prop(idle,"media_stats");
         std::printf("Stalled: %s\n",stalled.c_str());

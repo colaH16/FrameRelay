@@ -16,7 +16,10 @@ struct DeliveryStats {
     // One session at a time. A worker is always joined before another starts.
     std::atomic<bool> cancel{}, failed{};
     std::atomic<uint64_t> since{}, completed{}, discarded{}, waits{}, wait_ns{}, max_wait_ns{};
+    // Publish a coherent waiting-only pair to the dock without locking the reader.
+    std::atomic<uint64_t> waiting{};
     void reset() noexcept {
+        waiting = 0;
         cancel = failed = false;
         since = completed = discarded = waits = wait_ns = max_wait_ns = 0;
     }
@@ -61,6 +64,9 @@ class Delivery {
     uint64_t queued_bytes{};
     bool busy{}, stopping{};
     Packet *awaiting_header{};
+    void publish_depth() noexcept {
+        stats.waiting.store((uint64_t(video_count) << 32) | audio_frames, std::memory_order_relaxed);
+    }
     // Producer only, and only while recording. Restarts with each recording.
     struct Meter {
         uint64_t token{}, video{}, audio{}, bytes{}, saturated{}, saturated_ns{}, drains{}, drain_ns{};
@@ -90,6 +96,7 @@ class Delivery {
             queued_bytes -= p.header.size;
             if (audio(p)) audio_frames -= p.header.frames;
             else --video_count;
+            publish_depth();
             busy = true;
             cv.notify_all();
             lock.unlock();
@@ -166,6 +173,7 @@ public:
         }
         cv.notify_all();
         worker.join();
+        stats.waiting = 0;
         stats.since = 0;
     }
 
@@ -205,6 +213,7 @@ public:
         else ++video_count;
         queued_bytes += p.header.size;
         queue[(front + count++) % slots] = &p;
+        publish_depth();
         if (token) {
             p.row.queue_depth = count;
             // Occupancy only rises here, so this observes every peak.

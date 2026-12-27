@@ -124,10 +124,12 @@ static void split_progress_and_order()
         auto &first = prepare(delivery, expected[0]);
         CHECK(submit(delivery, first));
         gate.wait_until_entered();
+        CHECK(stats.waiting == 0);
         CHECK(submit(delivery, prepare(delivery, expected[1])));
         auto &pending_video = prepare(delivery, expected[2]);
         CHECK(&pending_video != &first && submit(delivery, pending_video));
         auto &third_video = prepare(delivery, expected[3]);
+        CHECK(stats.waiting == ((uint64_t{1} << 32) | 480));
         CHECK(&third_video != &pending_video && &third_video != &first);
         CHECK(stats.completed == 0 && stats.discarded == 0);
 
@@ -139,6 +141,7 @@ static void split_progress_and_order()
         CHECK(producer.get());
         CHECK(submit(delivery, prepare(delivery, expected[4])));
         CHECK(delivery.drain());
+        CHECK(stats.waiting == 0);
         CHECK(stats.completed == expected.size() && stats.discarded == 0 && !stats.failed);
         CHECK(stats.wait_ns > 0 && stats.max_wait_ns > 0 && stats.max_wait_ns <= stats.wait_ns);
         CHECK(rows.size() == expected.size() && delivered == expected.size());

@@ -9,6 +9,7 @@ elif [[ $# != 4 ]]; then
 fi
 src="$(cd "$(dirname "$0")" && pwd)"
 obs="$1/libobs"
+qt="${FR_QT_ROOT:?Set FR_QT_ROOT to the Qt SDK matching OBS}"
 frameworks="$3/Contents/Frameworks"
 bundle="$4/FrameRelay.plugin"
 contents="$bundle/Contents"
@@ -23,7 +24,9 @@ build=$(plutil -extract CFBundleVersion raw "$src/Info.plist")
 xcrun clang++ -arch arm64 -std=c++20 -O3 -fvisibility=hidden -Wall -Wextra \
     -isystem "$obs" -isystem "$1/frontend/api" -isystem "$2" -I "$4/include" \
     -DFR_VERSION=\"$version\" -DFR_BUILD=\"$build\" \
-    ${test_flags[@]+"${test_flags[@]}"} -bundle "$src/receiver.cpp" -F "$frameworks" -framework libobs -framework CoreFoundation "$frameworks/obs-frontend-api.dylib" \
+    ${test_flags[@]+"${test_flags[@]}"} -bundle "$src/receiver.cpp" "$src/monitor.cpp" \
+    -F "$qt/lib" -framework QtWidgets -framework QtGui -framework QtCore \
+    -F "$frameworks" -framework libobs -framework CoreFoundation "$frameworks/obs-frontend-api.dylib" \
     -Wl,-rpath,@executable_path/../Frameworks -o "$contents/MacOS/FrameRelay"
 cp "$src/Info.plist" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"

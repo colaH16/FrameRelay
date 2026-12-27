@@ -4,6 +4,7 @@
 #include "remote.hpp"
 #include "receive_trace.hpp"
 #include "delivery.hpp"
+#include "monitor.hpp"
 #include "receiver_qos.hpp"
 #include "output_activity.hpp"
 #include "output_lock.hpp"
@@ -257,12 +258,20 @@ struct SpeedStats {
 // OBS recreates every widget on update_properties. Pause that signal while
 // an address edit is pending, without pausing counters or using draft IPs.
 // Properties can outlive the source, so the guard owns no Receiver pointer.
+struct Edits {
+    std::atomic_uint pending{0};
+    std::atomic<uint64_t> epoch{0};
+};
+
 struct EditGuard {
-    std::shared_ptr<std::atomic_uint> count;
+    std::shared_ptr<Edits> edits;
     std::string local, sender;
     bool dirty = false, trace_available = false, switch_available = false, requested_split = false;
     bool requested_qos = false, requested_large = false;
     uint64_t session = 0;
+    // AC-097. A confirmation belongs to this dialog and this connection.
+    uint64_t armed_epoch = 0;
+    std::chrono::steady_clock::time_point deadline{};
     fr::Report saved{};
     int protocol = 5;
     uint32_t mbps = 0, fps = 0;
@@ -272,15 +281,37 @@ struct EditGuard {
     void hold(bool pending)
     {
         if (pending == dirty) return;
-        if (pending) ++*count;
-        else --*count;
+        if (pending) {
+            ++edits->pending;
+            ++edits->epoch;
+            deadline = {};
+        } else {
+            --edits->pending;
+        }
         dirty = pending;
     }
     ~EditGuard() { hold(false); }
 
-    void buttons(obs_properties_t *props)
+    void protect_controls(obs_properties_t *props)
     {
         hold(address_edit || editing);
+        // Cancel and Stop stay available even during an address edit.
+        if (auto *confirm = obs_properties_get(props, "speed_confirm")) {
+            obs_property_set_enabled(obs_properties_get(props, "speed"), enabled && !dirty);
+            if (dirty) obs_property_set_enabled(confirm, false);
+        }
+        if (auto *p = obs_properties_get(props, "rx_start"))
+            obs_property_set_enabled(p, !dirty && trace_available);
+        if (auto *p = obs_properties_get(props, "rx_switch"))
+            obs_property_set_enabled(p, switch_available && !dirty);
+        for (auto key : {"rx_qos_switch", "rx_large_switch"})
+            if (auto *p = obs_properties_get(props, key))
+                obs_property_set_enabled(p, requested_split && switch_available && !dirty);
+    }
+
+    void buttons(obs_properties_t *props)
+    {
+        protect_controls(props);
         auto *button = obs_properties_get(props, "remote_edit");
         obs_property_set_description(button, editing ? "Discard Windows edits" : "Edit Windows settings");
         obs_property_set_enabled(button, enabled && !address_edit);
@@ -291,16 +322,6 @@ struct EditGuard {
         obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
             enabled && editing && !address_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
-        if (auto *p = obs_properties_get(props, "rx_switch"))
-            obs_property_set_enabled(p, switch_available && !dirty);
-        for (auto key : {"rx_qos_switch", "rx_large_switch"})
-            if (auto *p = obs_properties_get(props, key))
-                obs_property_set_enabled(p, requested_split && switch_available && !dirty);
-        if (enabled) {
-            obs_property_set_enabled(obs_properties_get(props, "speed"), !dirty);
-            if (auto *p = obs_properties_get(props, "rx_start"))
-                obs_property_set_enabled(p, !dirty && trace_available);
-        }
     }
 
     static bool changed(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
@@ -310,14 +331,7 @@ struct EditGuard {
         e.address_edit = e.local != obs_data_get_string(settings, "local") ||
                          e.sender != obs_data_get_string(settings, "sender");
         if (!e.saved.revision) {
-            e.hold(e.address_edit);
-            if (auto *p = obs_properties_get(props, "rx_switch"))
-                obs_property_set_enabled(p, e.switch_available && !e.dirty);
-            for (auto key : {"rx_qos_switch", "rx_large_switch"})
-                if (auto *p = obs_properties_get(props, key))
-                    obs_property_set_enabled(p, e.requested_split && e.switch_available && !e.dirty);
-            if (auto *p = obs_properties_get(props, "rx_start"))
-                obs_property_set_enabled(p, !e.dirty && e.trace_available);
+            e.protect_controls(props);
             return false;
         }
         // OBS applies source settings once while constructing each dialog.
@@ -349,7 +363,12 @@ struct EditGuard {
     }
 };
 
+// Distinguish this module from other loaded builds with the same input ID.
+char receiver_type;
+std::atomic<uint64_t> next_instance{1};
+
 class Receiver {
+    const uint64_t instance = next_instance.fetch_add(1, std::memory_order_relaxed);
     obs_source_t *source;
     std::mutex lock;
     std::condition_variable changed;
@@ -367,7 +386,7 @@ class Receiver {
     fr::Remote remote;
     bool force_refresh = false;
     std::string sender_label, last_error;
-    const std::shared_ptr<std::atomic_uint> edits = std::make_shared<std::atomic_uint>(0);
+    const std::shared_ptr<Edits> edits = std::make_shared<Edits>();
     uint64_t reconnects = 0;
     bool connected_once = false;
     uint32_t target_fps = 0;
@@ -382,7 +401,7 @@ class Receiver {
     uint64_t generation = 0;
     int socket_fd = -1;
     fr::rx::Writer trace;
-    bool traced = false, trace_busy = false;
+    bool traced = false, trace_busy = false, trace_active = false, trace_failed = false;
     // AC-047. Every instance requests Split, raised priority and large buffers
     // before its first connection. Manual changes and fallbacks belong to this
     // instance, never its settings, and nothing turns an option back on by itself.
@@ -411,6 +430,8 @@ class Receiver {
 
     void disconnected_locked()
     {
+        if (phase != Phase::Offline || using_split || !sender_label.empty() || remote.current.revision ||
+            remote.pending.id || large_active || large_actual) refresh = true;
         if (testing_locked()) speed_result = "Incomplete. Test interrupted.";
         phase = Phase::Offline;
         if (qos_state == QoSState::Raised || qos_state == QoSState::AlreadyHigh)
@@ -421,7 +442,6 @@ class Receiver {
         sender_label.clear();
         if (remote.current.revision) force_refresh = true;
         remote.disconnect();
-        refresh = true;
     }
 
     // Only the worker closes the descriptor. Stop commands invalidate any
@@ -432,6 +452,7 @@ class Receiver {
         ++generation;
         if (socket_fd >= 0) shutdown(socket_fd, SHUT_RDWR);
         disconnected_locked();
+        refresh = true;
         status.clear();
         changed.notify_one();
     }
@@ -476,9 +497,9 @@ class Receiver {
                 if (stats.elapsed == stats.duration && !stats.total)
                     return "Speed test received no data. Retrying.";
                 speed_result = stats.summary();
-                refresh = true;
                 if (stats.elapsed == stats.duration) {
                     phase = Phase::Finished;
+                    refresh = true;
                     blog(LOG_INFO, "[FrameRelay] %s", speed_result.c_str());
                     return "Speed test complete. Reconnecting.";
                 }
@@ -711,10 +732,15 @@ class Receiver {
                     if (generation != session) return {};
                     const auto previous_revision = remote.current.revision;
                     const auto previous_mode = remote.current.active;
+                    const bool dimensions_changed = remote.current.width != report.width ||
+                                                    remote.current.height != report.height;
+                    const auto previous_devices = remote.devices;
                     if (!remote.accept(report, restart)) return "Invalid Windows report.";
                     if (restart || previous_revision != report.revision || previous_mode != report.active)
                         cursor.boundary();
-                    refresh = true;
+                    if (report.id || previous_revision != report.revision || previous_mode != report.active ||
+                        dimensions_changed || previous_devices != remote.devices)
+                        refresh = true;
                     if (restart) {
                         clear_media_locked();
                         phase = Phase::Offline;
@@ -1056,8 +1082,7 @@ public:
                 auto now = Clock::now();
                 if (now-window >= 1s) {
                     media.publish(std::chrono::duration_cast<std::chrono::nanoseconds>(now-window).count());
-                    window = now;
-                    refresh = true;
+                    window = now; // AC-096. Publish for the dock without rebuilding OBS widgets.
                 }
             }
             // A blocked output must return before the worker can reuse its
@@ -1071,11 +1096,15 @@ public:
                 reset_locked();
                 last_error = "Windows settings reply timed out.";
             }
-            if (const bool busy = trace.busy(); trace_busy != busy) {
+            // Capture expiry (active -> saving) independently of final file close.
+            const bool busy = trace.busy(), recording = trace.active() != 0, failed = trace.failed();
+            if (trace_busy != busy || trace_active != recording || trace_failed != failed) {
                 trace_busy = busy;
+                trace_active = recording;
+                trace_failed = failed;
                 refresh = true;
             }
-            if (!refresh || (edits->load() && !force_refresh)) return;
+            if (!refresh || (edits->pending.load() && !force_refresh)) return;
             force_refresh = false;
             refresh = false;
         }
@@ -1085,7 +1114,7 @@ public:
     bool switch_mode(bool expected_split)
     {
         std::lock_guard guard(lock);
-        if (want_split != expected_split || trace.busy() || edits->load() ||
+        if (want_split != expected_split || trace.busy() || edits->pending.load() ||
             phase != Phase::Receiving || remote.pending.id || delivery.failed) return false;
         // Selecting Split requests all three options, as on a new source.
         want_split = !want_split;
@@ -1101,7 +1130,7 @@ public:
     {
         std::lock_guard guard(lock);
         if (!want_split || !using_split || expected != want_qos || trace.busy() ||
-            edits->load() || phase != Phase::Receiving || remote.pending.id || delivery.failed)
+            edits->pending.load() || phase != Phase::Receiving || remote.pending.id || delivery.failed)
             return false;
         want_qos = !want_qos;
         qos_state = QoSState::Idle;
@@ -1113,7 +1142,7 @@ public:
     {
         std::lock_guard guard(lock);
         if (!want_split || !using_split || expected != want_large || trace.busy() ||
-            edits->load() || phase != Phase::Receiving || remote.pending.id || delivery.failed)
+            edits->pending.load() || phase != Phase::Receiving || remote.pending.id || delivery.failed)
             return false;
         want_large = !want_large;
         large_error.clear();
@@ -1122,11 +1151,14 @@ public:
     }
 
     // Local actions only. Never persist a trace request in the scene.
-    bool trace_clicked(bool start)
+    bool trace_clicked(bool start, const uint64_t *expected_session = nullptr,
+                       const uint64_t *expected_token = nullptr)
     {
         std::lock_guard guard(lock);
+        if (expected_session && *expected_session != remote.session) return false;
+        if (expected_token && *expected_token != trace.active()) return false;
         if (start) {
-            if (trace.busy() || phase != Phase::Receiving || remote.pending.id || edits->load())
+            if (trace.busy() || phase != Phase::Receiving || remote.pending.id || edits->pending.load())
                 return false;
             traced = true;
             trace.start();
@@ -1134,21 +1166,43 @@ public:
             if (!trace.active()) return false;
             trace.stop();
         }
-        trace_busy = trace.busy();
         refresh = true;
         return true;
     }
 
-    bool speed_clicked(bool cancel)
+    enum class SpeedAction { Arm, Confirm, Cancel };
+
+    bool speed_clicked(obs_properties_t *props, SpeedAction action)
     {
+        auto *state = static_cast<EditGuard *>(obs_properties_get_param(props));
+        if (!state || state->edits != edits) return false;
+        auto &edit = *state;
         std::lock_guard guard(lock);
-        if (cancel) {
+        if (edit.session != remote.session) return false;
+        if (action == SpeedAction::Cancel) {
             if (!testing_locked()) return false;
             reset_locked();
             speed_result = "Incomplete. Test cancelled.";
             return true;
         }
-        if (edits->load() || !speed_available_locked() || socket_fd < 0) return false;
+        if (edits->pending.load() || !speed_available_locked() || socket_fd < 0) return false;
+        auto *confirm = obs_properties_get(props, "speed_confirm");
+        if (!confirm) return false;
+        const auto now = Clock::now();
+        if (action == SpeedAction::Arm) {
+            edit.armed_epoch = edits->epoch.load();
+            edit.deadline = now + 10s;
+            obs_property_set_description(confirm, "Confirm within 10 seconds to pause media and start test");
+            obs_property_set_enabled(confirm, true);
+            return true;
+        }
+        const auto expires = std::exchange(edit.deadline, Clock::time_point{});
+        obs_property_set_enabled(confirm, false);
+        if (expires == Clock::time_point{} || edit.armed_epoch != edits->epoch.load()) return false;
+        if (now >= expires) {
+            obs_property_set_description(confirm, "Confirmation expired. Prepare again.");
+            return true; // Refresh this form only. No request went to the sender.
+        }
         // One byte on the existing stream. Never block the OBS UI on I/O.
         if (send(socket_fd, "B", 1, MSG_DONTWAIT) != 1) {
             reset_locked();
@@ -1165,7 +1219,7 @@ public:
     }
 
     // OBS spin boxes emit changes only on commit. Hold updates before the
-    // first keystroke to keep the one-second stats refresh from losing input.
+    // first keystroke to keep state transitions from losing input.
     bool toggle_editor(obs_properties_t *props)
     {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
@@ -1243,13 +1297,66 @@ public:
         std::string mode = "Receiver · Requested Split · Active —";
     };
 
+    uint64_t monitor_id() const { return instance; }
+
     Display display()
     {
         std::lock_guard guard(lock);
+        return display_locked();
+    }
+
+    fr::monitor::Snapshot monitor_snapshot()
+    {
+        std::lock_guard guard(lock);
+        const auto d = display_locked();
+        fr::monitor::Snapshot out;
+        out.id = instance;
+        out.session = d.session;
+        out.token = trace.active();
+        out.recording = out.token != 0;
+        out.can_start = d.can_trace;
+        out.trace = d.trace_status;
+        out.status = d.message;
+        auto strip = [](const std::string &text, std::string_view prefix) {
+            return text.starts_with(prefix) ? text.substr(prefix.size()) : text;
+        };
+        out.capture = strip(d.capture_mode, "Capture mode · ");
+        out.sender = strip(d.sender, "Windows Sender ");
+        out.receiver = FR_VERSION " · Build " FR_BUILD;
+        out.mode = d.receiving ? (using_split ? "Split" : "Inline") : "—";
+        out.priority = want_qos ? fr::rx::qos_status(qos_state) : "Normal";
+        out.buffers = strip(d.buffers, "Large buffers · ");
+        out.reconnects = std::to_string(reconnects);
+        out.error = last_error.empty() ? "None" : last_error;
+        if (d.receiving && target_fps) out.target = std::to_string(target_fps);
+        if (d.receiving && media.ready) {
+            char value[64];
+            std::snprintf(value, sizeof value, "%.1f", media.fps);
+            out.received = value;
+            std::snprintf(value, sizeof value, "%.2f", media.mbps);
+            out.mbps = value;
+            out.skipped = std::to_string(media.skipped);
+        }
+        out.split = using_split;
+        out.queues = using_split && d.receiving && !delivery.failed;
+        if (out.queues) {
+            const auto pair = delivery.waiting.load(std::memory_order_relaxed);
+            const auto depth = large_active ? fr::rx::large_depth : fr::rx::normal_depth;
+            out.video = unsigned(pair >> 32);
+            out.audio_ms = 1000.0 * uint32_t(pair) / fr::sample_rate;
+            out.video_limit = unsigned(depth.waiting_videos);
+            out.audio_limit_ms = 1000.0 * depth.audio_frames / fr::sample_rate;
+        }
+        return out;
+    }
+
+private:
+    Display display_locked()
+    {
         Display out{status, speed_result, phase == Phase::Receiving, testing_locked(), speed_available_locked()};
         const bool busy = trace.busy();
         out.recording = trace.active() != 0;
-        out.can_trace = !busy && out.receiving && !remote.pending.id && !edits->load();
+        out.can_trace = !busy && out.receiving && !remote.pending.id && !edits->pending.load();
         out.split = want_split;
         out.raise = want_qos;
         out.priority = "Receiver priority · Normal";
@@ -1321,7 +1428,7 @@ public:
                 out.rates = line;
             }
         }
-        if (edits->load()) out.can_start = false;
+        if (edits->pending.load()) out.can_start = false;
         if (!ep.valid()) out.message = "Enter the two private IPv4 addresses on the dedicated network.";
         else if (!shown || !active) out.message = "Inactive. Connection stopped.";
         else if (status.empty()) out.message = "Connecting";
@@ -1348,10 +1455,39 @@ obs_properties_t *properties(void *context)
     auto *props = obs_properties_create();
     // Avoid connecting to an unintended, partially typed IPv4 address.
     obs_properties_set_flags(props, OBS_PROPERTIES_DEFER_UPDATE);
+    auto state = context ? static_cast<Receiver *>(context)->display() : Receiver::Display{};
+    auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
+        return data && static_cast<Receiver *>(data)->trace_clicked(
+            std::string_view(obs_property_name(button)) == "rx_start");
+    };
+    auto *trace = obs_properties_add_button2(props, state.recording ? "rx_stop" : "rx_start",
+        state.recording ? "Stop receiver diagnostics" : "Start receiver diagnostics (5 min)",
+        trace_button, context);
+    obs_property_set_enabled(trace, state.recording || state.can_trace);
+    auto trace_text = state.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay";
+    auto *trace_info = obs_properties_add_text(props, "rx_status", trace_text.c_str(), OBS_TEXT_INFO);
+    obs_property_text_set_info_word_wrap(trace_info, true);
     auto *local = obs_properties_add_text(props, "local", "Local IPv4 (Mac)", OBS_TEXT_DEFAULT);
     auto *sender = obs_properties_add_text(props, "sender", "Sender IPv4 (Windows)", OBS_TEXT_DEFAULT);
     if (context) static_cast<Receiver *>(context)->watch_edits(props, local, sender);
-    auto state = context ? static_cast<Receiver *>(context)->display() : Receiver::Display{};
+    // Only refresh labels. Do not recreate EditGuard, reapply settings or
+    // issue a Windows request, even while the user is editing a draft.
+    auto *stats = obs_properties_add_button2(props, "stats_refresh", "Refresh statistics",
+        [](obs_properties_t *p, obs_property_t *, void *data) {
+            if (!data) return false;
+            auto latest = static_cast<Receiver *>(data)->display();
+            auto update = [p](const char *key, const std::string &text) {
+                if (auto *label = obs_properties_get(p, key))
+                    obs_property_set_description(label, text.c_str());
+            };
+            update("media_stats", latest.rates);
+            update("diagnostics", latest.diagnostics);
+            update("rx_mode", latest.mode);
+            update("speed_result", latest.speed);
+            update("rx_status", latest.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay");
+            return true;
+        }, context);
+    obs_property_set_enabled(stats, context != nullptr);
     auto *info = obs_properties_add_text(props, "status", state.message.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(info, true);
     if (state.warning || (!state.receiving && !state.testing))
@@ -1408,30 +1544,18 @@ obs_properties_t *properties(void *context)
     }
     if (context) {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
+        edit.enabled = state.can_start;
+        edit.trace_available = state.can_trace;
+        edit.session = state.session;
         edit.switch_available = state.can_switch;
         edit.requested_split = state.split;
         edit.requested_qos = state.raise;
         edit.requested_large = state.large;
     }
-    auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
-        return data && static_cast<Receiver *>(data)->trace_clicked(
-            std::string_view(obs_property_name(button)) == "rx_start");
-    };
-    auto *trace = obs_properties_add_button2(props, state.recording ? "rx_stop" : "rx_start",
-        state.recording ? "Stop receiver diagnostics" : "Start receiver diagnostics (5 min)",
-        trace_button, context);
-    obs_property_set_enabled(trace, state.recording || state.can_trace);
-    if (context)
-        static_cast<EditGuard *>(obs_properties_get_param(props))->trace_available = state.can_trace;
-    auto trace_text = state.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay";
-    auto *trace_info = obs_properties_add_text(props, "rx_status", trace_text.c_str(), OBS_TEXT_INFO);
-    obs_property_text_set_info_word_wrap(trace_info, true);
     if (state.saved.revision) {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         edit.saved = state.saved;
-        edit.session = state.session;
         edit.protocol = state.protocol;
-        edit.enabled = state.can_start;
         auto rates = (state.selection_only ? "Format selection only · " : "Windows media limit · ") + std::to_string(edit.saved.mbps) +
                      " Mbps · " + std::to_string(edit.saved.fps) + " fps";
         if (state.protocol >= 6)
@@ -1487,16 +1611,24 @@ obs_properties_t *properties(void *context)
         "The test uses all available bandwidth.", OBS_TEXT_INFO);
     obs_property_text_set_info_type(warning, OBS_TEXT_INFO_WARNING);
     obs_property_text_set_info_word_wrap(warning, true);
-    auto start = [](obs_properties_t *, obs_property_t *, void *data) {
-        return data && static_cast<Receiver *>(data)->speed_clicked(false);
+    auto arm = [](obs_properties_t *p, obs_property_t *, void *data) {
+        return data && static_cast<Receiver *>(data)->speed_clicked(p, Receiver::SpeedAction::Arm);
     };
-    auto cancel = [](obs_properties_t *, obs_property_t *, void *data) {
-        return data && static_cast<Receiver *>(data)->speed_clicked(true);
+    auto cancel = [](obs_properties_t *p, obs_property_t *, void *data) {
+        return data && static_cast<Receiver *>(data)->speed_clicked(p, Receiver::SpeedAction::Cancel);
     };
     auto *button = obs_properties_add_button2(props, "speed",
-        state.testing ? "Cancel speed test" : "Start 180-second speed test",
-        state.testing ? +cancel : +start, context);
+        state.testing ? "Cancel speed test" : "Prepare 180-second speed test",
+        state.testing ? +cancel : +arm, context);
     obs_property_set_enabled(button, state.can_start || state.testing);
+    if (!state.testing) {
+        auto *confirm = obs_properties_add_button2(props, "speed_confirm",
+            "Confirm within 10 seconds to pause media and start test",
+            [](obs_properties_t *p, obs_property_t *, void *data) {
+                return data && static_cast<Receiver *>(data)->speed_clicked(p, Receiver::SpeedAction::Confirm);
+            }, context);
+        obs_property_set_enabled(confirm, false);
+    }
     auto *result = obs_properties_add_text(props, "speed_result", state.speed.c_str(), OBS_TEXT_INFO);
     obs_property_text_set_info_word_wrap(result, true);
     // AC-011. Independent of connection status and the sender build.
@@ -1572,6 +1704,7 @@ void output_event(enum obs_frontend_event event, void *)
         output_activity.stopped(Output::camera);
         break;
     case OBS_FRONTEND_EVENT_EXIT:
+        fr::monitor::shutdown();
         // OBS destroys its frontend API after dispatching EXIT.
         output_callback_registered = false;
         [[fallthrough]];
@@ -1586,10 +1719,67 @@ void output_event(enum obs_frontend_event event, void *)
 }
 } // namespace
 
+namespace fr::monitor {
+namespace {
+// OBS enumerates public inputs with a strong reference. Never keep a raw
+// Receiver in the UI or use a source name/UUID as an instance identity.
+Receiver *receiver(obs_source_t *source)
+{
+    if (obs_source_get_type_data(source) != &receiver_type || obs_source_removed(source)) return nullptr;
+    return static_cast<Receiver *>(obs_obj_get_data(source));
+}
+
+auto acquire(uint64_t id)
+{
+    struct Search { uint64_t id; obs_source_t *found{}; } search{id};
+    obs_enum_sources([](void *data, obs_source_t *source) {
+        auto &s = *static_cast<Search *>(data);
+        const auto *r = receiver(source);
+        if (!r || r->monitor_id() != s.id) return true;
+        s.found = obs_source_get_ref(source);
+        return false;
+    }, &search);
+    return std::unique_ptr<obs_source_t, decltype(&obs_source_release)>(search.found, obs_source_release);
+}
+} // namespace
+
+std::vector<Source> sources()
+{
+    std::vector<Source> list;
+    obs_enum_sources([](void *data, obs_source_t *source) {
+        if (const auto *r = receiver(source)) {
+            const char *name = obs_source_get_name(source);
+            try {
+                static_cast<std::vector<Source> *>(data)->push_back({r->monitor_id(), name ? name : ""});
+            } catch (...) { return false; }
+        }
+        return true;
+    }, &list);
+    std::sort(list.begin(), list.end(), [](auto &a, auto &b) { return a.id < b.id; });
+    return list;
+}
+
+Snapshot read(uint64_t id)
+{
+    auto source = acquire(id);
+    auto *r = source ? receiver(source.get()) : nullptr;
+    return r && r->monitor_id() == id ? r->monitor_snapshot() : Snapshot{};
+}
+
+bool diagnostic(uint64_t id, uint64_t session, uint64_t token, bool start)
+{
+    auto source = acquire(id);
+    auto *r = source ? receiver(source.get()) : nullptr;
+    return r && r->monitor_id() == id && start == (token == 0) &&
+           r->trace_clicked(start, &session, &token);
+}
+} // namespace fr::monitor
+
 bool obs_module_load()
 {
     obs_source_info info{};
     info.id = "framerelay";
+    info.type_data = &receiver_type;
     info.type = OBS_SOURCE_TYPE_INPUT;
     info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
     info.get_name = [](void *) { return "FrameRelay"; };
@@ -1613,6 +1803,7 @@ bool obs_module_load()
     info.video_tick = [](void *ctx, float) { static_cast<Receiver *>(ctx)->tick(); };
     obs_register_source(&info);
     if (obs_frontend_get_main_window()) {
+        fr::monitor::install();
         output_activity = {};
         output_lock.publish(false);
         obs_frontend_add_event_callback(output_event, nullptr);
@@ -1627,6 +1818,7 @@ bool obs_module_load()
 
 void obs_module_unload()
 {
+    fr::monitor::shutdown();
     if (output_timer) {
         CFRunLoopTimerInvalidate(output_timer);
         CFRelease(output_timer);

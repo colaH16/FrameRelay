@@ -55,6 +55,14 @@ Opening the window reads the primary display mode and the default playback mix o
 
 The FrameRelay source properties in OBS show the version and build of the loaded Mac plugin, including while disconnected or running a speed test. Restart OBS after replacing a plugin. Build 5 (0.1.1) uses the same app build number on both platforms. The Actions run number identifies a CI job separately.
 
+## FrameRelay Monitor (Mac build 30)
+
+Open **Docks → FrameRelay Monitor**. Select a source if several exist. Drag the title bar to float or dock the panel. Closing it stops the UI timer and leaves reception and any running diagnostics alone. The visible panel samples the selected receiver once a second. Hover over clipped values for details.
+
+- **Start diagnostics (5 min)** and **Stop diagnostics** affect only the selected source. Check Recording, Saving, Saved or Failed and the Rows and Lost counters. Removing a selected source clears the selection, even if another source has the same name.
+- **Split queue** shows video frames and audio milliseconds waiting for delivery, alongside their limits. It excludes the packet being filled, the one in delivery, TCP buffers and OBS internal buffering. A dash indicates unavailable data. Zero means an empty queue at that instant.
+- Source properties keep the diagnostics controls at the top and report state transitions automatically. Use **Refresh statistics** to update the numbers there. This keeps routine counter changes from rebuilding the scrollable form.
+
 ## Connection diagnostics
 
 In the FrameRelay source properties, check **Windows Sender** for the connected sender version and **macOS OBS Plugin** for the locally loaded receiver version. The two build numbers can differ. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. Build 10 tries protocol 6 first. If an older sender closes before replying, the receiver tries 5, 4 and then 3 on fresh connections. Protocol 5 retains FPS and Mbps controls and leaves the Windows capture preference untouched. **Windows Sender version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
@@ -62,7 +70,7 @@ In the FrameRelay source properties, check **Windows Sender** for the connected 
 - **Target** is the configured send rate. **Received** counts complete incoming video frames per elapsed second, including repeated images. Measure the game's FPS and OBS rendering separately.
 - **Media** is the combined video and audio receive rate in decimal Mbps, including media headers. It excludes connection setup, speed tests and network overhead. Arrival bursts can exceed the format selection value.
 - **Skipped video ticks** counts gaps in the sender's video sequence during this connection. A gap can occur if a send deadline is missed. It cannot establish TCP packet loss.
-- Rates refresh about once per second. While an address edit is pending, the panel holds its text to protect your cursor. Counters continue in the background. Apply or discard edits before starting a speed test. An active test can still be cancelled. Media counters reset on disconnect, blocked media and speed tests. **Reconnects** counts successful returns after the first connection, including after a test. The latest connection error remains visible after recovery. Changing the endpoint pair resets both diagnostics.
+- The receiver computes rates about once per second. While an address edit is pending, the panel holds its text to protect your cursor. Counters continue in the background. Apply or discard edits before starting a speed test. An active test can still be cancelled. Media counters reset on disconnect, blocked media and speed tests. **Reconnects** counts successful returns after the first connection, including after a test. The latest connection error remains visible after recovery. Changing the endpoint pair resets both diagnostics.
 
 ## Adjust Windows from OBS (build 7 or later on both ends)
 
@@ -90,7 +98,7 @@ The Windows build determines this behavior. Build 7 enforces a rolling media lim
 
 Leave room for TCP and link overhead. Each video packet must fit within 64 MiB. Both paths use a compute shader without a video codec. The Mac expands packed 16 × 2 tiles to P010 for OBS. A target FPS does not guarantee that many distinct frames.
 
-**Run the speed test outside recordings.** Open the active source properties and click **Start 180-second speed test**. Audio and video stop while the sender transmits uncapped test data on the same connection. The Mac shows the overall average, slowest second and lowest ten-second moving average (one-second steps). **Cancel speed test** ends the test early and marks it incomplete. On completion or cancellation, the source reconnects with the previous settings. No bandwidth setting is changed.
+**Run the speed test outside recordings.** Open the active source properties and click **Prepare 180-second speed test**, then confirm within 10 seconds. If the confirmation expires, prepare again. Audio and video stop while the sender transmits uncapped test data on the same connection. The Mac shows the overall average, slowest second and lowest ten-second moving average (one-second steps). **Cancel speed test** ends the test early and marks it incomplete. On completion or cancellation, the source reconnects with the previous settings. No bandwidth setting is changed.
 
 ## Build and test
 
@@ -104,9 +112,10 @@ ctest --test-dir build -C Release --output-on-failure
 
 The test runner compiles the four embedded HDR/SDR and chroma shader variants without opening a display and checks audio layout and packet validation. Live capture, device changes and game performance need Windows hardware.
 
-For macOS use Xcode command line tools, a matching OBS source tree (tested with 33.1.0-beta1), SIMDe headers (tested with 0.8.2) and an installed OBS.app. Run from this repository with the paths adjusted to your system.
+For macOS use Xcode command line tools, a matching OBS source tree (tested with 33.1.0-beta1), SIMDe headers (tested with 0.8.2) and an installed OBS.app. Set FR_QT_ROOT to the matching OBS Qt SDK root (tested with obs-deps macos-deps-qt6-2026-10-23-universal, Qt 6.11.1). The SDK provides headers under lib/QtCore.framework and its peers. At runtime the plugin uses the Qt frameworks shipped with OBS. Run from this repository with the paths adjusted to your system.
 
 ```sh
+export FR_QT_ROOT="/path/to/extracted/qt-sdk"
 mac/build.sh "$OBS_SOURCE" "$SIMDE_ROOT" "$OBS_APP" "$TMPDIR/FrameRelay"
 tests/obs-loopback.sh "$OBS_SOURCE" "$SIMDE_ROOT" "$OBS_APP" "$TMPDIR/FrameRelay"
 ```
