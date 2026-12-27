@@ -48,6 +48,7 @@ public:
     // Borrowed auto-reset event. A wake is only a hint. The capture thread
     // can drain the pool once before the final check in next().
     void* arrival_event() const noexcept;
+    uint64_t trace_generation() const noexcept;
     void prepare_window() noexcept;
 
     // Never waits for a desktop frame or for the GPU. Returns true and fills

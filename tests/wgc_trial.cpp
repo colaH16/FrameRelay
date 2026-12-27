@@ -2,10 +2,60 @@
 #include "../windows/profile.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #define CHECK(x) do { if (!(x)) { std::cerr << "failure at " << __LINE__ << '\n'; std::abort(); } } while(false)
 
 using namespace fr::trial;
+// AC-090. Run the old and new forms through the same command parser.
+static void wgc_options() {
+    for (auto cmd : {L"", L"--self-test", L"--profile", L"--profile --frame-trace",
+                     L"--profile --gpu-trace fence --frame-trace",
+                     L"--profile --probe-wgc --frame-trace"}) {
+        const auto original=parse(cmd);
+        CHECK(!original.invalid && !original.wgcTrace);
+    }
+    for (std::wstring prefix : {L"--profile", L"--profile --send-buffer-mib 256 --retry-readback",
+                                L"--retry-readback-delayed --profile --wgc-12ms --send-buffer-mib 128",
+                                L"--profile --wgc-default", L"--profile --wgc-pool3"}) {
+        const auto base=parse(prefix+L" --gpu-trace baseline --frame-trace");
+        const auto wgc=parse(prefix+L" --wgc-trace --gpu-trace baseline --frame-trace");
+        CHECK(!base.invalid && !base.wgcTrace && base.gpuTrace==GpuTrace::baseline);
+        CHECK(!wgc.invalid && wgc.wgcTrace && wgc.profile && wgc.frameTrace);
+        CHECK(wgc.gpuTrace==base.gpuTrace && wgc.mode==base.mode && wgc.probe==Probe::off);
+        CHECK(wgc.sendBufferMib==base.sendBufferMib && wgc.retryReadback==base.retryReadback &&
+              wgc.retryReadbackDelayed==base.retryReadbackDelayed);
+    }
+    for (auto cmd : {
+        L"--wgc-trace", L"--profile --wgc-trace", L"--profile --wgc-trace --frame-trace",
+        L"--wgc-trace --gpu-trace baseline --frame-trace",
+        L"--self-test --wgc-trace --gpu-trace baseline --frame-trace",
+        L"--profile --wgc-trace --gpu-trace baseline",
+        L"--profile --wgc-trace --gpu-trace fence --frame-trace",
+        L"--profile --wgc-trace --wgc-trace --gpu-trace baseline --frame-trace",
+        L"--profile --probe-wgc --wgc-trace --gpu-trace baseline --frame-trace",
+        L"--profile --probe-none --wgc-trace --gpu-trace baseline --frame-trace",
+        L"--profile --gpu-trace baseline --wgc-trace --frame-trace",
+        L"--profile --gpu-trace baseline --frame-trace --wgc-trace",
+        L"--wgc-trace --profile --gpu-trace baseline --frame-trace",
+        L"--profile --wgc-trace --retry-readback --gpu-trace baseline --frame-trace",
+        L"--profile --wgc-trace --send-buffer-mib 256 --gpu-trace baseline --frame-trace",
+        L"--profile --wgc-trace --gpu-trace baseline --frame-trace --retry-readback",
+        L"--profile --wgc-trace --gpu-trace baseline --frame-trace ",
+        L"--profile --wgc-trace  --gpu-trace baseline --frame-trace",
+        L"--profile  --wgc-trace --gpu-trace baseline --frame-trace",
+        L"--profile--wgc-trace --gpu-trace baseline --frame-trace",
+        L"--profile --wgc-traces --gpu-trace baseline --frame-trace",
+        L"--profile --wgc-trace=1 --gpu-trace baseline --frame-trace"}) {
+        const auto bad=parse(cmd);
+        CHECK(bad.invalid && !bad.profile && !bad.frameTrace && !bad.wgcTrace && bad.gpuTrace==GpuTrace::off);
+    }
+    std::wstring repeated=L"--profile";
+    for (int i=0;i<200'000;++i) repeated+=L" --wgc-trace";
+    CHECK(parse(repeated+L" --gpu-trace baseline --frame-trace").invalid);
+}
+
 int main() {
+    wgc_options();
     CHECK(!parse(L"").profile && !parse(L"").invalid);
     CHECK(parse(L"").mode==Mode::interval8);
     CHECK(parse(L"--profile").profile && parse(L"--profile").mode==Mode::interval8);

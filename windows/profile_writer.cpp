@@ -3,6 +3,7 @@
 #include "packet_trace.hpp"
 #include "frame_trace.hpp"
 #include "gpu_trace.hpp"
+#include "wgc_trace.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -146,6 +147,8 @@ struct TraceWriter {
 };
 std::unique_ptr<TraceWriter<FrameQueue<4096>>> frames;
 std::unique_ptr<TraceWriter<GpuQueue<8192>>> gpu;
+std::unique_ptr<TraceWriter<WgcQueue>> wgc;
+const std::shared_ptr<WgcChannel> no_channel;
 
 // Each optional sidecar has its own failure boundary and cannot fill the
 // summary queue or stop the other. Senders start only after initialization.
@@ -189,7 +192,7 @@ void start_trace(const GUID& id,const wchar_t* suffix,std::string (*columns)(),
 }
 }
 
-void start_writer(bool frame_trace, bool gpu_trace) noexcept
+void start_writer(bool frame_trace, bool gpu_trace, bool wgc_trace) noexcept
 {
     if (writer)
         return;
@@ -208,6 +211,7 @@ void start_writer(bool frame_trace, bool gpu_trace) noexcept
         start_packets(id);
         if (frame_trace) start_trace(id,L".frames.tsv",frame_header,frames);
         if (gpu_trace) start_trace(id,L".gpu.tsv",gpu_header,gpu);
+        if (wgc_trace) start_trace(id,L".wgc.tsv",wgc_header,wgc);
     } catch (...) {
         // No output file or worker is required to stream.
     }
@@ -254,8 +258,19 @@ void enqueue_gpu(const GpuEvent& event) noexcept
     if (tracing_gpu()) gpu->queue.push(event);
 }
 
+bool tracing_wgc() noexcept
+{
+    return wgc && wgc->running.load();
+}
+
+const std::shared_ptr<WgcChannel>& wgc_channel() noexcept
+{
+    return tracing_wgc() ? wgc->queue.channel() : no_channel;
+}
+
 void stop_writer() noexcept
 {
+    wgc.reset();
     gpu.reset();
     frames.reset();
     packets.reset();
@@ -270,7 +285,7 @@ bool writer_self_test() noexcept
     try {
         Row row{};
         enqueue(row);
-        if (enabled() || writer)
+        if (enabled() || writer || tracing_wgc() || wgc_channel() || tracing_ticks())
             return false;
 
         std::string output;

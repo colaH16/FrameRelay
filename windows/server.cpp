@@ -32,6 +32,7 @@
 #include "qpc.hpp"
 #include "packet_trace.hpp"
 #include "frame_trace.hpp"
+#include "wgc_trace.hpp"
 #include "send_buffer.hpp"
 #include <atomic>
 #include <optional>
@@ -425,11 +426,12 @@ bool capture_loop(Session& session) {
         metric.add(end-begin);
         timeline.span(phase,begin,end);
     };
-    auto wait_until=[&](uint64_t due,HANDLE arrival=nullptr) {
+    auto wait_until=[&](uint64_t due,HANDLE arrival=nullptr,perf::WgcEvent* row=nullptr) {
         const auto begin=now();
         if (begin>=due) return false;
         if (recorder) timeline.mark(Phase::unknown,begin);
-        const bool signalled=timer.wait(due-begin,arrival);
+        const bool signalled=perf::observe_wait(row,arrival!=nullptr,
+            [&] { return timer.wait(due-begin,arrival); });
         if (recorder) {
             const auto end=now();
             sample.sleep.add(end-begin);
@@ -497,18 +499,14 @@ bool capture_loop(Session& session) {
         }
         auto enter=[&](FrameStage stage) { if (trace) trace->row.enter(stage); };
         auto conclude=[&](FrameOutcome outcome) { if (trace) trace->row.end(outcome); };
-        if (t<deadline) {
-            HANDLE arrival=video.driver && video.opened && fr::capture::can_prepare(t,deadline)
-                ? video.driver->arrival_event() : nullptr;
-            if (wait_until(deadline,arrival)) {
-                const auto early=now();
-                if (fr::capture::can_prepare(early,deadline)) {
-                    video.driver->prepare_window();
-                    finish(Phase::video,early,sample.prepare);
-                }
-                wait_until(deadline);
-            }
+        auto* window=video.opened ? video.driver.get() : nullptr;
+        std::optional<perf::WgcScope> wgc;
+        if (trace && !synthetic) {
+            if (const auto& channel=perf::wgc_channel())
+                wgc.emplace(*channel,trace->row,window ? window->trace_generation() : 0);
         }
+        perf::wait_for_tick(window,t,deadline,now,wait_until,
+            [&](uint64_t early) { finish(Phase::video,early,sample.prepare); });
         t=now();
         const auto started=recorder ? perf::clock_ns() : 0;
         if (recorder) sample.late.add(t>deadline ? t-deadline : 0);
@@ -660,6 +658,7 @@ bool capture_loop(Session& session) {
             }
             // Close the row while this tick's sample is still complete.
             enter(FrameStage::complete);
+            wgc.reset();
             trace.reset();
             recorder->record(started,tick,source_mode,sample,sent_bytes,gap);
             sample={};

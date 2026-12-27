@@ -228,9 +228,11 @@ from PowerShell.
 | `./FrameRelay.exe --profile --send-buffer-mib 256` | Request 256 MiB |
 
 Only these sizes are accepted. The option requires `--profile` and follows
-any WGC or probe option. After the size you may add one readback option for live capture, then optional GPU tracing for live capture (build 28) followed by `--frame-trace` or just the final `--frame-trace`.
-Use the same WGC or probe option in the
-baseline. The sender window shows the requested and effective size once a Mac
+any WGC interval, pool or probe option. After the size you may add one
+readback option for live capture. Put any live WGC notification (build 29)
+and GPU (build 28) trace options just before the final `--frame-trace`
+as shown below. Use the same interval, pool or probe option in the baseline.
+The sender window shows the requested and effective size once a Mac
 connects. If Windows rejects the size or reports a smaller one, the sender
 closes that connection and uses automatic buffering until it exits. The Mac
 reconnects by itself. Treat that run as failed and restart the sender to retry.
@@ -529,6 +531,22 @@ check its footer. The fence arm adds work to the CPU submission path, so
 compare the individual timestamps and game performance as well as submission
 time.
 
+### Trace WGC notifications (experimental, Windows build 29)
+
+Compare the GPU baseline above with a separate run using this command.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback --wgc-trace --gpu-trace baseline --frame-trace
+```
+
+Use `--wgc-trace` once, immediately before `--gpu-trace baseline` on a live
+profile command. It is off by default and never saved. It cannot be combined
+with a probe or GPU fences. The extra local `.wgc.tsv` file (64 MiB maximum)
+records WGC callback and collection timing. Existing log formats stay the same.
+A notification does not identify a particular frame. Exit the sender normally
+and check the footer for loss or truncation before comparing runs.
+See [WGC trace format and analysis](docs/wgc-trace.md).
+
 ### Mac receiver diagnostics (plugin build 18 and later)
 
 1. While the source is receiving, open its properties and click **Start receiver diagnostics (5 min)**. This is a local action. It does not start a speed test, change Windows settings or interrupt media. Finish any pending edits first.
@@ -700,8 +718,13 @@ These samples cannot identify a specific receiver function or account for
 activity between writes. A failed final packet may have no completed row.
 See [Windows TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1).
 
-Use the exact options and order above. Only the send buffer option (build 24),
-one live readback option (immediate or delayed) and a final `--frame-trace` (build 26) can be added to these commands. For live capture, build 28 also accepts `--gpu-trace baseline` or `--gpu-trace fence` immediately before `--frame-trace`. Other combinations and unrecognized arguments exit with code 87 to avoid starting live capture on a typo.
+Use the exact options and order above. You may append the send buffer option
+(build 24), one readback option for live capture (immediate or delayed) and a
+final `--frame-trace` (build 26). For live capture, build 28 also accepts
+`--gpu-trace baseline` or `--gpu-trace fence` immediately before `--frame-trace`.
+Build 29 allows `--wgc-trace` directly before `--gpu-trace baseline` for live
+capture. Other combinations and unrecognized arguments exit with code 87
+to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.
 The options never persist or change the send rate. The third buffer uses

@@ -25,6 +25,7 @@ struct Options {
     bool retryReadbackDelayed{}; // Never together with retryReadback.
     bool frameTrace{};
     GpuTrace gpuTrace{}; // Only together with frameTrace.
+    bool wgcTrace{}; // Only immediately before the baseline GPU trace.
 };
 constexpr Options parse(std::wstring_view args) noexcept {
     // AC-076. Once, as the last option of an otherwise valid profile command.
@@ -45,10 +46,16 @@ constexpr Options parse(std::wstring_view args) noexcept {
             if (gpu==GpuTrace::off || !first || rest[first-1]!=L' ') return {false,true};
             rest=rest.substr(0,first-1);
         }
+        // AC-090. Only the final token of the remaining live profile command.
+        // A duplicate or misplaced flag is unknown to the prefix parser.
+        constexpr std::wstring_view wgc=L" --wgc-trace";
+        const bool observe=gpu==GpuTrace::baseline && rest.ends_with(wgc);
+        if (observe) rest.remove_suffix(wgc.size());
         auto options=parse(rest);
         if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
         options.frameTrace=true;
         options.gpuTrace=gpu;
+        options.wgcTrace=observe;
         return options;
     }
     // AC-073/080. Valid alone, or once at either end of a live profile command.

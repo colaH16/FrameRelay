@@ -34,6 +34,7 @@
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
 #include "frame_trace.hpp"
+#include "wgc_trace.hpp"
 #include "gpu_fence.hpp"
 #include "gpu_profile.hpp"
 #include "gpu_trace.hpp"
@@ -468,6 +469,7 @@ struct Capture::Impl {
         HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         std::atomic<uint64_t> arrivals{0};
         fr::trial::Arrivals gaps;
+        fr::perf::WgcObserver observer;
         ~Signal() { if (event) CloseHandle(event); }
     };
     std::shared_ptr<Signal> signal;
@@ -807,7 +809,12 @@ struct Capture::Impl {
     {
         trialConfig = fr::trial::start(fr::trial::requested,
             [this](auto mode, auto& config) { return open_window_session(mode, config); },
-            [this]() noexcept { close_window_session(); });
+            [this]() noexcept {
+                close_window_session();
+                // A failed trial can have registered its callback. A fallback
+                // pool must never inherit the discarded pool's trace id.
+                if (fr::perf::wgc_active) frames.begin();
+            });
 
         if (!window_current())
             throw automatic::CaptureError("Window or display changed at capture start");
@@ -824,11 +831,15 @@ struct Capture::Impl {
         try {
             auto notify=std::make_shared<Signal>();
             if (notify->event) {
+                if (const auto* row=fr::perf::wgc_active)
+                    notify->observer={fr::perf::wgc_channel(),row->stream,fr::perf::cell(frames.current())};
                 const bool measure=fr::perf::enabled();
                 arrivedToken=pool.FrameArrived([notify,measure](const auto&, const auto&) noexcept {
-                    if (measure) notify->gaps.add(fr::perf::clock_ns());
-                    if (!notify->arrivals.fetch_add(1,std::memory_order_relaxed))
-                        SetEvent(notify->event);
+                    notify->observer.arrived(fr::qpc_ns,[&]() noexcept {
+                        if (measure) notify->gaps.add(fr::perf::clock_ns());
+                        if (!notify->arrivals.fetch_add(1,std::memory_order_relaxed))
+                            SetEvent(notify->event);
+                    });
                 });
                 signal=std::move(notify);
             }
@@ -1001,12 +1012,14 @@ struct Capture::Impl {
             });
             probeSeen=probeSeen || count!=0;
         } else {
-            candidate.drain([&] {
-                auto next=take();
-                if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
-                if (next) frames.dequeued();
-                return next;
-            },count,replaced);
+            fr::perf::observe_drain(early,fr::qpc_ns,[&] {
+                candidate.drain([&] {
+                    auto next=take();
+                    if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
+                    if (next) frames.dequeued();
+                    return next;
+                },count,replaced);
+            });
         }
         frames.end_drain(count==8);
         if (auto* stats=fr::perf::active) {
@@ -1317,6 +1330,7 @@ Capture::~Capture() = default;
 void* Capture::arrival_event() const noexcept {
     return impl_->signal ? impl_->signal->event : nullptr;
 }
+uint64_t Capture::trace_generation() const noexcept { return impl_->frames.current(); }
 void Capture::prepare_window() noexcept { impl_->prepare_window(); }
 
 uint32_t Capture::width() const { return impl_->width; }

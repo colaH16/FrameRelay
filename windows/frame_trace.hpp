@@ -380,6 +380,54 @@ enum class FrameEnd { stop, cap, failure };
 inline constexpr uint64_t frame_file_limit=64ull*1024*1024;
 inline constexpr uint64_t frame_footer_reserve=96;
 
+// Shared worker only. available(i) waits for a contiguous batch, returning
+// i on shutdown. release(i) gives every slot before i back to its producers.
+template<class Output,class Available,class Format,class Release,class Lost>
+bool drain_trace(Output& write,uint64_t used,uint64_t limit,
+                 Available available,Format format,Release release,Lost lost) {
+    auto store=[&](const std::string& text) noexcept {
+        try { return bool(write(text)); } catch (...) { return false; }
+    };
+    uint64_t i=0, written=0, discarded=0;
+    auto state=FrameEnd::stop;
+    for (;;) {
+        const auto last=available(i);
+        if (last==i) break;
+        std::string lines;
+        uint64_t batch=0;
+        try {
+            while (state==FrameEnd::stop && i<last && lines.size()<65536) {
+                const auto line=format(i);
+                if (used+lines.size()+line.size()+frame_footer_reserve>limit) {
+                    state=FrameEnd::cap;
+                    break;
+                }
+                lines+=line;
+                ++batch;
+                ++i;
+            }
+        } catch (...) { state=FrameEnd::failure; }
+        if (state!=FrameEnd::stop) {
+            discarded+=last-i;
+            i=last;
+        }
+        release(i);
+        if (!batch) continue;
+        if (store(lines)) {
+            used+=lines.size();
+            written+=batch;
+        } else {
+            state=FrameEnd::failure;
+            discarded+=batch;
+        }
+    }
+    // A failed write can leave a partial line. Keep the footer separate.
+    const auto footer=std::string(state==FrameEnd::failure ? "\n" : "")+"#end\t"+
+        std::to_string(static_cast<int>(state))+'\t'+std::to_string(written)+'\t'+
+        std::to_string(lost()+discarded)+'\n';
+    return store(footer) && state!=FrameEnd::failure;
+}
+
 // One producer for the process, one file worker. push() never waits. After the
 // size limit or a write failure the worker keeps discarding, so that the
 // footer has the exact loss. A missing footer means incomplete output.
@@ -416,52 +464,17 @@ public:
     // used is what the file already holds. limit includes the footer.
     template<class Output>
     bool drain(Output write,uint64_t used=0,uint64_t limit=frame_file_limit) {
-        auto store=[&](const std::string& text) noexcept {
-            try { return bool(write(text)); } catch (...) { return false; }
-        };
-        uint64_t i=0, written=0, discarded=0;
-        auto state=FrameEnd::stop;
-        for (;;) {
-            const auto end=published.load();
-            if (end==i) {
+        auto available=[&](uint64_t i) {
+            auto end=published.load();
+            while (end==i) {
                 published.wait(i);
-                continue;
+                end=published.load();
             }
-            if (end==(closed|i)) break;
-            const auto last=end & ~closed;
-            std::string lines;
-            uint64_t batch=0;
-            try {
-                while (state==FrameEnd::stop && i<last && lines.size()<65536) {
-                    const auto line=Line(slots[static_cast<std::size_t>(i%Capacity)]);
-                    if (used+lines.size()+line.size()+frame_footer_reserve>limit) {
-                        state=FrameEnd::cap;
-                        break;
-                    }
-                    lines+=line;
-                    ++batch;
-                    ++i;
-                }
-            } catch (...) { state=FrameEnd::failure; }
-            if (state!=FrameEnd::stop) {
-                discarded+=last-i;
-                i=last;
-            }
-            consumed.store(i);
-            if (!batch) continue;
-            if (store(lines)) {
-                used+=lines.size();
-                written+=batch;
-            } else {
-                state=FrameEnd::failure;
-                discarded+=batch;
-            }
-        }
-        // A failed write can leave a partial line. Keep the footer separate.
-        const auto footer=std::string(state==FrameEnd::failure ? "\n" : "")+"#end\t"+
-            std::to_string(static_cast<int>(state))+'\t'+std::to_string(written)+'\t'+
-            std::to_string(dropped+discarded)+'\n';
-        return store(footer) && state!=FrameEnd::failure;
+            return end & ~closed;
+        };
+        auto format=[&](uint64_t i) { return Line(slots[static_cast<std::size_t>(i%Capacity)]); };
+        return drain_trace(write,used,limit,available,format,
+                           [&](uint64_t i){ consumed.store(i); },[&]{ return dropped; });
     }
 };
 template<std::size_t Capacity> using FrameQueue=TraceQueue<FrameTick,Capacity,frame_line>;

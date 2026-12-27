@@ -964,7 +964,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
-        if (std::wcsstr(args, L"--gpu-trace"))
+        if (std::wcsstr(args, L"--wgc-trace"))
+            MessageBoxW(nullptr, L"Invalid WGC trace option. Nothing was started.\r\n\r\n"
+                                 L"Use --profile [other live options] --wgc-trace --gpu-trace baseline --frame-trace. "
+                                 L"Keep these three trace options last, in this order. Probes are incompatible.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--gpu-trace"))
             MessageBoxW(nullptr, L"Invalid GPU trace option. Nothing was started.\r\n\r\n"
                                  L"Use --profile [other options] --gpu-trace baseline --frame-trace, or fence "
                                  L"instead of baseline. Both must be last, in this order, and not with a probe.",
@@ -1068,7 +1073,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     refresh(hwnd, NIM_ADD);
 
     if (options.profile) fr::perf::start_writer(options.frameTrace,
-                                                 options.gpuTrace != fr::trial::GpuTrace::off);
+                                                 options.gpuTrace != fr::trial::GpuTrace::off, options.wgcTrace);
     const auto saved = store.load();
     if (saved.valid()) {
         {
