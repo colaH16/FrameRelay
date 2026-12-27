@@ -964,7 +964,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
-        if (std::wcsstr(args, L"--wgc-trace"))
+        if (std::wcsstr(args, L"--retry-readback-delayed-4ms"))
+            MessageBoxW(nullptr, L"Invalid 4 ms retry command. Nothing was started.\r\n\r\n"
+                                 L"Use --retry-readback-delayed-4ms alone or with a live profile. "
+                                 L"Other retries, probes, --wgc-trace and --gpu-trace fence are incompatible.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--wgc-trace"))
             MessageBoxW(nullptr, L"Invalid WGC trace option. Nothing was started.\r\n\r\n"
                                  L"Use --profile [other live options] --wgc-trace --gpu-trace baseline --frame-trace. "
                                  L"Keep these three trace options last, in this order. Probes are incompatible.",
@@ -984,8 +989,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     fr::trial::requested = options.mode;
     fr::trial::probe = options.probe;
     fr::trial::gpu_trace = options.gpuTrace;
-    fr::readback::requested = options.retryReadback || options.retryReadbackDelayed;
-    fr::readback::delayed = options.retryReadbackDelayed;
+    fr::readback::four_ms = options.retryReadbackDelayed4ms;
+    fr::readback::delayed = options.retryReadbackDelayed || fr::readback::four_ms;
+    fr::readback::requested = options.retryReadback || fr::readback::delayed;
     if (std::wcscmp(args, L"--self-test") == 0) {
         // AC-006. Exercise the settings decoder without touching HKCU.
         const auto legacy = Settings::decode(L"local peer");

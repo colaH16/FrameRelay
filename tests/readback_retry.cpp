@@ -154,11 +154,51 @@ void delayed_options() {
     }
 }
 
+// AC-099/100. Keep all launch profiles distinct, including unprofiled use.
+void four_ms_options() {
+    using fr::trial::parse;
+    using fr::readback::timeout_ms;
+    static_assert(!parse(L"").retryReadbackDelayed4ms);
+    static_assert(!parse(L"--retry-readback-delayed").retryReadbackDelayed4ms);
+    static_assert(fr::readback::mode_code(true,true,true)==3);
+    static_assert(timeout_ms(1,false)==2 && timeout_ms(1'000'000,false)==2);
+    static_assert(timeout_ms(1,true)==2 && timeout_ms(1'000'000,true)==2);
+    static_assert(timeout_ms(1'000'001,true)==3 && timeout_ms(2'000'001,true)==4);
+    static_assert(timeout_ms(3'000'000,true)==4 && timeout_ms(3'000'001,true)==5);
+    static_assert(timeout_ms(4'000'000,true)==5 && timeout_ms(UINT64_MAX,true)==5);
+    auto standalone=parse(L"--retry-readback-delayed-4ms");
+    CHECK(!standalone.invalid && !standalone.profile && standalone.retryReadbackDelayed4ms);
+    CHECK(!standalone.retryReadbackDelayed && !standalone.retryReadback);
+    for (auto s:{L"--profile --send-buffer-mib 256 --retry-readback-delayed-4ms --gpu-trace baseline --frame-trace",
+                 L"--retry-readback-delayed-4ms --profile --send-buffer-mib 256 --gpu-trace baseline --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --send-buffer-mib 256 --gpu-trace baseline --frame-trace"}) {
+        auto o=parse(s);
+        CHECK(!o.invalid && o.profile && o.frameTrace && o.sendBufferMib==256);
+        CHECK(o.retryReadbackDelayed4ms && !o.retryReadbackDelayed && !o.retryReadback);
+        CHECK(!o.wgcTrace && o.gpuTrace==fr::trial::GpuTrace::baseline);
+    }
+    for (auto s:{L"--retry-readback-delayed-4ms --retry-readback-delayed-4ms",
+                 L"--retry-readback-delayed-4ms --profile --retry-readback",
+                 L"--retry-readback-delayed --profile --retry-readback-delayed-4ms",
+                 L"--retry-readback-delayed-4ms --profile --probe-wgc",
+                 L"--profile --probe-none --retry-readback-delayed-4ms",
+                 L"--profile --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --wgc-trace --gpu-trace baseline --frame-trace",
+                 L"--retry-readback-delayed-4ms --frame-trace",
+                 L"--retry-readback-delayed-4ms=1",L"--retry-readback-delayed-4"}) {
+        auto o=parse(s);
+        CHECK(o.invalid && !o.retryReadbackDelayed4ms && !o.profile);
+    }
+}
+
 // AC-080/081. The wait decision with a simulated clock and timer.
+template<bool longer>
 void delays() {
     using namespace fr::readback;
     static_assert(mode_code(false,false)==0 && mode_code(true,false)==1 && mode_code(true,true)==2);
     static constexpr uint64_t us=1000, miss=5'000'000, far=miss+50'000'000;
+    constexpr uint64_t target=longer ? 4'000'000 : 1'000'000;
+    constexpr uint64_t remaining=target-300*us;
     auto finished=[](std::size_t pending,bool submitted,bool fresh=false) {
         Pass p;
         p.finish(fresh,pending,submitted,miss);
@@ -173,23 +213,23 @@ void delays() {
                  DelayState result=DelayState::waited,int stop_at=0) {
         clock=start; asked=0; waits=checks=0;
         return fr::readback::delay(p,due,[&] { return clock; },[&] { return ++checks==stop_at; },
-            [&](uint64_t ns) { ++waits; asked=ns; clock+=sleep; return result; });
+            [&](uint64_t ns) { ++waits; asked=ns; clock+=sleep; return result; },longer);
     };
 
-    // Only the rest of the millisecond is requested, once.
-    auto d=run(both,miss+300*us,far,750*us);
-    CHECK(d.state==DelayState::waited && waits==1 && asked==700*us && checks==2);
-    CHECK(d.waited() && d.requested==700*us && d.begin==miss+300*us);
-    CHECK(d.duration()==750*us && d.oversleep()==50*us);
-    d=run(both,miss+300*us,far,600*us);
-    CHECK(waits==1 && d.duration()==600*us && !d.oversleep());
-    d=run(both,miss+delay_ns-1,far,1);
+    // Only the rest of the interval is requested, once.
+    auto d=run(both,miss+300*us,far,remaining+50*us);
+    CHECK(d.state==DelayState::waited && waits==1 && asked==remaining && checks==2);
+    CHECK(d.waited() && d.requested==remaining && d.begin==miss+300*us);
+    CHECK(d.duration()==remaining+50*us && d.oversleep()==50*us);
+    d=run(both,miss+300*us,far,remaining-100*us);
+    CHECK(waits==1 && d.duration()==remaining-100*us && !d.oversleep());
+    d=run(both,miss+target-1,far,1);
     CHECK(d.state==DelayState::waited && asked==1);
-    d=run(both,miss+delay_ns,far,1);
+    d=run(both,miss+target,far,1);
     CHECK(d.state==DelayState::elapsed && !waits && !d.waited());
     // A clock that reads before the miss never asks for more than the target.
-    run(both,miss-10,far,delay_ns);
-    CHECK(waits==1 && asked==delay_ns);
+    run(both,miss-10,far,target);
+    CHECK(waits==1 && asked==target);
 
     // Without this tick's submission the retry is immediate.
     d=run(older,miss,far,1);
@@ -200,7 +240,7 @@ void delays() {
     }
 
     // The slack boundary is inclusive.
-    const uint64_t at=miss+300*us, need=guard_ns+700*us+delay_margin_ns;
+    const uint64_t at=miss+300*us, need=guard_ns+remaining+delay_margin_ns;
     CHECK(run(both,at,at+need,1).state==DelayState::waited && waits==1);
     for (auto due:{at+need-1,at,at-1}) {
         d=run(both,at,due,1);
@@ -208,7 +248,7 @@ void delays() {
     }
 
     // Failures are reported and never waited for again.
-    d=run(both,miss,far,2000*us,DelayState::timed_out);
+    d=run(both,miss,far,target+1000*us,DelayState::timed_out);
     CHECK(d.state==DelayState::timed_out && waits==1 && d.waited() && d.oversleep()==1000*us);
     d=run(both,miss,far,0,DelayState::failed);
     CHECK(d.state==DelayState::failed && waits==1 && d.waited() && !d.duration() && !d.oversleep());
@@ -219,7 +259,7 @@ void delays() {
         CHECK(d.state==DelayState::stopped && !waits && !d.waited());
     }
     for (auto result:{DelayState::waited,DelayState::timed_out,DelayState::failed}) {
-        d=run(both,miss,far,delay_ns,result,2);
+        d=run(both,miss,far,target,result,2);
         CHECK(d.state==DelayState::stopped && waits==1 && d.waited());
     }
 }
@@ -351,13 +391,14 @@ void capture() {
 }
 
 // AC-080/081. The same capture with the wait in front of the retry.
+template<bool longer>
 void delayed_capture() {
     using namespace automatic;
     using fr::readback::DelayState;
     using Ids=std::vector<int>;
-    constexpr uint64_t ms=1'000'000, audio=300'000, rest=700'000;
+    constexpr uint64_t ms=1'000'000, audio=300'000, rest=(longer ? 4 : 1)*ms-audio;
     constexpr uint64_t margin=fr::readback::delay_margin_ns;
-    const Target a{101,1};
+    Target a{101,1};
     Selector live;
     uint64_t ns=0, clock=0;
     Fake::last_id=Fake::error_id=0;
@@ -371,7 +412,7 @@ void delayed_capture() {
     int waits=0;
     bool stop=false, sent=false;
     // during() runs inside the wait and returns the result of the timer.
-    auto tick=[&](uint64_t at,Result expected,auto during,uint64_t sleep=700'000,uint64_t slack=16'000'000) {
+    auto tick=[&](uint64_t at,Result expected,auto during,uint64_t sleep=(longer ? 3'700'000 : 700'000),uint64_t slack=16'000'000) {
         ns=Fake::clock=at*ms;
         Fake::mapped.clear();
         waits=0;
@@ -384,7 +425,7 @@ void delayed_capture() {
             ++waits;
             clock+=sleep;
             return during();
-        });
+        },longer);
         outcome=delay.state==DelayState::stopped ? Outcome::unavailable
                                                  : video.retry_readback(due,ns,[&] { return clock; });
         sent=!stop && outcome!=Outcome::error && expected==Result::Picture && video.matches(live,select);
@@ -448,7 +489,7 @@ void delayed_capture() {
     Fake::error_id=0;
     auto refuse=[&] {
         const auto d=video.delay_readback(UINT64_MAX,[&] { return ns; },[] { return false; },
-            [](uint64_t) { CHECK(false); return DelayState::failed; });
+            [](uint64_t) { CHECK(false); return DelayState::failed; },longer);
         return d.state==DelayState::none;
     };
     CHECK(refuse());
@@ -461,6 +502,18 @@ void delayed_capture() {
         CHECK(video.poll(live,desktop,ns,false)==Result::Picture && !video.opened);
     }
     CHECK(video.driver->readback_pass().eligible() && refuse());
+
+    // Switching apps while the timer is pending invalidates even a recovered frame.
+    Fake::done={14};
+    tick(251,Result::Picture,idle);
+    Fake::done.clear();
+    tick(268,Result::Picture,idle);
+    tick(285,Result::Picture,[&] {
+        a={102,2};
+        Fake::done={15};
+        return DelayState::waited;
+    });
+    CHECK(waits==1 && outcome==Outcome::success && !sent && video.image.empty() && !video.driver);
 }
 
 // AC-082. Appended columns only. Both modes count eligible ticks alike.
@@ -507,6 +560,11 @@ void delay_recording() {
     row.data={};
     row.data.retry.observe(true,true);
     CHECK(last(csv_row(row),added)==",2,0,0,0,0,0,0,0,,,,,0,0,0,0,0,0,0,,,0,,,0,,,0\n");
+    Bucket extended{};
+    extended.retry.observe(true,true,true);
+    row.data={};
+    row.data.retry.merge(extended.retry);
+    CHECK(last(csv_row(row),added)==",3,0,0,0,0,0,0,0,,,,,0,0,0,0,0,0,0,,,0,,,0,,,0\n");
     // Late decisions clamp to zero slack instead of wrapping.
     row.data=make(false,both,{},Outcome::deadline,due+5);
     CHECK(!row.data.retry.slack_total && !row.data.retry.slack_min);
@@ -638,11 +696,14 @@ int main() {
     options();
     delayed_options();
     policy();
-    delays();
+    four_ms_options();
+    delays<false>();
+    delays<true>();
     capture();
     recording();
     sent_ticks();
-    delayed_capture();
+    delayed_capture<false>();
+    delayed_capture<true>();
     delay_recording();
     std::cout << "Readback retry checks passed\n";
 }

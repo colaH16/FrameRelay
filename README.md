@@ -368,7 +368,7 @@ audio to send, little time passes between the checks. The 10 ms guard limits whe
 a check starts, not how long the copy and video write take, so a retry can still
 contribute to a missed tick.
 
-### Delay the existing readback check (experimental, Windows build 27)
+### Delay the existing readback check (experimental, Windows builds 27 and 31)
 
 Use a separate launch for each comparison. Exit the sender from the tray between runs.
 Keep the receiver, send buffer and diagnostics the same in both runs.
@@ -376,23 +376,28 @@ Keep the receiver, send buffer and diagnostics the same in both runs.
 ```powershell
 ./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback --frame-trace
 ./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-delayed --frame-trace
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-delayed-4ms --frame-trace
 ```
 
-The second command changes the timing of the single retry. For a run without
-diagnostics, use `./FrameRelay.exe --retry-readback-delayed` alone. Both switches
-are process-local and off by default. Combining them, repeating either one or
-using one with a probe is invalid. The receiver needs no update.
+The first command retries immediately after audio service. The second targets
+1 ms after the first miss. Build 31 adds the third option, which targets 4 ms.
+For a run without diagnostics, use the chosen readback switch alone. These
+switches apply to one launch and are off by default. Use only one, once, with
+live capture. The 4 ms option accepts `--gpu-trace baseline` before the final
+`--frame-trace` but rejects `--gpu-trace fence`, `--wgc-trace` and probes.
+The receiver needs no update.
 
-In live 60 FPS WGC capture, the delayed mode can wait once when the first
+In live 60 FPS WGC capture, either delayed mode can wait once when the first
 readback found no ready image, there is a previous image to send, and both an
-older job and a new submission are pending. It targets 1 ms after the first
-miss. Audio service counts toward that interval. The retry still checks only
+older job and a new submission are pending. Audio service counts toward that interval. The retry still checks only
 older jobs. With only older work, it uses the immediate policy. With no older
 work it skips the retry.
 
 Waiting requires time for the remaining interval plus 10 ms for the usual
 guard and 0.5 ms of extra margin. If there is too little time to wait or the
-timer fails, the normal guard still applies. The sender checks the remaining
+timer fails, the normal guard still applies. The 4 ms mode uses a timer
+timeout of the requested wait rounded up to whole milliseconds plus 1 ms,
+capped at 5 ms. The 1 ms mode keeps its 2 ms timeout. The sender checks the remaining
 time again before retrying. Windows can wake the thread late. Neither the
 actual delay nor the time needed to copy and send the frame is guaranteed.
 The scheduled timestamps stay fixed. Compare full-run repeats, the following
@@ -402,8 +407,8 @@ conclusions from a successful retry.
 Build 27 appends the following diagnostics. Existing columns keep their positions.
 
 - CSV `readback_retry_mode` and frame trace `retry_mode` use 0 for off,
-  1 for immediate and 2 for delayed. Blank means the decision was not reached.
-- `readback_eligible` counts ticks that meet the same work criteria in either
+  1 for immediate, 2 for 1 ms and 3 for 4 ms. Blank means the decision was not reached.
+- `readback_eligible` counts ticks that meet the same work criteria in each
   active mode, before checking the time budget. Compare `readback_eligible_sent`
   with `readback_eligible_success` to distinguish local writes from readbacks.
   Use the per-tick `retry_eligible` flag to inspect the matching source IDs.
@@ -411,7 +416,7 @@ Build 27 appends the following diagnostics. Existing columns keep their position
   Values are 1 no current submission, 2 interval already elapsed, 3 insufficient
   margin to wait, 4 timer signalled, 5 timeout, 6 timer failure and 7 stopped.
   A timeout can return early. Analyze state 5 separately from signalled waits
-  when evaluating the 1 ms target. Check `retry_result` to see if the retry ran.
+  when evaluating either delay target. Check `retry_result` to see if the retry ran.
 - `retry_due_ns` is the next scheduled tick. `miss_to_retry_ns` includes
   audio service and any wait up to the retry decision. `retry_slack_ns` is
   the signed time left at that decision. The CSV clamps negative slack to zero.
@@ -732,7 +737,8 @@ Use the exact options and order above. You may append the send buffer option
 final `--frame-trace` (build 26). For live capture, build 28 also accepts
 `--gpu-trace baseline` or `--gpu-trace fence` immediately before `--frame-trace`.
 Build 29 allows `--wgc-trace` directly before `--gpu-trace baseline` for live
-capture. Other combinations and unrecognized arguments exit with code 87
+capture. The 4 ms readback mode excludes WGC notification and fence traces.
+Other combinations and unrecognized arguments exit with code 87
 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
 process returned by `Start-Process -Wait -PassThru`.

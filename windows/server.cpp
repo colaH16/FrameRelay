@@ -9,6 +9,7 @@
 #include <iphlpapi.h>
 #include <roapi.h>
 #include "automatic.hpp"
+#include "readback_timer.hpp"
 #include "foreground.hpp"
 #include <algorithm>
 #include <chrono>
@@ -69,19 +70,6 @@ struct Timer {
         if (result==WAIT_OBJECT_0) return false;
         if (arrival && result==WAIT_OBJECT_0+1) return true;
         throw std::runtime_error("Capture timer failed.");
-    }
-    // AC-081. One short wait. A failure only means the caller continues early
-    // or late, so it is reported instead of thrown.
-    fr::readback::DelayState pause(uint64_t ns) noexcept {
-        using fr::readback::DelayState;
-        if (!handle) return DelayState::failed;
-        LARGE_INTEGER delay{};
-        delay.QuadPart = -static_cast<long long>((ns+99)/100);
-        if (!SetWaitableTimer(handle,&delay,0,nullptr,nullptr,FALSE)) return DelayState::failed;
-        const auto result=WaitForSingleObject(handle,2);
-        if (result==WAIT_OBJECT_0) return DelayState::waited;
-        CancelWaitableTimer(handle);
-        return result==WAIT_TIMEOUT ? DelayState::timed_out : DelayState::failed;
     }
 };
 uint64_t now() { return fr::qpc_ns(); }
@@ -545,10 +533,11 @@ bool capture_loop(Session& session) {
         if (result==automatic::Result::Picture && video.opened && !synthetic) {
             const bool retrying=fr::readback::active(fr::readback::requested,fps);
             const bool delayed=retrying && fr::readback::delayed;
-            if (recorder) sample.retry.observe(retrying,delayed);
+            const bool longer=delayed && fr::readback::four_ms;
+            if (recorder) sample.retry.observe(retrying,delayed,longer);
             if (trace) {
                 trace->row.retry_active=retrying;
-                trace->row.retry_mode=fr::readback::mode_code(retrying,delayed);
+                trace->row.retry_mode=fr::readback::mode_code(retrying,delayed,longer);
             }
             if (retrying) {
                 enter(FrameStage::retry);
@@ -559,7 +548,7 @@ bool capture_loop(Session& session) {
                     // AC-081. At most one wait, then the ordinary retry below.
                     pause=video.delay_readback(retryDue,[]{ return now(); },
                         [&]{ return stop.stop_requested(); },
-                        [&](uint64_t ns){ return timer.pause(ns); });
+                        [&](uint64_t ns){ return fr::readback::pause_timer(timer.handle,ns,longer); },longer);
                     if (recorder && pause.waited()) {
                         sample.control.add(pause.begin-verifyStart);
                         timeline.span(Phase::control,verifyStart,pause.begin);

@@ -109,7 +109,7 @@ struct FrameTick {
     std::array<Cell,3> discards{absent,absent,absent};
     Cell image=absent, invalidated=absent, sent_id=absent, ordinal=absent, video_bytes=absent;
     FrameTimes times;
-    // AC-082. retry_mode is 0 off, 1 immediate, 2 delayed. delay_state follows
+    // AC-082. retry_mode is 0 off, 1 immediate, 2 delayed 1 ms, 3 delayed 4 ms. delay_state follows
     // readback::DelayState. retry_slack is signed and never "unavailable".
     Cell retry_mode=absent, eligible=absent, delay_state=absent, retry_due=absent;
     Cell since_miss=absent, retry_slack=absent;

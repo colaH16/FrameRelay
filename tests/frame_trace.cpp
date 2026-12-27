@@ -135,6 +135,9 @@ void retry_cells() {
         t.retried(pass,delay,20'000,at);
         return parse_row(frame_line(t));
     };
+    FrameTick extended;
+    extended.retry_mode=fr::readback::mode_code(true,true,true);
+    CHECK(parse_row(frame_line(extended))["retry_mode"]=="3");
     auto c=cells(2,true,{DelayState::waited,500,1500,2100},2100);
     CHECK(c["retry_eligible"]=="1" && c["retry_delay_state"]=="4" && c["retry_due_ns"]=="20000");
     CHECK(c["miss_to_retry_ns"]=="1100" && c["retry_slack_ns"]=="17900");

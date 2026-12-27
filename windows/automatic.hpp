@@ -54,9 +54,10 @@ struct Video {
     // AC-080. Delayed mode only, directly before retry_readback(). Waits at most
     // once and never touches the driver's queue.
     template<class Clock,class Stopped,class Wait>
-    fr::readback::Delay delay_readback(uint64_t due,Clock read_clock,Stopped stopped,Wait wait) const {
+    fr::readback::Delay delay_readback(uint64_t due,Clock read_clock,Stopped stopped,Wait wait,
+                                       bool longer=false) const {
         if (!opened || !driver || image.empty()) return {};
-        return fr::readback::delay(driver->readback_pass(),due,read_clock,stopped,wait);
+        return fr::readback::delay(driver->readback_pass(),due,read_clock,stopped,wait,longer);
     }
 
     // AC-073. Call at most once after poll() returned Picture, then recheck

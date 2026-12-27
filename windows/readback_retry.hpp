@@ -9,7 +9,12 @@ namespace fr::readback {
 inline bool requested=false;
 // AC-080. Only with requested. Moves the one retry pass later in the tick.
 inline bool delayed=false;
-constexpr unsigned mode_code(bool on,bool late) noexcept { return on ? late ? 2 : 1 : 0; }
+inline bool four_ms=false;
+constexpr unsigned mode_code(bool on,bool late,bool longer=false) noexcept {
+    if (!on) return 0;
+    if (!late) return 1;
+    return longer ? 3 : 2;
+}
 
 // AC-073. Slack required before the next scheduled tick, inclusive. Leaves
 // headroom at 60 fps for the readback copy and the video write that follows.
@@ -66,6 +71,13 @@ public:
 // AC-080/081. The retry aims at this time after the first miss. A wait also
 // needs the margin on top of the guard that the retry itself requires.
 constexpr uint64_t delay_ns=1'000'000, delay_margin_ns=500'000;
+constexpr uint64_t long_delay_ns=4'000'000;
+// AC-100. Bound the fallback timeout, not the scheduled tick or the GPU.
+constexpr unsigned timeout_ms(uint64_t ns,bool longer) noexcept {
+    if (!longer) return 2;
+    if (ns>=long_delay_ns) return 5;
+    return static_cast<unsigned>((ns+999'999)/1'000'000)+1;
+}
 
 // Values are written to the frame trace. Every state except stopped continues
 // with the ordinary retry and its own slack check.
@@ -85,15 +97,17 @@ struct Delay {
 // Calls wait(ns) at most once. It must be bounded, must not throw and returns
 // waited, timed_out or failed. The caller must not retry or send if stopped.
 template<class Clock,class Stopped,class Wait>
-Delay delay(const Pass& pass,uint64_t due,Clock read_clock,Stopped stopped,Wait wait) {
+Delay delay(const Pass& pass,uint64_t due,Clock read_clock,Stopped stopped,Wait wait,
+            bool longer=false) {
     Delay d;
     if (!pass.missed() || !pass.prior()) return d;
     if (stopped()) { d.state=DelayState::stopped; return d; }
     if (!pass.eligible()) { d.state=DelayState::no_submission; return d; }
     const uint64_t at=read_clock();
     const uint64_t passed=at>pass.missed_at() ? at-pass.missed_at() : 0;
-    if (passed>=delay_ns) { d.state=DelayState::elapsed; return d; }
-    const uint64_t rest=delay_ns-passed;
+    const auto target=longer ? long_delay_ns : delay_ns;
+    if (passed>=target) { d.state=DelayState::elapsed; return d; }
+    const uint64_t rest=target-passed;
     if (due<=at || due-at<guard_ns+rest+delay_margin_ns) {
         d.state=DelayState::no_slack;
         return d;

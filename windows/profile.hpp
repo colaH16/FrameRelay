@@ -34,9 +34,9 @@ struct RetryStats {
     bool seen{}, enabled{};
     uint64_t no_prior{}, prior_busy{}, success{}, busy{}, deadline{}, errors{};
     Duration time; // Excludes the wait of the delayed mode.
-    // AC-082. eligible is counted the same way in both modes: a missed first
+    // AC-082. eligible is counted the same way in all retry modes: a missed first
     // pass with older work pending and a submission in the same tick.
-    bool delayed{};
+    unsigned mode{}; // AC-101. Same code as the per-frame trace.
     uint64_t eligible{}, eligible_success{}, eligible_busy{}, eligible_deadline{};
     uint64_t eligible_errors{}, eligible_sent{};
     Duration since_miss, wait_requested, wait, oversleep;
@@ -45,7 +45,9 @@ struct RetryStats {
     uint64_t delay_count(readback::DelayState state) const noexcept {
         return delays[static_cast<std::size_t>(state)];
     }
-    void observe(bool on,bool late=false) noexcept { seen=true; enabled=on; delayed=late; }
+    void observe(bool on,bool late=false,bool longer=false) noexcept {
+        seen=true; enabled=on; mode=readback::mode_code(on,late,longer);
+    }
     // at is the time of the retry decision, or zero if there was none.
     void decide(const readback::Pass& pass,const readback::Delay& d,readback::Outcome outcome,
                 uint64_t due,uint64_t at) noexcept {
@@ -86,7 +88,7 @@ struct RetryStats {
         no_prior+=o.no_prior; prior_busy+=o.prior_busy; success+=o.success;
         busy+=o.busy; deadline+=o.deadline; errors+=o.errors;
         time.merge(o.time);
-        delayed=delayed || o.delayed;
+        mode=(std::max)(mode,o.mode);
         eligible+=o.eligible; eligible_success+=o.eligible_success;
         eligible_busy+=o.eligible_busy; eligible_deadline+=o.eligible_deadline;
         eligible_errors+=o.eligible_errors; eligible_sent+=o.eligible_sent;
@@ -415,7 +417,7 @@ inline std::string csv_row(const Row& r) {
         }
         value(r.retry_sent.omitted());
     } else s.append(11,',');
-    if (retry.seen) value(readback::mode_code(retry.enabled,retry.delayed)); else s+=',';
+    if (retry.seen) value(retry.mode); else s+=',';
     if (retry.seen && retry.enabled) {
         value(retry.eligible); value(retry.eligible_success); value(retry.eligible_busy);
         value(retry.eligible_deadline); value(retry.eligible_errors); value(retry.eligible_sent);
@@ -425,7 +427,7 @@ inline std::string csv_row(const Row& r) {
             value(retry.slack_min);
         } else s+=",,";
     } else s.append(11,',');
-    if (retry.seen && retry.enabled && retry.delayed) {
+    if (retry.seen && retry.mode>=2) {
         using readback::DelayState;
         for (auto state:{DelayState::no_submission,DelayState::elapsed,DelayState::no_slack,
                          DelayState::waited,DelayState::timed_out,DelayState::failed})
