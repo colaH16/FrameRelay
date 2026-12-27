@@ -177,13 +177,37 @@ void four_ms_options() {
         CHECK(o.retryReadbackDelayed4ms && !o.retryReadbackDelayed && !o.retryReadback);
         CHECK(!o.wgcTrace && o.gpuTrace==fr::trial::GpuTrace::baseline);
     }
+    const auto minimal=parse(L"--profile --retry-readback-delayed-4ms --gpu-trace fence --frame-trace");
+    CHECK(!minimal.invalid && minimal.profile && minimal.frameTrace && minimal.retryReadbackDelayed4ms);
+    CHECK(minimal.gpuTrace==fr::trial::GpuTrace::fence && !minimal.wgcTrace && minimal.sendBufferMib==0);
+    // Build 32. The fence arm is accepted in the same positions.
+    for (auto s:{L"--profile --send-buffer-mib 256 --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
+                 L"--retry-readback-delayed-4ms --profile --send-buffer-mib 256 --gpu-trace fence --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --send-buffer-mib 256 --gpu-trace fence --frame-trace"}) {
+        auto o=parse(s);
+        CHECK(!o.invalid && o.profile && o.frameTrace && o.sendBufferMib==256);
+        CHECK(o.retryReadbackDelayed4ms && !o.retryReadbackDelayed && !o.retryReadback);
+        CHECK(!o.wgcTrace && o.gpuTrace==fr::trial::GpuTrace::fence);
+        CHECK(o.mode==fr::trial::Mode::interval8 && o.probe==fr::trial::Probe::off);
+    }
     for (auto s:{L"--retry-readback-delayed-4ms --retry-readback-delayed-4ms",
                  L"--retry-readback-delayed-4ms --profile --retry-readback",
                  L"--retry-readback-delayed --profile --retry-readback-delayed-4ms",
                  L"--retry-readback-delayed-4ms --profile --probe-wgc",
                  L"--profile --probe-none --retry-readback-delayed-4ms",
-                 L"--profile --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
                  L"--profile --retry-readback-delayed-4ms --wgc-trace --gpu-trace baseline --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --wgc-trace --gpu-trace fence --frame-trace",
+                 L"--profile --probe-none --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
+                 L"--retry-readback-delayed-4ms --profile --probe-wgc --gpu-trace fence --frame-trace",
+                 L"--retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --gpu-trace fence",
+                 L"--profile --gpu-trace fence --retry-readback-delayed-4ms --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --frame-trace --gpu-trace fence",
+                 L"--profile --gpu-trace fence --frame-trace --retry-readback-delayed-4ms",
+                 L"--profile --retry-readback-delayed-4ms --gpu-trace baseline --gpu-trace fence --frame-trace",
+                 L"--profile --retry-readback-delayed-4ms --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
+                 L"--retry-readback --profile --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
+                 L"--profile --retry-readback-delayed --retry-readback-delayed-4ms --gpu-trace fence --frame-trace",
                  L"--retry-readback-delayed-4ms --frame-trace",
                  L"--retry-readback-delayed-4ms=1",L"--retry-readback-delayed-4"}) {
         auto o=parse(s);

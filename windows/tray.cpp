@@ -967,7 +967,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         if (std::wcsstr(args, L"--retry-readback-delayed-4ms"))
             MessageBoxW(nullptr, L"Invalid 4 ms retry command. Nothing was started.\r\n\r\n"
                                  L"Use --retry-readback-delayed-4ms alone or with a live profile. "
-                                 L"Other retries, probes, --wgc-trace and --gpu-trace fence are incompatible.",
+                                 L"With --profile, --gpu-trace baseline or fence can follow, directly before a final --frame-trace. "
+                                 L"Other retries, probes and --wgc-trace are incompatible.",
                         title, MB_ICONERROR);
         else if (std::wcsstr(args, L"--wgc-trace"))
             MessageBoxW(nullptr, L"Invalid WGC trace option. Nothing was started.\r\n\r\n"

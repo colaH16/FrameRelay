@@ -54,8 +54,8 @@ constexpr Options parse(std::wstring_view args) noexcept {
         if (observe) rest.remove_suffix(wgc.size());
         auto options=parse(rest);
         if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
-        if (options.retryReadbackDelayed4ms && (observe || gpu==GpuTrace::fence))
-            return {false,true};
+        // Build 32 allows either GPU trace with the 4 ms retry, but not the WGC trace.
+        if (options.retryReadbackDelayed4ms && observe) return {false,true};
         options.frameTrace=true;
         options.gpuTrace=gpu;
         options.wgcTrace=observe;

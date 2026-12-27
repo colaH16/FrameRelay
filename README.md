@@ -383,9 +383,11 @@ The first command retries immediately after audio service. The second targets
 1 ms after the first miss. Build 31 adds the third option, which targets 4 ms.
 For a run without diagnostics, use the chosen readback switch alone. These
 switches apply to one launch and are off by default. Use only one, once, with
-live capture. The 4 ms option accepts `--gpu-trace baseline` before the final
-`--frame-trace` but rejects `--gpu-trace fence`, `--wgc-trace` and probes.
-The receiver needs no update.
+live capture. With `--profile`, the 4 ms option accepts `--gpu-trace baseline`
+or, from build 32, `--gpu-trace fence` directly before the final `--frame-trace`.
+It rejects `--wgc-trace` and probes. See
+[GPU completion tracing](#trace-gpu-completion-for-wgc-experimental-windows-build-28)
+for an example. The receiver needs no update.
 
 In live 60 FPS WGC capture, either delayed mode can wait once when the first
 readback found no ready image, there is a previous image to send, and both an
@@ -544,6 +546,28 @@ The GPU log has an 8,192-row queue. Exit normally after each short run and
 check its footer. The fence arm adds work to the CPU submission path, so
 compare the individual timestamps and game performance as well as submission
 time.
+
+Build 32 also accepts the fence arm with the 4 ms readback retry. Compare it
+with the baseline arm of the same retry.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-delayed-4ms --gpu-trace baseline --frame-trace
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-delayed-4ms --gpu-trace fence --frame-trace
+```
+
+The retry never consults the fence. Signaling and observing it can still
+affect timing. Compare runs with the same warm-up. Separate actual waits
+from immediate retries when no new work was submitted.
+
+Match each retry Map (kind 3, pass 2) to the same job's submission and
+fence value in the same run, stream and generation. Use QPC timestamps
+because the observer's rows may be written later. A valid fence observation
+(kind 5, result 1) strictly before Map starts confirms that completion was
+already observed. Count Map success (1), busy (2) and error (3) separately.
+An observation at either boundary or inside the call is ambiguous. A later
+or missing observation cannot establish whether the work finished before
+Map. Check the frame and packet traces for actual delivery and repeats on
+the next tick.
 
 ### Trace WGC notifications (experimental, Windows build 29)
 
@@ -737,7 +761,8 @@ Use the exact options and order above. You may append the send buffer option
 final `--frame-trace` (build 26). For live capture, build 28 also accepts
 `--gpu-trace baseline` or `--gpu-trace fence` immediately before `--frame-trace`.
 Build 29 allows `--wgc-trace` directly before `--gpu-trace baseline` for live
-capture. The 4 ms readback mode excludes WGC notification and fence traces.
+capture. The 4 ms readback mode excludes the WGC notification trace and, before
+build 32, the fence trace.
 Other combinations and unrecognized arguments exit with code 87
 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the
