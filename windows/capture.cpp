@@ -416,6 +416,9 @@ struct Params {
 };
 static_assert(sizeof(Params) == 16);
 
+// Build 35. Tells captures apart without any diagnostics.
+std::atomic<uint64_t> capture_ids{0};
+
 constexpr std::size_t kRingSize = 4;
 static_assert(kRingSize == fr::perf::FrameSource::ring);
 
@@ -446,6 +449,10 @@ struct Capture::Impl {
     std::size_t oldest = 0;
     std::size_t pending = 0;
     fr::readback::Pass pass;
+    // Build 35. Facts of the last next() and of the wait after it.
+    const uint64_t id = capture_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+    fr::early::Work work;
+    bool earlySubmitted = false;
     bool ready = false;
     bool probePacked=false, probeSeen=false;
     bool submittedAny = false;
@@ -665,8 +672,9 @@ struct Capture::Impl {
                    : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
 
-    // Throws on query failure; source_current() turns that into false.
-    bool window_current() const
+    // Identity and geometry without the DXGI enumeration. Throws like
+    // window_current().
+    bool window_placed() const
     {
         const DpiScope dpi;
         if (monitor != MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY)) return false;
@@ -678,8 +686,14 @@ struct Capture::Impl {
                 uint32_t(itemSize.Width), uint32_t(itemSize.Height));
         if (measure_client(window, monitor, size.Width, size.Height) != clientBox)
             throw automatic::CaptureError("Client offset changed");
-        if (MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor)
-            return false;
+        return MonitorFromWindow(window, MONITOR_DEFAULTTONULL) == monitor;
+    }
+
+    // Throws on query failure; source_current() turns that into false.
+    bool window_current() const
+    {
+        const DpiScope dpi;
+        if (!window_placed()) return false;
         ComPtr<IDXGIAdapter1> adapter;
         ComPtr<IDXGIOutput5> output5;
         const DXGI_OUTPUT_DESC1 desc =
@@ -1081,21 +1095,34 @@ struct Capture::Impl {
             }
             return false;
         }
+        note_taken(guard.get());
+        const auto texture = frame_texture(guard.get());
+        copy_client(texture.Get());
+        return true;
+    }
+
+    // Diagnostics of a frame that left the candidate.
+    void note_taken(const wgc::Direct3D11CaptureFrame& frame) noexcept
+    {
         emptyRun=0;
         if (auto* stats=fr::perf::active) {
             if (heldSince) stats->held.add(fr::perf::clock_ns()-heldSince);
             heldSince=0;
-            measure_frame(guard.get(),*stats);
+            measure_frame(frame,*stats);
         }
+    }
 
+    // Throws unless the frame has exactly the expected content and format.
+    ComPtr<ID3D11Texture2D> frame_texture(const wgc::Direct3D11CaptureFrame& frame) const
+    {
         const winrt::Windows::Graphics::SizeInt32 content = winrt_call(
-            "Reading the window frame failed", [&] { return guard.get().ContentSize(); });
+            "Reading the window frame failed", [&] { return frame.ContentSize(); });
         if (content.Width != itemSize.Width || content.Height != itemSize.Height)
             throw automatic::CaptureError("Frame size", content.Width, content.Height,
                 uint32_t(itemSize.Width), uint32_t(itemSize.Height));
 
         const auto access = winrt_call("Reading the window frame failed", [&] {
-            return guard.get()
+            return frame
                 .Surface()
                 .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
         });
@@ -1117,10 +1144,87 @@ struct Capture::Impl {
         if ((width != uint32_t(content.Width) || height != uint32_t(content.Height)) &&
             measure_client(window, monitor, content.Width, content.Height) != clientBox)
             throw automatic::CaptureError("Client offset changed");
+        return texture;
+    }
+
+    void copy_client(ID3D11Texture2D* texture)
+    {
         const D3D11_BOX box{clientBox.left, clientBox.top, 0, clientBox.right, clientBox.bottom, 1};
-        copy_source(texture.Get(), &box);
+        copy_source(texture, &box);
         frames.copied();
-        return true;
+    }
+
+    // Build 35. No poll, wait or readback, and only the flush of submit().
+    // A short deadline preserves the candidate. Never carry an invalid
+    // frame or a source check failure into the regular drain.
+    fr::early::Skip submit_early(const fr::early::Gate& gate) noexcept
+    {
+        using fr::early::Skip;
+        if (!ready || !window || preparationError || fr::trial::probe!=fr::trial::Probe::off)
+            return Skip::unavailable;
+        if (!candidate.peek()) return Skip::no_frame;
+        if (pending || dirty) return Skip::pending;
+        try {
+            if (!window_placed()) throw automatic::CaptureError("Window changed");
+        } catch (...) {
+            candidate.clear();
+            frames.clear_held();
+            preparationError=std::current_exception();
+            return Skip::source;
+        }
+        bool taken=false;
+        try {
+            auto texture=frame_texture(candidate.peek());
+            if (const auto skip=gate(); skip!=Skip::none) {
+                if (skip!=Skip::late) {
+                    candidate.clear();
+                    frames.clear_held();
+                }
+                return skip;
+            }
+
+            auto* stats=fr::perf::active;
+            const auto start=stats ? fr::perf::clock_ns() : 0;
+            taken=true;
+            earlySubmitted=true;
+            frames.begin_pre();
+            {
+                // Back to the pool before the submission, as in a regular tick.
+                const FrameGuard guard(candidate.take());
+                frames.take();
+                copy_client(texture.Get());
+                note_taken(guard.get());
+                texture.Reset();
+            }
+            if (stats) {
+                stats->acquire.add(fr::perf::clock_ns()-start);
+                ++stats->acquired;
+                ++sourceId;
+            }
+            submit();
+            frames.end_pre();
+            return Skip::none;
+        } catch (...) {
+            // Never continue with a half finished submission. The next poll
+            // rethrows this and the capture is discarded as usual.
+            if (taken) {
+                frames.end_pre();
+                gpu.finish(context.Get(),false);
+            } else {
+                candidate.clear();
+                frames.clear_held();
+            }
+            preparationError=std::current_exception();
+            return Skip::invalid;
+        }
+    }
+
+    fr::early::Work early_work() const noexcept
+    {
+        auto result=work;
+        result.dirty=dirty;
+        result.pending=pending;
+        return result;
     }
 
     bool acquire_source()
@@ -1187,6 +1291,7 @@ struct Capture::Impl {
         if (traced) {
             const auto slot = (oldest + pending - 1) % kRingSize;
             jobs.submitted(job, slot, frames.submitted_id(slot), pending);
+            frames.job(job.job.id);
         }
     }
 
@@ -1265,6 +1370,7 @@ struct Capture::Impl {
         const bool found=collect(out,count);
         frames.end_retry(pending);
         if (!found) return false;
+        work.fresh=true;
         // The normal pass counted this tick as waiting. It now has a frame.
         if (auto* stats=fr::perf::active; stats && stats->gpu_wait_ticks) --stats->gpu_wait_ticks;
         return true;
@@ -1273,6 +1379,8 @@ struct Capture::Impl {
     bool next(std::vector<uint8_t>& out)
     {
         pass.begin();
+        work={};
+        work.early=std::exchange(earlySubmitted,false);
         frames.enter();
         // AC-041. Never enter desktop duplication or the copy/pack/readback
         // path in a probe, even when diagnostics are unavailable.
@@ -1307,7 +1415,9 @@ struct Capture::Impl {
             // always drain and keep the newest image until the ring has room.
             // source is only submitted after a full content-sized copy.
             if (acquire_source())
-                dirty = true;
+                dirty = work.copied = true;
+            else
+                work.empty = true;
             if (dirty && pending < kRingSize) {
                 submit();
                 submitted = true;
@@ -1322,6 +1432,8 @@ struct Capture::Impl {
         frames.begin_pass(false);
         jobs.begin_pass(false);
         const bool fresh=collect(out,pending);
+        work.submitted=submitted;
+        work.fresh=fresh;
         // AC-080. Independent of diagnostics.
         const auto missedAt=!fresh && fr::readback::requested ? fr::qpc_ns() : 0;
         pass.finish(fresh,pending,submitted,missedAt);
@@ -1349,6 +1461,10 @@ void* Capture::arrival_event() const noexcept {
 }
 uint64_t Capture::trace_generation() const noexcept { return impl_->frames.current(); }
 void Capture::prepare_window() noexcept { impl_->prepare_window(); }
+uint64_t Capture::capture_id() const noexcept { return impl_->id; }
+bool Capture::holds_frame() const noexcept { return bool(impl_->candidate.peek()); }
+fr::early::Work Capture::early_work() const noexcept { return impl_->early_work(); }
+fr::early::Skip Capture::submit_early(const fr::early::Gate& gate) noexcept { return impl_->submit_early(gate); }
 
 uint32_t Capture::width() const { return impl_->width; }
 uint32_t Capture::height() const { return impl_->height; }

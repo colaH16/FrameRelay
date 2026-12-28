@@ -613,6 +613,59 @@ in the Map totals.
 - `second_result` uses the frame codes 2 busy, 4 success and 5 error.
   A skipped call has no result.
 
+### Submit an early WGC frame (experimental, Windows build 35)
+
+Compare these two launches with the same workload and receiver settings.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-pair-4ms --gpu-trace fence --frame-trace
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-pair-4ms --wgc-early-submit --gpu-trace fence --frame-trace
+```
+
+The second launch enables early submission for this process only. For use
+without diagnostics, run `./FrameRelay.exe --retry-readback-pair-4ms --wgc-early-submit`.
+The modifier requires paired readback (mode 4). It has no effect on desktop
+capture. The receiver and wire format are unchanged.
+
+With 60 FPS app capture, a tick can send a fresh image from an earlier GPU
+job but find no new window frame to process. If it leaves no work pending,
+the sender can use its next existing early poll to start one job. It checks
+the target and requires at least 12 ms left before the regular tick at the
+copy decision. With less time, the held candidate stays available for the
+normal poll. The regular poll can still submit a newer image. These two
+submissions can compete with the game for GPU time. The sender adds no
+extra poll, timer or queue. It does not advance the send schedule.
+
+Compare distinct images sent and repeats over the entire run. For each
+opportunity match the early candidate to the delivered ID in the same
+stream and generation, check whether a newer regular image was submitted,
+and inspect the next two ticks for a displaced repeat. A planned submission,
+a fence notification and an image sent are different events. Check gaps,
+audio continuity and game frame times before drawing conclusions.
+
+Build 35 appends the following columns to mode 4 frame traces with and
+without the modifier. Blank means the measurement was unavailable or the
+step was skipped. A controlled opportunity is not a successful send.
+
+- `pre_enabled`, `pre_eligible` and `pre_origin_tick` identify this launch,
+  eligibility after the last send and the originating tick.
+- `pre_skip` is blank after a submission. Reasons 1–6 are no preceding
+  app send, gap, already submitted early, repeated, nonempty poll and
+  remaining work. Reasons 7–11 are no early poll, different tick or
+  capture, no frame, insufficient time after the poll and option off.
+  Reasons 12–17 are stop, unavailable, source change, validation or
+  submission failure, target mismatch and insufficient time at copy.
+- `pre_drain_slack_ns` and `pre_copy_slack_ns` give remaining time after
+  the poll and at the final check. `pre_begin_qpc_ns` and `pre_end_qpc_ns`
+  bracket validation and the submission attempt.
+- Use `pre_generation`, `pre_source_id`, `pre_source_age_ns`,
+  `pre_submitted_id`, `pre_slot` and `pre_job` to distinguish the early
+  job from the regular one. Its GPU events use the expected tick before
+  the actual tick is known. Use the job ID to join the two traces.
+- `image_pre` and `sent_pre` mark images originating from early work.
+  `pre_discarded_id` identifies an early image superseded by a newer
+  result. Check the frame outcome to distinguish a repeat from a fresh send.
+
 ### Trace WGC notifications (experimental, Windows build 29)
 
 Compare the GPU baseline above with a separate run using this command.

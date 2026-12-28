@@ -3,6 +3,7 @@
 // Portable. The capture thread only fills a fixed row. Formatting and file
 // writes happen on a separate worker. No window, process, device or endpoint
 // identifiers, no pixels and no text.
+#include "early_submit.hpp"
 #include "profile.hpp"
 #include <array>
 #include <atomic>
@@ -119,7 +120,36 @@ struct FrameTick {
     // blank after an attempt or without older work. second_slack is signed.
     Cell second_skip=absent, second_start=absent, second_end=absent;
     Cell second_slack=absent, second_result=absent;
+    // Build 35. Written in retry mode 4 with and without early submission, so
+    // both arms compare. All other cells keep describing the regular tick only,
+    // except that the *_ns stages add up everything since the previous row.
+    // pre_skip follows early::Skip and is blank after a submission. pre_origin is
+    // the tick that decided the opportunity. Both slacks are signed and blank
+    // without their check. pre_age is signed too.
+    Cell pre_enabled=absent, pre_eligible=absent, pre_origin=absent, pre_skip=absent;
+    Cell pre_drain_slack=absent, pre_copy_slack=absent, pre_begin=absent, pre_end=absent;
+    Cell pre_generation=absent, pre_source=absent, pre_age=absent;
+    Cell pre_submitted=absent, pre_slot=absent, pre_job=absent;
+    // Whether image_id and sent_id came from an early submission, and the early
+    // submission among discarded_id1..3.
+    Cell image_pre=absent, sent_pre=absent, pre_discarded=absent;
 
+    // Before the wait. Stays as it is if the wait never drains the pool.
+    void offered(const fr::early::Opportunity& chance,bool enabled) noexcept {
+        pre_enabled=enabled;
+        pre_eligible=chance.eligible();
+        if (chance.known()) pre_origin=cell(chance.tick);
+        pre_skip=cell(chance.eligible() ? fr::early::Skip::no_drain : chance.skip);
+        pre_submitted=0;
+    }
+    void decided(const fr::early::Attempt& a,uint64_t due_ns) noexcept {
+        pre_skip=a.submitted() ? absent : cell(a.skip);
+        pre_drain_slack=cell(due_ns)-cell(a.drained);
+        if (a.checked) pre_copy_slack=cell(due_ns)-cell(a.checked);
+        if (!a.begin) return;
+        pre_begin=cell(a.begin);
+        pre_end=cell(a.end);
+    }
     void looked_again(const readback::Second& s,uint64_t due_ns) noexcept {
         if (s.skip!=readback::SecondSkip::none) second_skip=cell(s.skip);
         if (s.checked) second_slack=cell(due_ns)-cell(s.checked);
@@ -157,6 +187,7 @@ struct FrameTick {
     void sent(FrameOutcome result,Cell packet) noexcept {
         end(result);
         sent_id=image; // Stays blank without a WGC generation.
+        sent_pre=image_pre;
         ordinal=packet;
         invalidated=0;
     }
@@ -215,6 +246,16 @@ struct FrameTick {
         put("","second_skip",second_skip);
         put("","second_start_qpc_ns",second_start); put("","second_end_qpc_ns",second_end);
         put("","second_slack_ns",second_slack); put("","second_result",second_result);
+        // Appended in build 35.
+        put("","pre_enabled",pre_enabled); put("","pre_eligible",pre_eligible);
+        put("","pre_origin_tick",pre_origin); put("","pre_skip",pre_skip);
+        put("","pre_drain_slack_ns",pre_drain_slack); put("","pre_copy_slack_ns",pre_copy_slack);
+        put("","pre_begin_qpc_ns",pre_begin); put("","pre_end_qpc_ns",pre_end);
+        put("","pre_generation",pre_generation); put("","pre_source_id",pre_source);
+        put("","pre_source_age_ns",pre_age); put("","pre_submitted_id",pre_submitted);
+        put("","pre_slot",pre_slot); put("","pre_job",pre_job);
+        put("","image_pre",image_pre); put("","sent_pre",sent_pre);
+        put("","pre_discarded_id",pre_discarded);
     }
 };
 static_assert(std::is_trivially_copyable_v<FrameTick>);
@@ -271,6 +312,8 @@ private:
     static inline std::atomic<uint64_t> generations{0};
     uint64_t generation=0, last=0, held=0, selected=0, dirty=0, image=0;
     std::array<uint64_t,ring> slots{};
+    std::array<bool,ring> slot_pre{}; // Build 35. Submitted before a tick.
+    bool image_pre=false, pre=false;
     enum class Look { normal, retry, second };
     bool early=false;
     Look look=Look::normal;
@@ -286,8 +329,20 @@ public:
         enter();
     }
     void enter() noexcept {
-        if (auto* r=row()) { r->generation=cell(generation); r->image=cell(image); }
+        if (auto* r=row()) {
+            r->generation=cell(generation);
+            r->image=cell(image);
+            r->image_pre=image_pre;
+        }
     }
+    // Build 35. Between these calls take(), stamp(), copied() and submitted()
+    // fill the pre_* cells and leave those of the regular tick alone.
+    void begin_pre() noexcept {
+        pre=true;
+        if (auto* r=row()) r->pre_generation=cell(generation);
+    }
+    void job(uint64_t id) noexcept { if (auto* r=row(); r && pre) r->pre_job=cell(id); }
+    void end_pre() noexcept { pre=false; }
     // For the GPU trace. The candidate last submitted to a slot, 0 for none.
     uint64_t current() const noexcept { return generation; }
     uint64_t submitted_id(std::size_t slot) const noexcept { return slots[slot]; }
@@ -333,12 +388,19 @@ public:
     void take() noexcept {
         selected=held;
         held=0;
-        if (auto* r=row(); r && selected) r->selected_state=cell(StampState::unknown);
+        if (auto* r=row(); r && selected) {
+            if (pre) r->pre_source=cell(selected);
+            else r->selected_state=cell(StampState::unknown);
+        }
     }
     // raw is SystemRelativeTime in 100 ns units, clock the QPC time in ns.
     void stamp(int64_t raw,uint64_t clock) noexcept {
         auto* r=row();
         if (!r || !selected) return;
+        if (pre) {
+            if (raw>0 && raw<=INT64_MAX/100 && clock<=uint64_t{INT64_MAX}) r->pre_age=cell(clock)-raw*100;
+            return;
+        }
         if (!raw) { r->selected_state=cell(StampState::zero); return; }
         if (raw<0 || raw>INT64_MAX/100 || clock>uint64_t{INT64_MAX}) return; // Unknown.
         r->selected_state=cell(static_cast<uint64_t>(raw)<=clock/100 ? StampState::valid
@@ -348,13 +410,17 @@ public:
     }
     // The selected frame now occupies the source texture.
     void copied() noexcept {
-        if (auto* r=row()) { r->copied=1; r->overwritten=cell(dirty); }
+        if (auto* r=row(); r && !pre) { r->copied=1; r->overwritten=cell(dirty); }
         dirty=selected;
     }
     void submitted(std::size_t slot) noexcept {
         if (!generation) return;
         slots[slot]=dirty;
-        if (auto* r=row()) r->submitted=cell(dirty);
+        slot_pre[slot]=pre;
+        if (auto* r=row()) {
+            (pre ? r->pre_submitted : r->submitted)=cell(dirty);
+            if (pre) r->pre_slot=cell(uint64_t{slot});
+        }
         dirty=0;
     }
 
@@ -383,7 +449,11 @@ public:
     void collected(std::size_t oldest,std::size_t older) noexcept {
         if (!generation) return;
         image=slots[(oldest+older)%ring];
+        image_pre=slot_pre[(oldest+older)%ring];
         if (auto* r=row()) {
+            r->image_pre=image_pre;
+            for (std::size_t i=0;i<older;++i)
+                if (slot_pre[(oldest+i)%ring]) r->pre_discarded=cell(slots[(oldest+i)%ring]);
             result(*r)=cell(MapResult::success);
             r->collected=r->image=cell(image);
             r->discarded=cell(uint64_t{older});

@@ -25,6 +25,8 @@ public:
             held=nullptr;
         }
     }
+    // Still owned here. Valid until the next drain, take or clear.
+    const Frame& peek() const noexcept { return held; }
     Frame take() noexcept { return std::exchange(held,nullptr); }
     template<class Next>
     void drain(Next next, uint64_t& dequeued, uint64_t& superseded) {

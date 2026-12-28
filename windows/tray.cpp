@@ -12,6 +12,7 @@
 #include "profile_writer.hpp"
 #include "wgc_trial.hpp"
 #include "readback_retry.hpp"
+#include "early_submit.hpp"
 #include "send_buffer.hpp"
 
 #include <atomic>
@@ -964,7 +965,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
-        if (std::wcsstr(args, L"--retry-readback-pair-4ms"))
+        if (std::wcsstr(args, L"--wgc-early-submit"))
+            MessageBoxW(nullptr, L"Invalid early submit command. Nothing was started.\r\n\r\n"
+                                 L"Use --wgc-early-submit once, directly after --retry-readback-pair-4ms, "
+                                 L"alone or with a live profile. "
+                                 L"With --profile, --gpu-trace baseline or fence can follow, directly before a final --frame-trace. "
+                                 L"Other retries, probes and --wgc-trace are incompatible.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--retry-readback-pair-4ms"))
             MessageBoxW(nullptr, L"Invalid paired 4 ms retry command. Nothing was started.\r\n\r\n"
                                  L"Use --retry-readback-pair-4ms alone or with a live profile. "
                                  L"With --profile, --gpu-trace baseline or fence can follow, directly before a final --frame-trace. "
@@ -1000,6 +1008,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     fr::readback::four_ms = options.retryReadbackDelayed4ms || fr::readback::paired;
     fr::readback::delayed = options.retryReadbackDelayed || fr::readback::four_ms;
     fr::readback::requested = options.retryReadback || fr::readback::delayed;
+    fr::early::requested = options.wgcEarlySubmit && fr::readback::paired;
     if (std::wcscmp(args, L"--self-test") == 0) {
         // AC-006. Exercise the settings decoder without touching HKCU.
         const auto legacy = Settings::decode(L"local peer");

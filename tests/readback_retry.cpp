@@ -1,5 +1,6 @@
 // AC-073/074 and AC-080..082. Drives the production retry policy and its diagnostics without
 // Windows or a GPU.
+#include "../windows/early_submit.hpp"
 #include "../windows/automatic.hpp"
 #include "../windows/profile.hpp"
 #include <algorithm>
@@ -158,6 +159,153 @@ void delayed_options() {
         const auto o=parse(s);
         CHECK(o.invalid && !o.retryReadback && !o.retryReadbackDelayed && !o.profile);
     }
+}
+
+// AC-120. Slot 3 holds the early submission. Only a different, regular
+// candidate can put another job behind it at slot 0 on this tick.
+void early_ring() {
+    using namespace fr::readback;
+    for (bool regular : {false,true}) {
+        for (bool earlyReady : {false,true}) {
+            for (bool regularReady : {false,true}) {
+                std::size_t oldest=3, pending=regular ? 2 : 1;
+                std::vector<std::size_t> visited;
+                const bool fresh=collect_newest(oldest,pending,pending,4,
+                    [&](std::size_t slot,std::size_t) {
+                        visited.push_back(slot);
+                        return slot==3 ? earlyReady : regularReady;
+                    });
+                CHECK(visited.front()==(regular ? 0u : 3u));
+                Pass pass;
+                pass.finish(fresh,pending,regular,100);
+                if (regular && regularReady) {
+                    CHECK(fresh && !pending && oldest==1 && visited.size()==1);
+                } else if (earlyReady) {
+                    CHECK(fresh && pending==std::size_t(regular) && !oldest);
+                } else {
+                    CHECK(!fresh && oldest==3 && pass.prior()==1);
+                    CHECK(pass.eligible()==regular);
+                    const auto count=pass.take();
+                    CHECK(!pass.take());
+                    CHECK(collect_newest(oldest,pending,count,4,
+                        [](std::size_t slot,std::size_t) { CHECK(slot==3); return true; }));
+                    CHECK(!oldest && pending==std::size_t(regular));
+                }
+                CHECK(!pass.prior());
+            }
+        }
+    }
+}
+
+// AC-116. The modifier is never a standalone mode. Profile and trace
+// options must keep their existing validation even in an early launch.
+void early_options() {
+    using namespace fr::trial;
+    const std::wstring pair=L"--retry-readback-pair-4ms";
+    const std::wstring flag=L"--wgc-early-submit";
+    CHECK(!parse(L"").wgcEarlySubmit && !parse(pair).wgcEarlySubmit);
+    const auto live=parse(pair+L" "+flag);
+    CHECK(!live.invalid && !live.profile && live.retryReadbackPair4ms && live.wgcEarlySubmit);
+    const auto prefix=L"--profile --send-buffer-mib 256 "+pair+L" ";
+    const auto cmd=prefix+flag;
+    for (auto suffix : {L"",L" --frame-trace",L" --gpu-trace fence --frame-trace",
+                       L" --gpu-trace baseline --frame-trace"}) {
+        const auto a=parse(L"--profile --send-buffer-mib 256 "+pair+suffix);
+        const auto b=parse(cmd+suffix);
+        CHECK(!a.invalid && !b.invalid && !a.wgcEarlySubmit && b.wgcEarlySubmit);
+        CHECK(b.profile && b.retryReadbackPair4ms && b.sendBufferMib==256);
+        CHECK(a.mode==b.mode && a.frameTrace==b.frameTrace && a.gpuTrace==b.gpuTrace);
+    }
+    for (auto bad : {L"",L"--profile ",L"--retry-readback ",L"--retry-readback-delayed ",
+                    L"--retry-readback-delayed-4ms ",L"--profile --probe-none --retry-readback-pair-4ms ",
+                    L"--profile --probe-wgc --retry-readback-pair-4ms "})
+        CHECK(parse(bad+flag).invalid);
+    for (auto bad : {L" --wgc-early-submit",L" --retry-readback",L" --gpu-trace fence",
+                    L" --wgc-trace --gpu-trace baseline --frame-trace",L"x",L"=1"})
+        CHECK(parse(cmd+bad).invalid);
+    std::wstring many=cmd;
+    for (int i=0;i<800;++i) many+=L" "+flag;
+    CHECK(parse(many).invalid);
+}
+
+// AC-117/118. A qualifying send can only fill the slot before the very
+// next tick of this capture. Mutation of the held image is the commit point.
+void early_policy() {
+    using namespace fr::early;
+    CHECK(!Opportunity{}.known() && !Attempt{}.submitted());
+    static_assert(has_slack(1,12'000'001) && !has_slack(1,12'000'000));
+    static_assert(!has_slack(2,1) && !has_slack(1,1));
+    for (unsigned mask=0;mask<256;++mask) {
+        Work w{};
+        w.empty=(mask&1)!=0;
+        w.copied=(mask&2)!=0;
+        w.submitted=(mask&4)!=0;
+        w.fresh=(mask&8)!=0;
+        w.early=(mask&16)!=0;
+        w.dirty=(mask&32)!=0;
+        w.pending=(mask&64)!=0;
+        auto op=after_send(w,(mask&128)!=0,23,8);
+        CHECK(op.known() && op.eligible()==(mask==9));
+    }
+    struct Driver {
+        bool held=true;
+        unsigned visited=0, submitted=0;
+        Skip validation=Skip::none;
+        uint64_t capture_id() const { return 8; }
+        bool holds_frame() const { return held; }
+        Skip submit_early(Gate permit) {
+            ++visited;
+            if (validation==Skip::unavailable) return validation;
+            auto s=validation==Skip::none ? permit() : validation;
+            if (s!=Skip::late) held=false;
+            if (s==Skip::none) ++submitted;
+            return s;
+        }
+    };
+    static constexpr uint64_t due=22'000'000, limit=due-12'000'000;
+    const auto run=[&](Skip expected, bool enabled=true, uint64_t drained=limit-10,
+                       uint64_t checked=limit, int cancelAt=0, Skip validation=Skip::none) {
+        Work w{};
+        w.empty=w.fresh=true;
+        Driver d;
+        d.held=expected!=Skip::no_frame;
+        d.validation=validation;
+        const bool held=d.held;
+        unsigned targets=0;
+        int stops=0;
+        auto op=after_send(w,false,23,8);
+        auto apply=[&](uint64_t tick) {
+            return attempt(op,enabled,d,tick,drained,due,[&]{return checked;},
+                [&]{ return ++stops==cancelAt; },
+                [&]{ ++targets; return expected!=Skip::target; });
+        };
+        CHECK(apply(25).skip==Skip::changed);
+        op.capture=9;
+        CHECK(apply(24).skip==Skip::changed);
+        op.capture=8;
+        CHECK(!d.visited && !targets && !stops);
+        const auto a=apply(24);
+        CHECK(a.skip==expected && a.submitted()==(expected==Skip::none));
+        CHECK(d.submitted==unsigned(a.submitted()) && d.visited<=1 && targets<=1);
+        const bool cleared=a.submitted() || expected==Skip::target || cancelAt==2 ||
+            expected==Skip::source || expected==Skip::invalid;
+        CHECK(d.held==(held && !cleared));
+        if (a.submitted()) {
+            CHECK(a.checked==limit && !d.held && targets==1 && stops==2);
+            CHECK(apply(24).skip==Skip::no_frame && d.submitted==1);
+        }
+        if (!enabled || !held || drained>limit) CHECK(!targets && !d.visited && !stops);
+    };
+    run(Skip::none);
+    run(Skip::disabled,false);
+    run(Skip::no_frame);
+    run(Skip::no_slack,true,limit+1,limit+1);
+    run(Skip::late,true,limit,limit+1);
+    run(Skip::target);
+    run(Skip::stopped,true,limit,limit,1);
+    run(Skip::stopped,true,limit,limit,2);
+    for (auto s:{Skip::unavailable,Skip::source,Skip::invalid})
+        run(s,true,limit,limit,0,s);
 }
 
 // Build 33 has a distinct launch mode. No trace is required to select it.
@@ -879,6 +1027,9 @@ int main() {
     policy();
     four_ms_options();
     paired_options();
+    early_ring();
+    early_policy();
+    early_options();
     paired_policy();
     delays<false>();
     delays<true>();

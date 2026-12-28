@@ -25,6 +25,7 @@ struct Options {
     bool retryReadbackDelayed{};
     bool retryReadbackDelayed4ms{};
     bool retryReadbackPair4ms{}; // At most one retry option.
+    bool wgcEarlySubmit{}; // Only together with retryReadbackPair4ms.
     bool frameTrace{};
     GpuTrace gpuTrace{}; // Only together with frameTrace.
     bool wgcTrace{}; // Only immediately before the baseline GPU trace.
@@ -66,12 +67,15 @@ constexpr Options parse(std::wstring_view args) noexcept {
     // The send buffer split below also allows it directly before that option.
     constexpr std::wstring_view retry=L"--retry-readback", late=L"--retry-readback-delayed";
     constexpr std::wstring_view late4=L"--retry-readback-delayed-4ms", pair4=L"--retry-readback-pair-4ms";
+    // Build 35. The modifier exists only directly behind its retry option, as one
+    // name. A duplicate or any other position is unknown and therefore invalid.
+    constexpr std::wstring_view early4=L"--retry-readback-pair-4ms --wgc-early-submit";
     // Reject duplicates before recursing, so input length never sets the depth.
     // All retry names start the same way, so this also rejects using them together.
     if (const auto at=args.find(retry);
         at!=args.npos && args.find(retry,at+retry.size())!=args.npos)
         return {false,true};
-    for (const auto name:{retry,late,late4,pair4}) {
+    for (const auto name:{early4,retry,late,late4,pair4}) { // The longer name first.
         const auto size=name.size();
         const bool longer=args.size()>size;
         const bool first=longer && args.starts_with(name) && args[size]==L' ';
@@ -85,7 +89,8 @@ constexpr Options parse(std::wstring_view args) noexcept {
         options.retryReadback=name==retry;
         options.retryReadbackDelayed=name==late;
         options.retryReadbackDelayed4ms=name==late4;
-        options.retryReadbackPair4ms=name==pair4;
+        options.retryReadbackPair4ms=name==pair4 || name==early4;
+        options.wgcEarlySubmit=name==early4;
         return options;
     }
     // The send buffer option is last and can follow any one profile trial.

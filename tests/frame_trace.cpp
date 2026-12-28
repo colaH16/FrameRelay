@@ -158,6 +158,51 @@ void retry_cells() {
     CHECK(c["retry_eligible"]=="0" && c["retry_due_ns"].empty() && c["miss_to_retry_ns"].empty());
 }
 
+// AC-121. The early and regular jobs share a row, never an ID. Verify
+// delivery and supersession independently, including a wrapped queue.
+void early_cells() {
+    fr::readback::paired=true;
+    using namespace fr::early;
+    Opportunity offer{Skip::none,6,9};
+    for (bool newer : {false,true}) {
+        FrameSource src;
+        src.begin();
+        auto c=tick(7,[&](FrameTick& f) {
+            f.offered(offer,true);
+            src.begin_drain(true); src.dequeued(); src.end_drain(false);
+            src.begin_pre(); src.take(); src.stamp(10,1100); src.copied();
+            src.submitted(3); src.job(42); src.end_pre();
+            f.decided({Skip::none,800,1000,900,1200},12'001'000);
+            f.begin(7,12'001'000,12'001'050);
+            src.enter(); src.before(1);
+            src.begin_drain(false); src.dequeued(); src.end_drain(false);
+            src.take(); src.copied(); src.submitted(0);
+            src.begin_pass(false); src.attempt();
+            if (!newer) { src.busy(); src.attempt(); }
+            src.collected(3,newer ? 1 : 0);
+            src.end_normal(newer ? 0 : 1);
+            f.sent(FrameOutcome::fresh,40);
+        });
+        CHECK(c.at("pre_enabled")=="1" && c.at("pre_eligible")=="1");
+        CHECK(c.at("pre_origin_tick")=="6" && c.at("pre_skip").empty());
+        CHECK(c.at("pre_drain_slack_ns")=="12000200" && c.at("pre_copy_slack_ns")=="12000000");
+        CHECK(c.at("pre_source_id")=="1" && c.at("pre_source_age_ns")=="100");
+        CHECK(c.at("pre_submitted_id")=="1" && c.at("submitted_id")=="2");
+        CHECK(c.at("pre_slot")=="3" && c.at("pre_job")=="42");
+        CHECK(c.at("sent_id")==(newer ? "2" : "1") && c.at("sent_pre")==(newer ? "0" : "1"));
+        CHECK(c.at("pre_discarded_id")==(newer ? "1" : ""));
+        CHECK(c.at("pending_end")==(newer ? "0" : "1"));
+    }
+    auto c=tick(7,[&](FrameTick& f) {
+        f.offered(offer,false);
+        f.decided({Skip::disabled,900},12'001'000);
+    });
+    CHECK(c.at("pre_enabled")=="0" && c.at("pre_eligible")=="1");
+    CHECK(c.at("pre_copy_slack_ns").empty() && !c.at("pre_skip").empty());
+    CHECK(c.at("pre_submitted_id")=="0" && c.at("sent_pre").empty());
+    fr::readback::paired=false;
+}
+
 void paired_cells() {
     using namespace fr::readback;
     const auto legacy=frame_header();
@@ -539,6 +584,7 @@ int main() {
     retry_cells();
     outcomes();
     paired_cells();
+    early_cells();
     provenance();
     stamps();
     queue();

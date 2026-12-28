@@ -22,6 +22,7 @@
 #include <thread>
 #include "audio.hpp"
 #include "capture.hpp"
+#include "early_submit.hpp"
 #include "window_sample.hpp"
 #include "../common/wire.hpp"
 #include "negotiate.hpp"
@@ -37,6 +38,7 @@
 #include "send_buffer.hpp"
 #include <atomic>
 #include <optional>
+#include <utility>
 
 void status(std::string message);
 void send_buffer_status(std::string message);
@@ -368,19 +370,31 @@ bool capture_loop(Session& session) {
     Timer timer;
     std::vector<float> pcm;
     auto& selector=session.selector;
-    auto select_source=[&] {
+    auto select_with=[&](automatic::Selector& chosen) {
         if (!session.app_capture) {
-            return selector.display_only() && !synthetic;
+            return chosen.display_only() && !synthetic;
         }
-        const auto current=selector.target;
-        auto obs=automatic::observe(!selector.initialized);
+        const auto current=chosen.target;
+        auto obs=automatic::observe(!chosen.initialized);
         const auto target=automatic::Target{reinterpret_cast<uintptr_t>(obs.window),obs.pid};
         std::optional<bool> full=false;
         if (current && obs.scene!=automatic::Scene::Fullscreen)
             full=automatic::still_full(reinterpret_cast<HWND>(current.handle),current.pid);
-        const bool selected=selector.update(obs.scene,target,full,now());
-        return selected && (!synthetic || bool(selector.target));
+        const bool selected=chosen.update(obs.scene,target,full,now());
+        return selected && (!synthetic || bool(chosen.target));
     };
+    auto select_source=[&] { return select_with(selector); };
+    // Build 35. The same rules on a copy, so that a look during the wait never
+    // moves the real selection or starts its debounce. A pending leave fails.
+    auto still_selected=[&] {
+        auto look=selector;
+        return select_with(look) && look.target && look.target==video.opened && !look.leave_at;
+    };
+    // Retry mode 4 only. The decision is also traced with the option off.
+    const bool early_watched=fr::readback::active(fr::readback::requested,fps) &&
+        fr::readback::paired && !synthetic;
+    const bool early_enabled=early_watched && fr::early::requested;
+    fr::early::Opportunity opportunity;
     uint64_t notice_at=0;
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
     // AC-030. One stream id per capture loop, including restarts after a speed test.
@@ -464,6 +478,8 @@ bool capture_loop(Session& session) {
         row.times=perf::FrameTimes::of(sample).since(timesBefore);
     };
     while (!stop.stop_requested()) {
+        // Build 35. Only for the wait of this iteration, whatever happens in it.
+        const auto chance=std::exchange(opportunity,{});
         if (recorder && perf::tracing_ticks()) timesBefore=perf::FrameTimes::of(sample);
         const auto controlStart=recorder ? now() : 0;
         if (session.poll()) return true;
@@ -493,8 +509,17 @@ bool capture_loop(Session& session) {
             if (const auto& channel=perf::wgc_channel())
                 wgc.emplace(*channel,trace->row,window ? window->trace_generation() : 0);
         }
-        perf::wait_for_tick(window,t,deadline,now,wait_until,
-            [&](uint64_t early) { finish(Phase::video,early,sample.prepare); });
+        if (trace && early_watched) trace->row.offered(chance,early_enabled);
+        perf::wait_for_tick(window,t,deadline,now,wait_until,[&](uint64_t early) {
+            finish(Phase::video,early,sample.prepare);
+            // Build 35. Directly after the one early drain of this wait.
+            if (!early_watched || !(trace || (early_enabled && chance.eligible()))) return;
+            const auto pre=fr::early::attempt(chance,early_enabled,*window,tick,now(),deadline,
+                []{ return now(); },[&]{ return stop.stop_requested(); },still_selected);
+            if (recorder && pre.begin) timeline.span(Phase::video,pre.begin,pre.end);
+            if (trace) trace->row.decided(pre,deadline);
+        });
+        const auto expected=tick;
         t=now();
         const auto started=recorder ? perf::clock_ns() : 0;
         if (recorder) sample.late.add(t>deadline ? t-deadline : 0);
@@ -618,6 +643,11 @@ bool capture_loop(Session& session) {
                         sampler,recorder ? &sample.video_tcp : nullptr,
                         synthetic ? -1 : sample.collected ? 0 : 1, // Same rule as Recorder.
                         trace ? &trace->row.video_bytes : nullptr);
+            // Build 35. The packet is complete. Uses the capture's own state,
+            // never the diagnostic sample.
+            if (early_watched && video.opened)
+                opportunity=fr::early::after_send(video.driver->early_work(),tick!=expected,
+                                                  tick,video.driver->capture_id());
             if (trace) {
                 // The ordinal is known only if this packet entered the packet trace.
                 trace->row.sent(synthetic ? FrameOutcome::synthetic :

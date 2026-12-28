@@ -204,6 +204,38 @@ template<class Body> std::vector<Columns> tick(uint64_t id,Body body) {
     return take_rows();
 }
 
+// AC-121. An early job belongs to the expected tick even when the sender
+// later wakes up one tick late. The regular job uses the actual tick.
+void early_jobs() {
+    for (uint64_t actual : {8u,9u}) {
+        Fake a(fr::trial::GpuTrace::baseline);
+        events.clear();
+        {
+            auto nothing=[](FrameTick&) noexcept {};
+            FrameScope scope(ignore,nothing);
+            scope.row.start(7,60,8,1000);
+            a.frames.begin_drain(true); a.frames.dequeued(); a.frames.end_drain(false);
+            a.frames.begin_pre(); a.frames.take();
+            a.jobs.copying(++a.clock,a.sample);
+            a.frames.copied(); a.submit(); a.frames.end_pre();
+            scope.row.begin(actual,actual*1000,actual*1000);
+            CHECK(!a.next(true));
+        }
+        const auto rows=take_rows();
+        auto jobs=only(rows,GpuKind::submit);
+        CHECK(jobs.size()==2 && jobs[0]["job"]!=jobs[1]["job"]);
+        for (auto key : {"tick","submit_tick","source_tick"}) {
+            CHECK(jobs[0].at(key)=="8" && jobs[1].at(key)==text(actual));
+        }
+        CHECK(jobs[0].at("candidate_id")=="1" && jobs[1].at("candidate_id")=="2");
+        auto maps=only(rows,GpuKind::map);
+        CHECK(maps.size()==2 && maps[0].at("job")==jobs[1].at("job"));
+        CHECK(maps[1].at("job")==jobs[0].at("job") && maps[1].at("submit_tick")=="8");
+        a.close();
+        take_rows();
+    }
+}
+
 void paired_maps() {
     Fake a(fr::trial::GpuTrace::fence,cell(FenceState::ready));
     auto prior=tick(1,[&]{ CHECK(!a.next(true)); });
@@ -690,6 +722,7 @@ int main() {
     format();
     lifecycle();
     paired_maps();
+    early_jobs();
     samples();
     fences();
     fence_failures();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "early_submit.hpp"
 #include "readback_retry.hpp"
 #include <cstdint>
 #include <memory>
@@ -64,6 +65,17 @@ public:
     // Build 33. Only while readback_pass().repeatable(), so at most once after a
     // retry that found its single older slot busy. Checks that slot once more.
     bool repeat_readback(std::vector<uint8_t>& out);
+
+    // Build 35. Window capture only, on the capture thread between
+    // prepare_window() and the following next(). capture_id() is unique in the
+    // process and exists without diagnostics. submit_early() needs an empty
+    // ring, rechecks the window placement and the held frame, and calls gate
+    // directly before the copy. A late check preserves the candidate. Invalid
+    // frames are cleared. Validation and copy errors surface in next().
+    uint64_t capture_id() const noexcept;
+    bool holds_frame() const noexcept;
+    fr::early::Work early_work() const noexcept;
+    fr::early::Skip submit_early(const fr::early::Gate& gate) noexcept;
 
     // Cheap-ish periodic check that the source still matches this instance:
     // primary display identity, size, rotation and color space for the desktop;

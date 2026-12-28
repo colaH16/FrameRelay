@@ -339,7 +339,12 @@ private:
     std::array<JobRef,ring> slots{};
     uint64_t submitted_=0, attempts=0;
 
-    static Cell current_tick() noexcept { return frame_active ? frame_active->tick : absent; }
+    // Build 35. A row's tick is not known before its wait ends. An early
+    // submission is recorded under the tick it waits for, expected_tick there.
+    static Cell current_tick() noexcept {
+        if (!frame_active) return absent;
+        return frame_active->tick!=absent ? frame_active->tick : frame_active->expected;
+    }
     GpuEvent make(GpuKind kind) noexcept {
         GpuEvent e;
         if (frame_active) stream_=frame_active->stream; // Teardown can follow the last tick.
