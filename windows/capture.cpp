@@ -1245,6 +1245,23 @@ struct Capture::Impl {
             return false;
         frames.begin_pass(true);
         jobs.begin_pass(true);
+        if (finish_retry(out,count)) return true;
+        pass.retry_busy(count);
+        return false;
+    }
+
+    // Build 33. Same limits as retry_readback(). Only the oldest slot is
+    // offered, which is the one that the retry of this tick found busy.
+    bool repeat_readback(std::vector<uint8_t>& out)
+    {
+        if (!pass.take_repeat()) return false;
+        frames.begin_second();
+        jobs.begin_second();
+        return finish_retry(out,1);
+    }
+
+    bool finish_retry(std::vector<uint8_t>& out, std::size_t count)
+    {
         const bool found=collect(out,count);
         frames.end_retry(pending);
         if (!found) return false;
@@ -1340,6 +1357,7 @@ void Capture::set_packed420(bool enabled) { impl_->set_packed420(enabled); }
 bool Capture::next(std::vector<uint8_t>& out) { return impl_->next(out); }
 const fr::readback::Pass& Capture::readback_pass() const noexcept { return impl_->pass; }
 bool Capture::retry_readback(std::vector<uint8_t>& out) { return impl_->retry_readback(out); }
+bool Capture::repeat_readback(std::vector<uint8_t>& out) { return impl_->repeat_readback(out); }
 bool Capture::source_current() const { return impl_->source_current(); }
 
 void check_shader()

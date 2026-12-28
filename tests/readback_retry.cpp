@@ -61,7 +61,13 @@ struct Fake {
     const fr::readback::Pass& readback_pass() const { return pass; }
     bool retry_readback(std::vector<uint8_t>& out) {
         const auto count=pass.take();
-        return count && collect(out,count);
+        if (!count) return false;
+        if (collect(out,count)) return true;
+        pass.retry_busy(count);
+        return false;
+    }
+    bool repeat_readback(std::vector<uint8_t>& out) {
+        return pass.take_repeat() && collect(out,1);
     }
 };
 
@@ -152,6 +158,41 @@ void delayed_options() {
         const auto o=parse(s);
         CHECK(o.invalid && !o.retryReadback && !o.retryReadbackDelayed && !o.profile);
     }
+}
+
+// Build 33 has a distinct launch mode. No trace is required to select it.
+void paired_options() {
+    using namespace fr::trial;
+    constexpr auto flag=L"--retry-readback-pair-4ms";
+    static_assert(!parse(L"").retryReadbackPair4ms);
+    static_assert(!parse(L"--retry-readback-delayed-4ms").retryReadbackPair4ms);
+    constexpr auto standalone=parse(flag);
+    static_assert(!standalone.invalid && standalone.retryReadbackPair4ms && !standalone.profile);
+    for (auto command:{L"--profile --send-buffer-mib 256 --retry-readback-pair-4ms",
+                       L"--profile --retry-readback-pair-4ms --send-buffer-mib 256",
+                       L"--retry-readback-pair-4ms --profile --send-buffer-mib 256"}) {
+        for (auto trace:{L"",L" --frame-trace",L" --gpu-trace baseline --frame-trace",
+                         L" --gpu-trace fence --frame-trace"}) {
+            const auto opt=parse(std::wstring(command)+trace);
+            CHECK(!opt.invalid && opt.retryReadbackPair4ms && opt.profile && opt.sendBufferMib==256);
+            CHECK(opt.frameTrace==(*trace!=0));
+            CHECK(opt.gpuTrace==(std::wstring_view(trace).find(L"fence")!=std::wstring_view::npos ?
+                  GpuTrace::fence : std::wstring_view(trace).find(L"baseline")!=std::wstring_view::npos ?
+                  GpuTrace::baseline : GpuTrace::off));
+        }
+    }
+    for (auto other:{L"--retry-readback",L"--retry-readback-delayed",
+                     L"--retry-readback-delayed-4ms",L"--retry-readback-pair-4ms"}) {
+        CHECK(parse(std::wstring(flag)+L" --profile "+other).invalid);
+        CHECK(parse(std::wstring(other)+L" --profile "+flag).invalid);
+    }
+    for (auto bad:{L"--retry-readback-pair-4ms --profile --probe-wgc",
+                   L"--profile --probe-none --retry-readback-pair-4ms",
+                   L"--profile --retry-readback-pair-4ms --wgc-trace --gpu-trace baseline --frame-trace",
+                   L"--profile --gpu-trace fence --retry-readback-pair-4ms --frame-trace",
+                   L"--profile --retry-readback-pair-4ms --gpu-trace fence",
+                   L"--retry-readback-pair-4ms --frame-trace",L"--retry-readback-pair-4ms "})
+        CHECK(parse(bad).invalid);
 }
 
 // AC-099/100. Keep all launch profiles distinct, including unprofiled use.
@@ -714,6 +755,122 @@ void sent_ticks() {
     full.add(8);
     CHECK(full.used()==8 && full.omitted()==1 && full.ticks[7]==7);
 }
+// Only a normal timer wake and a busy retry of one prior job can reach Map.
+// Vary the remaining time at the second check independently of the first.
+void paired_policy() {
+    using namespace fr::readback;
+    static_assert(mode_code(true,true,true,true)==4);
+    static_assert(mode_code(false,true,true,true)==0);
+    constexpr uint64_t due=50'000'000;
+    for (bool submitted:{false,true}) for (unsigned prior:{0u,1u,2u,3u})
+    for (auto state:{DelayState::none,DelayState::no_submission,DelayState::elapsed,
+                     DelayState::no_slack,DelayState::waited,DelayState::timed_out,
+                     DelayState::failed,DelayState::stopped})
+    for (auto first:{Outcome::unavailable,Outcome::fresh,Outcome::no_prior,Outcome::deadline,
+                     Outcome::success,Outcome::busy,Outcome::error})
+    for (bool ready:{false,true}) for (bool stop:{false,true})
+    for (uint64_t left:{uint64_t{0},guard_ns-1,guard_ns,guard_ns+1}) {
+        Pass pass;
+        pass.finish(false,prior+unsigned(submitted),submitted,100);
+        Delay pause{};
+        pause.state=state;
+        pause.requested=long_delay_ns; // Even a timeout has a requested wait.
+        unsigned calls=0;
+        auto r=second_look(pass,pause,first,ready,due,[&]{return due-left;},
+                           [&]{return stop;},[&]{++calls; return Outcome::success;});
+        const bool allowed=submitted && prior==1 && state==DelayState::waited &&
+            first==Outcome::busy && ready && !stop && left>=guard_ns;
+        CHECK(calls==unsigned(allowed) && r.attempted()==allowed);
+        CHECK(r.merged(first)==(allowed ? Outcome::success : first));
+        if (allowed) CHECK(r.checked==due-left && r.begin==r.checked && r.end==r.begin);
+        if (prior && !allowed) CHECK(r.skip!=SecondSkip::none);
+    }
+
+    // A wrapped ring holds the older slot at index 3, then the new one at 0.
+    for (auto result:{Outcome::success,Outcome::busy,Outcome::error}) {
+        Pass active;
+        active.finish(false,2,true);
+        const auto before=active;
+        const auto count=active.take();
+        CHECK(count==1 && !active.repeatable());
+        active.retry_busy(count);
+        CHECK(active.repeatable() && !active.take());
+        std::size_t oldest=3, pending=2;
+        Delay pause{};
+        pause.state=DelayState::waited;
+        int maps=0;
+        const auto action=[&] {
+            CHECK(active.take_repeat());
+            const bool ok=collect_newest(oldest,pending,1,4,[&](std::size_t slot,std::size_t older) {
+                CHECK(slot==3 && older==0);
+                ++maps;
+                return result==Outcome::success;
+            });
+            CHECK(ok==(result==Outcome::success));
+            return result;
+        };
+        auto r=second_look(before,pause,Outcome::busy,active.repeatable(),due,
+                           []{return uint64_t{100};},[]{return false;},action);
+        fr::perf::RetryStats stats;
+        stats.observe(true,true,true,true);
+        stats.note(r.merged(Outcome::busy));
+        stats.decide(before,pause,r.merged(Outcome::busy),due,90);
+        CHECK(stats.mode==4 && stats.prior_busy==1 && stats.eligible==1);
+        CHECK(stats.success==unsigned(result==Outcome::success) && stats.success==stats.eligible_success);
+        CHECK(stats.busy==unsigned(result==Outcome::busy) && stats.busy==stats.eligible_busy);
+        CHECK(stats.errors==unsigned(result==Outcome::error) && stats.errors==stats.eligible_errors);
+        CHECK(maps==1 && !active.take_repeat() && r.merged(Outcome::busy)==result);
+        CHECK(pending==(result==Outcome::success ? 1u : 2u));
+        CHECK(oldest==(result==Outcome::success ? 0u : 3u));
+        active.begin();
+        CHECK(!active.repeatable());
+    }
+}
+
+// Exercise the real Video error and source checks with the fake driver.
+void paired_capture() {
+    using namespace fr::readback;
+    using namespace automatic;
+    const Target original{101,1}, other{102,2};
+    for (auto result:{Outcome::success,Outcome::busy,Outcome::error}) {
+        Video<Fake> video(std::make_unique<Fake>(),false);
+        video.opened=original;
+        video.image={5};
+        auto& f=*video.driver;
+        f.pending=2;
+        f.slots={6,7,0,0};
+        f.pass.finish(false,2,true);
+        const auto before=f.pass;
+        Fake::done.clear();
+        Fake::mapped.clear();
+        Fake::error_id=0;
+        constexpr uint64_t due=20'000'000;
+        auto clock=[] {return uint64_t{8'000'000};};
+        const auto first=video.retry_readback(due,0,clock);
+        CHECK(first==Outcome::busy);
+        if (result==Outcome::success) Fake::done={6};
+        if (result==Outcome::error) Fake::error_id=6;
+        Delay pause{};
+        pause.state=DelayState::waited;
+        auto second=[&] {
+            return video.second_readback(before,pause,first,due,0,clock,[]{return false;});
+        };
+        CHECK(second().outcome==result);
+        CHECK(!second().attempted());
+        CHECK(Fake::mapped==std::vector<int>({6,6}));
+        if (result==Outcome::error) {
+            CHECK(!video.driver && video.image.empty() && !video.failure.empty());
+        } else {
+            CHECK(video.image.front()==(result==Outcome::success ? 6 : 5));
+            CHECK(f.pending==(result==Outcome::success ? 1u : 2u));
+            CHECK(f.slots[1]==7);
+            Selector live;
+            auto changed=[&] {return live.update(Scene::Fullscreen,other,true,0);};
+            CHECK(!video.matches(live,changed) && !video.driver && video.image.empty());
+        }
+    }
+    Fake::error_id=0;
+}
 } // namespace
 
 int main() {
@@ -721,6 +878,8 @@ int main() {
     delayed_options();
     policy();
     four_ms_options();
+    paired_options();
+    paired_policy();
     delays<false>();
     delays<true>();
     capture();
@@ -729,5 +888,6 @@ int main() {
     delayed_capture<false>();
     delayed_capture<true>();
     delay_recording();
+    paired_capture();
     std::cout << "Readback retry checks passed\n";
 }

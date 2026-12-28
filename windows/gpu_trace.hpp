@@ -41,7 +41,8 @@ struct GpuEvent {
     Cell candidate=absent, source_tick=absent, previous_job=absent, pending=absent;
     Cell source_copy=absent, readback_copy=absent, signal=absent, flush=absent;
     Cell fence_value=absent, fence_state=absent, gpu_sample=absent;
-    // map. pass is 1 for the normal pass and 2 for the retry.
+    // map. pass is 1 for the normal pass, 2 for the retry and 3 for the second
+    // look at the same slot in retry mode 4.
     Cell pass=absent, attempt=absent;
     // fence. Number of jobs that one wake of the observer found completed.
     Cell batch=absent;
@@ -333,7 +334,8 @@ private:
     Cell stream_=absent, generation_=absent, arm_=absent, fence_=absent;
     Cell copied_at=absent, copied_tick=absent;
     SampleState sample_=SampleState::no_copy;
-    bool copied_now=false, retrying=false;
+    bool copied_now=false;
+    unsigned pass_=1;
     std::array<JobRef,ring> slots{};
     uint64_t submitted_=0, attempts=0;
 
@@ -412,7 +414,8 @@ public:
         ++submitted_;
         sink(e);
     }
-    void begin_pass(bool retry) noexcept { retrying=retry; attempts=0; }
+    void begin_pass(bool retry) noexcept { pass_=retry ? 2 : 1; attempts=0; }
+    void begin_second() noexcept { pass_=3; attempts=0; }
     void mapped(std::size_t slot,uint64_t begin,uint64_t end,MapOutcome result,Cell hr=absent) noexcept {
         if (!sink) return;
         auto e=make(GpuKind::map,slots[slot]);
@@ -421,7 +424,7 @@ public:
         e.end=cell(end);
         e.result=cell(result);
         e.hresult=hr;
-        e.pass=retrying ? 2 : 1;
+        e.pass=cell(uint64_t{pass_});
         e.attempt=cell(++attempts);
         sink(e);
     }

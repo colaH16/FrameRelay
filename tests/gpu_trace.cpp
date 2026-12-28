@@ -204,6 +204,31 @@ template<class Body> std::vector<Columns> tick(uint64_t id,Body body) {
     return take_rows();
 }
 
+void paired_maps() {
+    Fake a(fr::trial::GpuTrace::fence,cell(FenceState::ready));
+    auto prior=tick(1,[&]{ CHECK(!a.next(true)); });
+    auto current=tick(2,[&]{
+        CHECK(!a.next(true));
+        CHECK(!a.collect(1,true));
+        a.jobs.begin_second();
+        a.jobs.mapped(0,2000,2010,MapOutcome::success);
+        a.jobs.collected(0,0);
+        a.pending=1;
+        a.oldest=1;
+    });
+    auto maps=only(current,GpuKind::map);
+    CHECK(maps.size()==4);
+    CHECK(maps[0]["job"]!=prior[0]["job"]);
+    for (unsigned i=1;i<=3;++i) {
+        CHECK(maps[i]["pass"]==text(i));
+        CHECK(maps[i]["job"]==prior[0]["job"] && maps[i]["slot"]=="0");
+        CHECK(maps[i]["submit_tick"]=="1" && maps[i]["tick"]=="2");
+    }
+    CHECK(maps[2]["result"]=="2" && maps[3]["result"]=="1" && maps[3]["attempt"]=="1");
+    a.close();
+    take_rows();
+}
+
 void lifecycle() {
     events.clear();
     Fake a(fr::trial::GpuTrace::baseline);
@@ -664,6 +689,7 @@ int main() {
     options();
     format();
     lifecycle();
+    paired_maps();
     samples();
     fences();
     fence_failures();

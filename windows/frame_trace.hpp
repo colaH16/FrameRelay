@@ -15,7 +15,7 @@ namespace fr::perf {
 // Blank in the file means not applicable, -1 unavailable, 0 a measured zero.
 // The signed columns late_ns, selected_schedule_ns and selected_age_ns are
 // never "unavailable". They are blank and selected_state says why. The same
-// holds for the signed retry_slack_ns, blank without a retry decision.
+// holds for retry_slack_ns and second_slack_ns, each blank without its check.
 using Cell=int64_t;
 inline constexpr Cell absent=INT64_MIN, unavailable=INT64_MIN+1;
 constexpr Cell cell(uint64_t n) noexcept { return static_cast<Cell>(n); }
@@ -109,12 +109,25 @@ struct FrameTick {
     std::array<Cell,3> discards{absent,absent,absent};
     Cell image=absent, invalidated=absent, sent_id=absent, ordinal=absent, video_bytes=absent;
     FrameTimes times;
-    // AC-082. retry_mode is 0 off, 1 immediate, 2 delayed 1 ms, 3 delayed 4 ms. delay_state follows
-    // readback::DelayState. retry_slack is signed and never "unavailable".
+    // AC-082. retry_mode is 0 off, 1 immediate, 2 delayed 1 ms, 3 delayed 4 ms,
+    // 4 delayed 4 ms with a second look. delay_state follows readback::DelayState. retry_slack is signed and never "unavailable".
     Cell retry_mode=absent, eligible=absent, delay_state=absent, retry_due=absent;
     Cell since_miss=absent, retry_slack=absent;
     Cell wait_requested=absent, wait=absent, oversleep=absent;
+    // Build 33. Written only in retry mode 4. retry_result and retry_maps stay
+    // those of the first retry. second_skip follows readback::SecondSkip and is
+    // blank after an attempt or without older work. second_slack is signed.
+    Cell second_skip=absent, second_start=absent, second_end=absent;
+    Cell second_slack=absent, second_result=absent;
 
+    void looked_again(const readback::Second& s,uint64_t due_ns) noexcept {
+        if (s.skip!=readback::SecondSkip::none) second_skip=cell(s.skip);
+        if (s.checked) second_slack=cell(due_ns)-cell(s.checked);
+        if (!s.attempted()) return;
+        second_start=cell(s.begin);
+        second_end=cell(s.end);
+        second_result=retry_cell(s.outcome);
+    }
     // at is the time of the retry decision, or zero if there was none.
     void retried(const readback::Pass& pass,const readback::Delay& d,uint64_t due_ns,uint64_t at) noexcept {
         eligible=pass.eligible();
@@ -196,6 +209,12 @@ struct FrameTick {
         put("","miss_to_retry_ns",since_miss); put("","retry_slack_ns",retry_slack);
         put("","retry_wait_requested_ns",wait_requested); put("","retry_wait_ns",wait);
         put("","retry_wait_oversleep_ns",oversleep);
+        // Fixed for the whole process, so the header and every row agree. All
+        // other modes keep the previous format.
+        if (!readback::paired) return;
+        put("","second_skip",second_skip);
+        put("","second_start_qpc_ns",second_start); put("","second_end_qpc_ns",second_end);
+        put("","second_slack_ns",second_slack); put("","second_result",second_result);
     }
 };
 static_assert(std::is_trivially_copyable_v<FrameTick>);
@@ -252,7 +271,9 @@ private:
     static inline std::atomic<uint64_t> generations{0};
     uint64_t generation=0, last=0, held=0, selected=0, dirty=0, image=0;
     std::array<uint64_t,ring> slots{};
-    bool early=false, retrying=false;
+    enum class Look { normal, retry, second };
+    bool early=false;
+    Look look=Look::normal;
 
     FrameTick* row() const noexcept { return generation ? frame_active : nullptr; }
     FrameDrain* drain() const noexcept {
@@ -338,16 +359,24 @@ public:
     }
 
     void begin_pass(bool retry) noexcept {
-        retrying=retry;
+        look=retry ? Look::retry : Look::normal;
         if (auto* r=row()) {
             result(*r)=cell(MapResult::no_eligible);
             maps(*r)=0;
             if (retry) r->pending_end=absent;
         }
     }
+    // Build 33. Leaves the result and count of the first retry alone.
+    void begin_second() noexcept {
+        look=Look::second;
+        if (auto* r=row()) r->pending_end=absent;
+    }
     // An attempt counts as failed until busy() or collected() follows.
     void attempt() noexcept {
-        if (auto* r=row()) { result(*r)=cell(MapResult::error); ++maps(*r); }
+        if (auto* r=row()) {
+            result(*r)=cell(MapResult::error);
+            if (look!=Look::second) ++maps(*r);
+        }
     }
     void busy() noexcept { if (auto* r=row()) result(*r)=cell(MapResult::busy); }
     // Call before the ring advances. The older slots are dropped.
@@ -372,8 +401,11 @@ public:
         if (auto* r=row()) r->pending_end=cell(uint64_t{pending});
     }
 private:
-    Cell& result(FrameTick& r) const noexcept { return retrying ? r.retry_result : r.first_result; }
-    Cell& maps(FrameTick& r) const noexcept { return retrying ? r.retry_maps : r.first_maps; }
+    Cell& result(FrameTick& r) const noexcept {
+        return look==Look::second ? r.second_result : look==Look::retry ? r.retry_result : r.first_result;
+    }
+    // Only for the normal pass and the first retry.
+    Cell& maps(FrameTick& r) const noexcept { return look==Look::normal ? r.first_maps : r.retry_maps; }
 };
 
 enum class FrameEnd { stop, cap, failure };

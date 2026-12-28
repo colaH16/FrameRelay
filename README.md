@@ -389,7 +389,7 @@ It rejects `--wgc-trace` and probes. See
 [GPU completion tracing](#trace-gpu-completion-for-wgc-experimental-windows-build-28)
 for an example. The receiver needs no update.
 
-In live 60 FPS WGC capture, either delayed mode can wait once when the first
+In live 60 FPS WGC capture, each delayed mode can wait once when the first
 readback found no ready image, there is a previous image to send, and both an
 older job and a new submission are pending. Audio service counts toward that interval. The retry still checks only
 older jobs. With only older work, it uses the immediate policy. With no older
@@ -409,7 +409,7 @@ conclusions from a successful retry.
 Build 27 appends the following diagnostics. Existing columns keep their positions.
 
 - CSV `readback_retry_mode` and frame trace `retry_mode` use 0 for off,
-  1 for immediate, 2 for 1 ms and 3 for 4 ms. Blank means the decision was not reached.
+  1 for immediate, 2 for 1 ms, 3 for 4 ms and 4 for paired 4 ms. Blank means the decision was not reached.
 - `readback_eligible` counts ticks that meet the same work criteria in each
   active mode, before checking the time budget. Compare `readback_eligible_sent`
   with `readback_eligible_success` to distinguish local writes from readbacks.
@@ -449,7 +449,7 @@ other two files continue.
   partial line above the footer. No footer means the trace is incomplete.
 - Blank means the field does not apply or the stage did not finish. Check `stage` and
   `outcome` for an interrupted stage. A measured zero is 0. -1 means unavailable, except in the signed
-  columns `late_ns`, `selected_schedule_ns`, `selected_age_ns` and `retry_slack_ns`. An id of 0 means none.
+  columns `late_ns`, `selected_schedule_ns`, `selected_age_ns`, `retry_slack_ns` and `second_slack_ns`. An id of 0 means none.
 - `outcome` is 1 fresh, 2 repeat, 3 synthetic, 4 waiting, 5 blocked, 6 reconfigure,
   7 display reset, 8 aborted, 9 partial video write, 10 video write failed before any
   byte, 11 capture failed. `stage` is the last step entered: 1 wait, 2 checks, 3 capture,
@@ -513,7 +513,7 @@ and `sent_id` in `.frames.tsv` to check selection, repetition and transmission.
 | --- | --- | --- |
 | 1 | Open | Check arm and fence availability for this generation. |
 | 2 | Submit | `begin_qpc_ns` is entry to submission, `flush_qpc_ns` and `end_qpc_ns` bracket Flush. `source_copy_qpc_ns` may be on an earlier tick. |
-| 3 | Map | Pass 1 is the initial read, 2 the retry. Results 1–3 mean success, busy or error. |
+| 3 | Map | Pass 1 is the initial read, 2 the retry and 3 the optional paired read (build 33). Results 1–3 mean success, busy or error. |
 | 4 | Discard | Result 1 means a newer result won, 2 means capture closed. |
 | 5 | Fence | Result 1 means observed, 2 device removed, 3 unknown on shutdown. `fence_batch` counts jobs seen together. |
 | 6 | GPU sample | Use only result 1 and a valid `gpu_hz`. Other results mean disjoint, invalid, failed, unavailable or outstanding, in that order. |
@@ -568,6 +568,50 @@ An observation at either boundary or inside the call is ambiguous. A later
 or missing observation cannot establish whether the work finished before
 Map. Check the frame and packet traces for actual delivery and repeats on
 the next tick.
+
+### Try a paired readback (experimental, Windows build 33)
+
+Compare these in separate launches with the same capture settings and warm-up.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-pair-4ms --gpu-trace fence --frame-trace
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-delayed-4ms --gpu-trace fence --frame-trace
+```
+
+Use `--retry-readback-pair-4ms` alone to run without diagnostics. It includes
+the 4 ms delay policy, is off by default and lasts one launch. Choose only
+one retry switch. Probes and the WGC notification trace are incompatible.
+
+On a live 60 FPS WGC tick with an image to repeat, the sender must have
+submitted a new job behind exactly one older job. If the 4 ms timer wakes
+normally and the retry of the older job is still busy, the sender checks
+for cancellation and at least 10 ms left before the next tick. Only then
+can it try one more nonblocking Map on the same slot. There is no further
+wait, poll loop, submission or flush. Success uses the normal frame copy
+and preserves the new job. Busy keeps the previous image. Capture errors
+and target changes retain the existing protections. The remaining time
+check cannot guarantee that the copy and send will finish on schedule.
+
+For mode 4, compare GPU Map passes 2 and 3 for the same tick, generation,
+job, submission and slot. Measure the gap using QPC. The frame trace keeps
+`retry_maps` and `retry_result` for pass 2 even when pass 3 recovers the frame.
+Check the collected and sent IDs, packet ordinal, next tick and total distinct
+images sent. A successful read may only move a repeat to the following tick.
+Check skipped ticks, game frame times and audio gaps as well.
+
+Only launches with the paired switch append these frame trace columns.
+The CSV counts the final retry outcome once per tick and counts each Map
+in the Map totals.
+
+- `second_skip` is blank for an attempt or no older work. Codes are
+  1 multiple older jobs, 2 no normal timer wake or no new submission,
+  3 retry did not return busy, 4 candidate unavailable, 5 stopping,
+  6 insufficient time.
+- `second_start_qpc_ns` and `second_end_qpc_ns` bracket the extra read
+  including the copy. Use the GPU trace for the Map duration alone.
+  `second_slack_ns` is signed time left at the extra check.
+- `second_result` uses the frame codes 2 busy, 4 success and 5 error.
+  A skipped call has no result.
 
 ### Trace WGC notifications (experimental, Windows build 29)
 

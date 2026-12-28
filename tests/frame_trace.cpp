@@ -158,6 +158,43 @@ void retry_cells() {
     CHECK(c["retry_eligible"]=="0" && c["retry_due_ns"].empty() && c["miss_to_retry_ns"].empty());
 }
 
+void paired_cells() {
+    using namespace fr::readback;
+    const auto legacy=frame_header();
+    CHECK(!paired && legacy.find("second_")==std::string::npos);
+    paired=true;
+    CHECK(frame_header().starts_with(legacy.substr(0,legacy.size()-1)+"\tsecond_skip\t"));
+    FrameSource src;
+    src.begin();
+    auto c=tick(1,[&](FrameTick& f) {
+        src.enter();
+        src.before(1);
+        src.begin_drain(false); src.dequeued(); src.end_drain(false);
+        src.take(); src.copied(); src.submitted(0);
+        src.begin_pass(true); src.attempt(); src.busy(); src.end_retry(2);
+        src.begin_second(); src.attempt(); src.collected(0,0); src.end_retry(1);
+        Second s{};
+        s.outcome=Outcome::success;
+        s.checked=s.begin=200;
+        s.end=220;
+        f.looked_again(s,guard_ns+200);
+    });
+    CHECK(c["retry_result"]=="2" && c["retry_maps"]=="1");
+    CHECK(c["pending_end"]=="1" && c["collected_id"]=="1" && c["second_result"]=="4");
+    CHECK(c["second_start_qpc_ns"]=="200" && c["second_end_qpc_ns"]=="220");
+    CHECK(c["second_slack_ns"]=="10000000" && c["second_skip"].empty());
+    c=tick(2,[](FrameTick& f) {
+        Second s{};
+        s.skip=SecondSkip::no_slack;
+        s.checked=222;
+        f.looked_again(s,220);
+    });
+    CHECK(c["second_slack_ns"]=="-2" && c["second_skip"]=="6");
+    CHECK(c["second_result"].empty() && c["second_start_qpc_ns"].empty());
+    paired=false;
+    CHECK(frame_header()==legacy);
+}
+
 void outcomes() {
     auto fail=[](FrameStage stage,Cell bytes=absent) {
         return tick(1,[=](FrameTick& row) {
@@ -501,6 +538,7 @@ int main() {
     format();
     retry_cells();
     outcomes();
+    paired_cells();
     provenance();
     stamps();
     queue();

@@ -534,10 +534,11 @@ bool capture_loop(Session& session) {
             const bool retrying=fr::readback::active(fr::readback::requested,fps);
             const bool delayed=retrying && fr::readback::delayed;
             const bool longer=delayed && fr::readback::four_ms;
-            if (recorder) sample.retry.observe(retrying,delayed,longer);
+            const bool pair=longer && fr::readback::paired;
+            if (recorder) sample.retry.observe(retrying,delayed,longer,pair);
             if (trace) {
                 trace->row.retry_active=retrying;
-                trace->row.retry_mode=fr::readback::mode_code(retrying,delayed,longer);
+                trace->row.retry_mode=fr::readback::mode_code(retrying,delayed,longer,pair);
             }
             if (retrying) {
                 enter(FrameStage::retry);
@@ -560,6 +561,15 @@ bool capture_loop(Session& session) {
                 auto outcome=fr::readback::Outcome::unavailable;
                 if (pause.state!=fr::readback::DelayState::stopped)
                     outcome=video.retry_readback(retryDue,t,[&]{ return retryAt=now(); });
+                const auto firstOutcome=outcome;
+                fr::readback::Second second{};
+                if (pair) {
+                    // Build 33. At once, without another wait. Everything below
+                    // sees one retry with its final outcome.
+                    second=video.second_readback(pass,pause,firstOutcome,retryDue,t,
+                        []{ return now(); },[&]{ return stop.stop_requested(); });
+                    outcome=second.merged(firstOutcome);
+                }
                 if (recorder) {
                     sample.retry.note(outcome);
                     sample.retry.decide(pass,pause,outcome,retryDue,retryAt);
@@ -569,8 +579,9 @@ bool capture_loop(Session& session) {
                     }
                 }
                 if (trace) {
-                    trace->row.retry_result=perf::retry_cell(outcome);
+                    trace->row.retry_result=perf::retry_cell(firstOutcome);
                     trace->row.retried(pass,pause,retryDue,retryAt);
+                    if (pair) trace->row.looked_again(second,retryDue);
                 }
                 // AC-081. The stop may have arrived during the wait. Send nothing.
                 if (delayed && stop.stop_requested()) {

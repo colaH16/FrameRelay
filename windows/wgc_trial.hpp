@@ -23,7 +23,8 @@ struct Options {
     uint32_t sendBufferMib{}; // Zero leaves Windows send buffering automatic.
     bool retryReadback{};
     bool retryReadbackDelayed{};
-    bool retryReadbackDelayed4ms{}; // At most one retry option.
+    bool retryReadbackDelayed4ms{};
+    bool retryReadbackPair4ms{}; // At most one retry option.
     bool frameTrace{};
     GpuTrace gpuTrace{}; // Only together with frameTrace.
     bool wgcTrace{}; // Only immediately before the baseline GPU trace.
@@ -54,8 +55,8 @@ constexpr Options parse(std::wstring_view args) noexcept {
         if (observe) rest.remove_suffix(wgc.size());
         auto options=parse(rest);
         if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
-        // Build 32 allows either GPU trace with the 4 ms retry, but not the WGC trace.
-        if (options.retryReadbackDelayed4ms && observe) return {false,true};
+        // Build 32 allows either GPU trace with a 4 ms retry, but not the WGC trace.
+        if ((options.retryReadbackDelayed4ms || options.retryReadbackPair4ms) && observe) return {false,true};
         options.frameTrace=true;
         options.gpuTrace=gpu;
         options.wgcTrace=observe;
@@ -64,13 +65,13 @@ constexpr Options parse(std::wstring_view args) noexcept {
     // AC-073/080. Valid alone, or once at either end of a live profile command.
     // The send buffer split below also allows it directly before that option.
     constexpr std::wstring_view retry=L"--retry-readback", late=L"--retry-readback-delayed";
-    constexpr std::wstring_view late4=L"--retry-readback-delayed-4ms";
+    constexpr std::wstring_view late4=L"--retry-readback-delayed-4ms", pair4=L"--retry-readback-pair-4ms";
     // Reject duplicates before recursing, so input length never sets the depth.
     // All retry names start the same way, so this also rejects using them together.
     if (const auto at=args.find(retry);
         at!=args.npos && args.find(retry,at+retry.size())!=args.npos)
         return {false,true};
-    for (const auto name:{retry,late,late4}) {
+    for (const auto name:{retry,late,late4,pair4}) {
         const auto size=name.size();
         const bool longer=args.size()>size;
         const bool first=longer && args.starts_with(name) && args[size]==L' ';
@@ -84,6 +85,7 @@ constexpr Options parse(std::wstring_view args) noexcept {
         options.retryReadback=name==retry;
         options.retryReadbackDelayed=name==late;
         options.retryReadbackDelayed4ms=name==late4;
+        options.retryReadbackPair4ms=name==pair4;
         return options;
     }
     // The send buffer option is last and can follow any one profile trial.

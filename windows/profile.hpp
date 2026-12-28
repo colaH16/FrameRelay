@@ -45,9 +45,11 @@ struct RetryStats {
     uint64_t delay_count(readback::DelayState state) const noexcept {
         return delays[static_cast<std::size_t>(state)];
     }
-    void observe(bool on,bool late=false,bool longer=false) noexcept {
-        seen=true; enabled=on; mode=readback::mode_code(on,late,longer);
+    void observe(bool on,bool late=false,bool longer=false,bool pair=false) noexcept {
+        seen=true; enabled=on; mode=readback::mode_code(on,late,longer,pair);
     }
+    // In mode 4, note() and decide() get the final outcome of the tick, once.
+    // time then covers both looks, slack and since_miss belong to the first.
     // at is the time of the retry decision, or zero if there was none.
     void decide(const readback::Pass& pass,const readback::Delay& d,readback::Outcome outcome,
                 uint64_t due,uint64_t at) noexcept {

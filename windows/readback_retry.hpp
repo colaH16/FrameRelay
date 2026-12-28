@@ -10,10 +10,14 @@ inline bool requested=false;
 // AC-080. Only with requested. Moves the one retry pass later in the tick.
 inline bool delayed=false;
 inline bool four_ms=false;
-constexpr unsigned mode_code(bool on,bool late,bool longer=false) noexcept {
+// Build 33. Only with four_ms. Allows one more look at the same older slot.
+// Also selects the second_* columns of the frame trace.
+inline bool paired=false;
+constexpr unsigned mode_code(bool on,bool late,bool longer=false,bool pair=false) noexcept {
     if (!on) return 0;
     if (!late) return 1;
-    return longer ? 3 : 2;
+    if (!longer) return 2;
+    return pair ? 4 : 3;
 }
 
 // AC-073. Slack required before the next scheduled tick, inclusive. Leaves
@@ -49,6 +53,7 @@ bool collect_newest(std::size_t& oldest,std::size_t& pending,std::size_t count,
 class Pass {
     bool missed_=false;
     bool submitted_=false;
+    bool repeatable_=false;
     std::size_t prior_=0;
     uint64_t missed_at_=0;
 public:
@@ -57,6 +62,7 @@ public:
     void finish(bool fresh,std::size_t pending,bool submitted,uint64_t at=0) noexcept {
         missed_=!fresh;
         submitted_=submitted;
+        repeatable_=false;
         prior_=fresh ? 0 : pending-(submitted ? 1u : 0u);
         missed_at_=fresh ? 0 : at;
     }
@@ -66,6 +72,12 @@ public:
     // AC-080. Older work is pending and this tick queued more behind it.
     bool eligible() const noexcept { return missed_ && prior_ && submitted_; }
     std::size_t take() noexcept { return std::exchange(prior_,std::size_t{0}); }
+    // Build 33. Call after a retry found all count older slots still busy. The
+    // ring cannot move before the next begin(), so a single older slot is still
+    // the oldest one, directly in front of this tick's submission.
+    void retry_busy(std::size_t count) noexcept { repeatable_=missed_ && submitted_ && count==1; }
+    bool repeatable() const noexcept { return repeatable_; }
+    bool take_repeat() noexcept { return std::exchange(repeatable_,false); }
 };
 
 // AC-080/081. The retry aims at this time after the first miss. A wait also
@@ -118,5 +130,46 @@ Delay delay(const Pass& pass,uint64_t due,Clock read_clock,Stopped stopped,Wait 
     d.end=read_clock();
     if (stopped()) d.state=DelayState::stopped;
     return d;
+}
+
+// Build 33. Why the second look did not happen. Values are written to the frame
+// trace. none means it was attempted, or that no older work was pending.
+enum class SecondSkip {
+    none, not_single, not_waited, first_not_busy, unavailable, stopped, no_slack
+};
+struct Second {
+    SecondSkip skip{};
+    Outcome outcome=Outcome::unavailable; // success, busy or error if attempted.
+    uint64_t checked{};     // Time of the slack check, zero if not reached.
+    uint64_t begin{}, end{}; // The whole call, with the copy on success.
+    bool attempted() const noexcept { return fr::readback::attempted(outcome); }
+    // The one result of this tick for all aggregates.
+    Outcome merged(Outcome first) const noexcept { return attempted() ? outcome : first; }
+};
+
+// pass is the state before the retry, first the result of that retry. ready says
+// that the capture still offers the same slot and has an image to repeat.
+// Calls read() at most once, directly after the stop and slack checks. It must
+// not wait and returns success, busy or error.
+template<class Clock,class Stopped,class Read>
+Second second_look(const Pass& pass,const Delay& pause,Outcome first,bool ready,uint64_t due,
+                   Clock read_clock,Stopped stopped,Read read) {
+    Second s;
+    if (!pass.missed() || !pass.prior()) return s;
+    if (pause.state==DelayState::stopped) { s.skip=SecondSkip::stopped; return s; }
+    if (pass.prior()!=1) { s.skip=SecondSkip::not_single; return s; }
+    if (!pass.eligible() || pause.state!=DelayState::waited) {
+        s.skip=SecondSkip::not_waited;
+        return s;
+    }
+    if (first!=Outcome::busy) { s.skip=SecondSkip::first_not_busy; return s; }
+    if (!ready) { s.skip=SecondSkip::unavailable; return s; }
+    if (stopped()) { s.skip=SecondSkip::stopped; return s; }
+    s.checked=read_clock();
+    if (!has_slack(s.checked,due)) { s.skip=SecondSkip::no_slack; return s; }
+    s.begin=s.checked;
+    s.outcome=read();
+    s.end=read_clock();
+    return s;
 }
 } // namespace fr::readback

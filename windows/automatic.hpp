@@ -71,8 +71,26 @@ struct Video {
         if (!pass.missed()) return Outcome::fresh;
         if (!pass.prior()) return Outcome::no_prior;
         if (!fr::readback::has_slack(read_clock(),due)) return Outcome::deadline;
+        return read_again(ns,[&] { return driver->retry_readback(image); });
+    }
+
+    // Build 33. Paired mode only, directly after retry_readback(). pass is the
+    // driver's state before that retry. The same rules apply to an error.
+    template<class Clock,class Stopped>
+    fr::readback::Second second_readback(const fr::readback::Pass& pass,const fr::readback::Delay& pause,
+                                         fr::readback::Outcome first,uint64_t due,uint64_t ns,
+                                         Clock read_clock,Stopped stopped) {
+        const bool ready=opened && driver && !image.empty() && driver->readback_pass().repeatable();
+        return fr::readback::second_look(pass,pause,first,ready,due,read_clock,stopped,[&] {
+            return read_again(ns,[&] { return driver->repeat_readback(image); });
+        });
+    }
+
+    template<class Read>
+    fr::readback::Outcome read_again(uint64_t ns,Read read) {
+        using fr::readback::Outcome;
         try {
-            return driver->retry_readback(image) ? Outcome::success : Outcome::busy;
+            return read() ? Outcome::success : Outcome::busy;
         } catch (const std::exception& error) {
             block("frame",error,opened,ns);
             return Outcome::error;

@@ -61,6 +61,9 @@ public:
     // without waiting. Works once per next(). Same result and errors as next().
     const fr::readback::Pass& readback_pass() const noexcept;
     bool retry_readback(std::vector<uint8_t>& out);
+    // Build 33. Only while readback_pass().repeatable(), so at most once after a
+    // retry that found its single older slot busy. Checks that slot once more.
+    bool repeat_readback(std::vector<uint8_t>& out);
 
     // Cheap-ish periodic check that the source still matches this instance:
     // primary display identity, size, rotation and color space for the desktop;
