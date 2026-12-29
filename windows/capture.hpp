@@ -27,7 +27,7 @@ public:
     // minimize and source switches, and initializing the WinRT apartment
     // (MTA) on the calling thread beforehand. Size is the fullscreen client area. The
     // capture item can include extra borders. HDR follows the monitor.
-    // Cursor and border settings are left at system defaults.
+    // The border uses the system default. The cursor defaults off for apps.
     explicit Capture(void* window);
 
     ~Capture();
@@ -39,6 +39,11 @@ public:
 
     // True for BT.2020 PQ output, false for BT.709. Fixed at construction.
     bool hdr() const;
+
+    // AC-130. Configure before the first next(). Each change starts a fresh
+    // driver to keep old pooled and queued frames out of a new selection.
+    void set_cursor(bool enabled) noexcept;
+    uint32_t cursor_status() const noexcept;
 
     // Selects dense 10-bit 4:2:0 output instead of v210. Call before the first
     // next(). Frames are row-major 16x2 tiles, ((width + 15) / 16) per row, with
@@ -89,5 +94,5 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Compiles all four conversion shaders (HDR/SDR, v210/4:2:0) without a GPU; throws std::runtime_error on failure.
+// Compiles plain and pointer conversion shaders (HDR/SDR, v210/4:2:0) without a GPU; throws std::runtime_error on failure.
 void check_shader();

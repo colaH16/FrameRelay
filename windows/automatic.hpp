@@ -41,6 +41,14 @@ struct Video {
         started=0;
     }
 
+    // A setting change for the inactive source is deferred to its next open.
+    // Drop both CPU and GPU images before any more work on the active source.
+    bool discard_cursor_change(bool desktop_changed,bool app_changed) {
+        if (!driver || !(opened ? app_changed : desktop_changed)) return false;
+        discard();
+        return true;
+    }
+
     // Drops every captured pixel and holds this app target for the retry pause.
     void block(const char* stage,const std::exception& error,Target wanted,uint64_t ns) {
         discard();
@@ -108,6 +116,13 @@ struct Video {
 
     template<class Select>
     Result poll(Selector& selector,Select& select,uint64_t ns,bool check_mode) {
+        return poll(selector,select,ns,check_mode,[](Driver&,bool) {});
+    }
+
+    // Configure each newly selected driver before its first frame, including
+    // the initial display, app/display transitions and retries after a block.
+    template<class Select, class Setup>
+    Result poll(Selector& selector,Select& select,uint64_t ns,bool check_mode,Setup setup) {
         if (!select()) {
             discard();
             if (selector.target && !selector.leave_at) {
@@ -145,6 +160,7 @@ struct Video {
                 }
                 if (driver->width()!=width || driver->height()!=height)
                     throw CaptureError("Item size",driver->width(),driver->height(),width,height);
+                setup(*driver,bool(wanted));
                 driver->set_packed420(packed);
                 started=ns;
                 if (!matches(selector,select)) {

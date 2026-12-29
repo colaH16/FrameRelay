@@ -46,13 +46,16 @@ struct Remote {
             if (r.result==Saved) {
                 if (r.mbps!=pending.mbps || r.fps!=pending.fps) return false;
                 if (v6 && r.capture!=pending.capture) return false;
+                if (protocol>=7 && r.cursors!=pending.cursors) return false;
                 const bool changed = r.mbps!=current.mbps || r.fps!=current.fps;
                 const bool capture_changed = v6 && r.capture!=current.capture;
+                const bool cursors_changed = protocol>=7 && r.cursors!=current.cursors;
                 restart = changed && (!selection_only || r.width!=current.width || r.height!=current.height ||
                     restart_capture(r.width,r.height,current.fps,current.mbps,r.fps,r.mbps));
-                result = !changed && !capture_changed ? "Saved on Windows. Settings unchanged." :
+                result = !changed && !capture_changed && !cursors_changed ? "Saved on Windows. Settings unchanged." :
                          restart ? "Saved on Windows. Check live reception above." :
                          capture_changed ? "Saved on Windows. Capture mode is switching. Check live reception above." :
+                         cursors_changed ? "Saved on Windows. Check the system cursor status above." :
                                    "Saved on Windows. Capture continues without restarting.";
             } else if (r.result==Rejected) {
                 result = "Rejected by Windows. Review current settings and try again.";
@@ -61,11 +64,9 @@ struct Remote {
             }
             pending = {};
         } else if (current.revision && (current.revision!=r.revision ||
-                   current.mbps!=r.mbps || current.fps!=r.fps)) {
-            return false;
-        } else if (v6 && current.revision &&
-                   r.capture!=current.capture) {
-            // Async device and status reports share id 0 and cannot change the saved option.
+                   current.mbps!=r.mbps || current.fps!=r.fps ||
+                   current.capture!=r.capture || current.cursors!=r.cursors)) {
+            // Async device, capture and cursor status reports cannot change saved settings.
             return false;
         }
         if (!current.revision && result.starts_with("Save unconfirmed"))

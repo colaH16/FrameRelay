@@ -33,6 +33,8 @@
 #include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 
+#include "desktop_cursor.hpp"
+#include "pack_shader.hpp"
 #include "frame_trace.hpp"
 #include "wgc_trace.hpp"
 #include "gpu_fence.hpp"
@@ -92,148 +94,6 @@ fr::trial::Status configure_interval(const Session& s, int64_t wanted, fr::trial
     return Status::unsupported;
 }
 
-constexpr char kShader[] = R"hlsl(
-Texture2D<float4> Source : register(t0);
-RWByteAddressBuffer Output : register(u0);
-cbuffer Params : register(b0)
-{
-    uint Width;
-    uint Height;
-    uint Blocks;   // 6-pixel blocks per row
-    uint Reserved;
-};
-
-#if HDR
-static const float3 LumaWeights = float3(0.2627, 0.6780, 0.0593); // BT.2020
-static const float2 ChromaScale = float2(1.8814, 1.4746);
-
-static const float3x3 Bt709ToBt2020 =
-{
-    0.627403896, 0.329283038, 0.043313066,
-    0.069097289, 0.919540395, 0.011362316,
-    0.016391439, 0.088013308, 0.895595253
-};
-
-float3 LoadRgb(int x, int y)
-{
-    x = clamp(x, 0, (int)Width - 1);
-    // Negative scRGB is valid wide gamut; only bound it so infinities are tame.
-    float3 c = clamp(Source.Load(int3(x, y, 0)).rgb, -512.0, 512.0);
-    // scRGB 1.0 = 80 nits; PQ 1.0 = 10000 nits.
-    float3 l = saturate(mul(Bt709ToBt2020, c) * (80.0 / 10000.0));
-    float3 p = pow(l, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
-}
-#else
-static const float3 LumaWeights = float3(0.2126, 0.7152, 0.0722); // BT.709
-static const float2 ChromaScale = float2(1.8556, 1.5748);
-
-// The UNORM view yields normalized, already gamma-encoded R'G'B'.
-float3 LoadRgb(int x, int y)
-{
-    return Source.Load(int3(clamp(x, 0, (int)Width - 1), y, 0)).rgb;
-}
-#endif
-
-float Luma(float3 c)
-{
-    return dot(c, LumaWeights);
-}
-
-uint QuantY(float3 c)
-{
-    return (uint)clamp(floor(64.0 + 876.0 * Luma(c) + 0.5), 64.0, 940.0);
-}
-
-// Chroma co-sited with the even pixel, 1-2-1 filter. x = Cb, y = Cr.
-uint2 QuantC(float3 a, float3 b, float3 c)
-{
-    float3 m = 0.25 * a + 0.5 * b + 0.25 * c;
-    float y = Luma(m);
-    float2 uv = float2((m.b - y) / ChromaScale.x, (m.r - y) / ChromaScale.y);
-    return (uint2)clamp(floor(512.0 + 896.0 * uv + 0.5), 64.0, 960.0);
-}
-
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= Blocks || id.y >= Height)
-        return;
-
-    int x = (int)(id.x * 6);
-    int y = (int)id.y;
-    float3 before = LoadRgb(x - 1, y);
-    float3 p0 = LoadRgb(x, y);
-    float3 p1 = LoadRgb(x + 1, y);
-    float3 p2 = LoadRgb(x + 2, y);
-    float3 p3 = LoadRgb(x + 3, y);
-    float3 p4 = LoadRgb(x + 4, y);
-    float3 p5 = LoadRgb(x + 5, y);
-
-    uint2 c0 = QuantC(before, p0, p1);
-    uint2 c2 = QuantC(p1, p2, p3);
-    uint2 c4 = QuantC(p3, p4, p5);
-
-    uint4 words;
-    words.x = c0.x       | (QuantY(p0) << 10) | (c0.y << 20);
-    words.y = QuantY(p1) | (c2.x << 10)       | (QuantY(p2) << 20);
-    words.z = c2.y       | (QuantY(p3) << 10) | (c4.x << 20);
-    words.w = QuantY(p4) | (c4.y << 10)       | (QuantY(p5) << 20);
-    Output.Store4((id.y * Blocks + id.x) * 16, words);
-}
-
-// Packs sixteen 10-bit codes into five little-endian words, first code lowest.
-void StorePacked(uint address, uint4 s[4])
-{
-    uint4 words;
-    words.x = s[0].x | (s[0].y << 10) | (s[0].z << 20) | (s[0].w << 30);
-    words.y = (s[0].w >> 2) | (s[1].x << 8) | (s[1].y << 18) | (s[1].z << 28);
-    words.z = (s[1].z >> 4) | (s[1].w << 6) | (s[2].x << 16) | (s[2].y << 26);
-    words.w = (s[2].y >> 6) | (s[2].z << 4) | (s[2].w << 14) | (s[3].x << 24);
-    Output.Store4(address, words);
-    Output.Store(address + 16,
-        (s[3].x >> 8) | (s[3].y << 2) | (s[3].z << 12) | (s[3].w << 22));
-}
-
-// One thread per 16x2 tile; here Blocks is the number of tiles per row.
-[numthreads(8, 8, 1)]
-void main420(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= Blocks || id.y >= Height / 2)
-        return;
-
-    int x = (int)(id.x * 16);
-    int y = (int)(id.y * 2);
-    const uint4 zero = uint4(0, 0, 0, 0);
-    uint4 top[4] = { zero, zero, zero, zero };
-    uint4 bottom[4] = { zero, zero, zero, zero };
-    uint4 chroma[4] = { zero, zero, zero, zero };
-    [loop]
-    for (uint q = 0; q < 4; ++q)
-    {
-        int qx = x + (int)(q * 4);
-        float3 t0 = LoadRgb(qx, y);
-        float3 t1 = LoadRgb(qx + 1, y);
-        float3 t2 = LoadRgb(qx + 2, y);
-        float3 t3 = LoadRgb(qx + 3, y);
-        float3 b0 = LoadRgb(qx, y + 1);
-        float3 b1 = LoadRgb(qx + 1, y + 1);
-        float3 b2 = LoadRgb(qx + 2, y + 1);
-        float3 b3 = LoadRgb(qx + 3, y + 1);
-        float3 m0 = 0.25 * (t0 + t1 + b0 + b1);
-        float3 m1 = 0.25 * (t2 + t3 + b2 + b3);
-        top[q] = uint4(QuantY(t0), QuantY(t1), QuantY(t2), QuantY(t3));
-        bottom[q] = uint4(QuantY(b0), QuantY(b1), QuantY(b2), QuantY(b3));
-        chroma[q] = uint4(QuantC(m0, m0, m0), QuantC(m1, m1, m1));
-    }
-
-    uint address = (id.y * Blocks + id.x) * 60;
-    StorePacked(address, top);
-    StorePacked(address + 20, bottom);
-    StorePacked(address + 40, chroma);
-}
-)hlsl";
-
 [[noreturn]] void fail(automatic::Label what, HRESULT hr)
 {
     throw automatic::CaptureError(what, static_cast<uint32_t>(hr));
@@ -279,9 +139,11 @@ private:
     wgc::Direct3D11CaptureFrame frame_;
 };
 
-ComPtr<ID3DBlob> compile_shader(bool hdr, bool packed420)
+ComPtr<ID3DBlob> compile_shader(bool hdr, bool packed420, bool pointer)
 {
-    const D3D_SHADER_MACRO macros[] = {{"HDR", hdr ? "1" : "0"}, {nullptr, nullptr}};
+    using fr::capture::kShader;
+    const D3D_SHADER_MACRO macros[] = {{"HDR", hdr ? "1" : "0"},
+                                       {"DRAW_POINTER", pointer ? "1" : "0"}, {nullptr, nullptr}};
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> errors;
     const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, "v210.hlsl", macros, nullptr,
@@ -305,10 +167,10 @@ ComPtr<ID3DBlob> compile_shader(bool hdr, bool packed420)
 }
 
 // Compiles each variant at most once per process, on first use.
-template <bool Hdr, bool Packed420>
+template <bool Hdr, bool Packed420, bool Pointer = false>
 ID3DBlob* cached_shader()
 {
-    static const ComPtr<ID3DBlob> blob = compile_shader(Hdr, Packed420);
+    static const ComPtr<ID3DBlob> blob = compile_shader(Hdr, Packed420, Pointer);
     return blob.Get();
 }
 
@@ -440,6 +302,10 @@ struct Capture::Impl {
     ComPtr<ID3D11ComputeShader> shader;
 
     ComPtr<IDXGIOutputDuplication> duplication;
+    bool cursorEnabled = true;
+    bool pointerChanged = false;
+    fr::CursorStatus cursorState = fr::CursorUnknown;
+    fr::cursor::Desktop desktopPointer;
     ComPtr<ID3D11Texture2D> source;
     ComPtr<ID3D11ShaderResourceView> sourceView;
     ComPtr<ID3D11Buffer> packed;
@@ -527,7 +393,7 @@ struct Capture::Impl {
             "D3D11 device creation failed on the primary display adapter");
     }
 
-    explicit Impl(HWND target) : window(target)
+    explicit Impl(HWND target) : cursorEnabled(false), window(target)
     {
         if (fr::trial::probe==fr::trial::Probe::off && fr::perf::tracing_ticks()) frames.begin();
         const DpiScope dpi;
@@ -817,6 +683,17 @@ struct Capture::Impl {
         else
             start_duplication();
         create_resources();
+        if (!window) {
+            if (cursorEnabled) {
+                desktopPointer.initialize(device.Get(), [this] {
+                    const bool packed420 = rows != height;
+                    if (hdr)
+                        return packed420 ? cached_shader<true,true,true>() : cached_shader<true,false,true>();
+                    return packed420 ? cached_shader<false,true,true>() : cached_shader<false,false,true>();
+                });
+            }
+            cursorState = desktopPointer.status();
+        }
         open_gpu_trace();
         ready = true;
     }
@@ -869,6 +746,11 @@ struct Capture::Impl {
             const auto state=configure_interval(session, wanted, config);
             if (wanted && state!=fr::trial::Status::applied) return state;
         }
+        cursorState = fr::cursor::configure_window(session, cursorEnabled, [] {
+            using winrt::Windows::Foundation::Metadata::ApiInformation;
+            return ApiInformation::IsPropertyPresent(
+                L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsCursorCaptureEnabled");
+        });
         winrt_call("Starting the window capture session failed", [&] { session.StartCapture(); });
         return fr::trial::Status::applied;
     }
@@ -968,6 +850,7 @@ struct Capture::Impl {
     // Copies a new desktop image, if any, so the frame can be released at once.
     bool acquire()
     {
+        pointerChanged = false;
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> resource;
         const HRESULT hr = duplication->AcquireNextFrame(0, &info, resource.GetAddressOf());
@@ -975,6 +858,11 @@ struct Capture::Impl {
             return false;
         check_gpu(hr, "AcquireNextFrame failed");
         AcquiredFrame frame(duplication.Get());
+        if (cursorEnabled) {
+            check_gpu(desktopPointer.update(info, duplication.Get(), device.Get(), context.Get(),
+                          width, height, pointerChanged), "Reading the desktop pointer failed");
+            cursorState = desktopPointer.status();
+        }
 
         // A zero present time means only the pointer changed. Accept the very
         // first image regardless, so a static desktop still produces a frame.
@@ -1257,7 +1145,8 @@ struct Capture::Impl {
         ID3D11ShaderResourceView* srv = sourceView.Get();
         ID3D11UnorderedAccessView* uav = packedView.Get();
         ID3D11Buffer* constants = params.Get();
-        context->CSSetShader(shader.Get(), nullptr, 0);
+        const auto program = window ? shader.Get() : desktopPointer.bind(context.Get(), shader.Get());
+        context->CSSetShader(program, nullptr, 0);
         context->CSSetConstantBuffers(0, 1, &constants);
         context->CSSetShaderResources(0, 1, &srv);
         context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
@@ -1265,6 +1154,7 @@ struct Capture::Impl {
         context->Dispatch((blocks + 7) / 8, (rows + 7) / 8, 1);
         if (stats) gpu.stamp(context.Get(), 3);
 
+        if (!window) desktopPointer.unbind(context.Get());
         srv = nullptr;
         uav = nullptr;
         context->CSSetShaderResources(0, 1, &srv);
@@ -1425,7 +1315,9 @@ struct Capture::Impl {
                 submitted = true;
                 dirty = false;
             }
-        } else if (pending < kRingSize && acquire_source()) {
+        } else if (pending < kRingSize && (acquire_source() || pointerChanged)) {
+            // A pointer-only update reuses the clean desktop texture. Count
+            // the submission without counting another acquired desktop image.
             // With the ring full, leave the desktop frame queued; DXGI coalesces
             // updates, so a later call still gets the latest image.
             submit();
@@ -1471,6 +1363,11 @@ fr::early::Skip Capture::submit_early(const fr::early::Gate& gate) noexcept { re
 uint32_t Capture::width() const { return impl_->width; }
 uint32_t Capture::height() const { return impl_->height; }
 bool Capture::hdr() const { return impl_->hdr; }
+void Capture::set_cursor(bool enabled) noexcept
+{
+    if (!impl_->ready) impl_->cursorEnabled = enabled;
+}
+uint32_t Capture::cursor_status() const noexcept { return impl_->cursorState; }
 void Capture::set_packed420(bool enabled) { impl_->set_packed420(enabled); }
 bool Capture::next(std::vector<uint8_t>& out) { return impl_->next(out); }
 const fr::readback::Pass& Capture::readback_pass() const noexcept { return impl_->pass; }
@@ -1484,5 +1381,6 @@ void check_shader()
         throw std::runtime_error("GPU timing validation failed");
     for (const bool hdr : {false, true})
         for (const bool packed420 : {false, true})
-            compile_shader(hdr, packed420);
+            for (const bool pointer : {false, true})
+                compile_shader(hdr, packed420, pointer);
 }

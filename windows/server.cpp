@@ -210,6 +210,8 @@ struct Session {
     automatic::Selector selector{};
     bool app_capture=true;
     fr::CaptureState source=fr::Waiting;
+    uint32_t cursors=SenderRates::default_cursors;
+    uint32_t cursor_status=fr::CursorUnknown;
 
     void report(fr::Result result,uint32_t id,fr::Report data={}) {
         check_route(local,peer);
@@ -218,9 +220,13 @@ struct Session {
         data.mbps=rates.mbps; data.fps=rates.fps;
         data.width=width; data.height=height;
         if (stop.stop_requested()) throw Disconnect{};
-        if (protocol==6) {
+        if (protocol>=6) {
             data.capture=rates.app_capture ? 2 : 1;
             data.active=source;
+        }
+        if (protocol==7) {
+            data.cursors=rates.cursors;
+            data.cursor_status=cursor_status;
         }
         const auto header=fr::control_header(protocol);
         send_all(fd,&header,sizeof(header));
@@ -229,10 +235,12 @@ struct Session {
 
     // Report the driver that actually produced the last transmitted frame.
     // No per-frame metadata, window identifiers or extra device queries.
-    void capture_state(fr::CaptureState next) {
-        if (source==next) return;
+    void capture_state(fr::CaptureState next,uint32_t applied=fr::CursorUnknown) {
+        const bool changed=source!=next;
+        if (!changed && cursor_status==applied) return;
         source=next;
-        if (protocol==6) report(fr::Snapshot,0);
+        cursor_status=applied;
+        if (protocol==7 || (protocol==6 && changed)) report(fr::Snapshot,0);
     }
 
     void refresh(uint32_t id) {
@@ -269,14 +277,24 @@ struct Session {
         check_route(local,peer);
         const bool restart=fr::restart_capture(width,height,expected.fps,expected.mbps,q.fps,q.mbps);
         const bool requested=fr::requested_capture(q,expected.app_capture);
+        const auto flags=protocol==7 ? q.cursors : expected.cursors;
         const bool saved=q.revision==expected.revision &&
             fr::choose(width,height,q.fps,q.mbps)!=fr::None &&
             same_display(width,height) && !stop.stop_requested() &&
-            save_remote_rates(stop,expected,q.mbps,q.fps,requested);
-        if (saved && (restart || requested!=app_capture)) {
-            source=fr::Waiting;
+            save_remote_rates(stop,expected,q.mbps,q.fps,requested,flags);
+        if (saved) {
+            // Saved is an acknowledgement of persistence only. Until a new
+            // frame is sent, do not claim that its cursor policy was applied.
+            const auto changed=cursors ^ flags;
+            if (restart || requested!=app_capture ||
+                (source==fr::DesktopFrames && (changed & 1u)) ||
+                (source==fr::AppFrames && (changed & 2u))) {
+                source=fr::Waiting;
+                cursor_status=fr::CursorUnknown;
+            }
             if (requested!=app_capture) selector={};
             app_capture=requested;
+            cursors=flags;
         }
         report(saved ? fr::Saved : fr::Rejected,q.id);
         return saved && restart;
@@ -313,6 +331,7 @@ bool capture_loop(Session& session) {
     const auto rates=current_rates();
     const uint32_t mbps=rates.mbps, fps=rates.fps;
     session.app_capture=rates.app_capture;
+    session.cursors=rates.cursors;
     session.capture_state(fr::Waiting);
     if (session.protocol>=5 && (session.width!=w || session.height!=h)) {
         session.width=w; session.height=h;
@@ -472,10 +491,18 @@ bool capture_loop(Session& session) {
     };
     while (!stop.stop_requested()) {
         // Build 35. Only for the wait of this iteration, whatever happens in it.
-        const auto chance=std::exchange(opportunity,{});
+        auto chance=std::exchange(opportunity,{});
         if (recorder && perf::tracing_ticks()) timesBefore=perf::FrameTimes::of(sample);
         const auto controlStart=recorder ? now() : 0;
+        const auto old_cursors=session.cursors;
         if (session.poll()) return true;
+        // Do not repeat an image or reuse a pending GPU copy carrying the old
+        // cursor setting. Only the affected driver is rebuilt. The selector,
+        // socket, audio, video clock and sequence numbers remain live.
+        const auto changed_cursors=old_cursors ^ session.cursors;
+        if (changed_cursors && video.discard_cursor_change((changed_cursors & 1u)!=0,
+                                                            (changed_cursors & 2u)!=0))
+            chance={};
         if (recorder && !perf::enabled() && !perf::tracing_packets() && !perf::tracing_ticks())
             recorder.reset();
         finish(Phase::control,controlStart,sample.control);
@@ -533,7 +560,9 @@ bool capture_loop(Session& session) {
         }
         const auto poll_start=recorder ? now() : 0;
         enter(FrameStage::capture);
-        auto result=video.poll(selector,select_source,t,check_mode);
+        auto result=video.poll(selector,select_source,t,check_mode,[&](Capture& capture,bool app) {
+            capture.set_cursor(SenderRates::cursor_enabled(session.cursors,app));
+        });
         finish(Phase::video,poll_start,sample.video_poll);
         if (trace) trace->row.mode=perf::cell(
             result==automatic::Result::Pending && !video.driver ? FrameMode::none : trace_mode());
@@ -660,12 +689,15 @@ bool capture_loop(Session& session) {
             }
             const auto statusStart=recorder ? now() : 0;
             session.capture_state(synthetic ? fr::Waiting :
-                (video.opened ? fr::AppFrames : fr::DesktopFrames));
+                (video.opened ? fr::AppFrames : fr::DesktopFrames),
+                synthetic ? fr::CursorUnknown : video.driver->cursor_status());
             notice_at=0;
             const char* label=synthetic ? (probe==fr::trial::Probe::wgc ?
                 "Synthetic WGC drain " : "Synthetic no capture ") :
                 (video.opened ? "Fullscreen app " : "Display ");
-            announce(std::string(label)+mode+" / "+sound);
+            const char* cursor_note=session.cursor_status==fr::CursorUnsupported ? " / Cursor unsupported" :
+                session.cursor_status==fr::CursorFailed ? " / Cursor setting failed" : "";
+            announce(std::string(label)+mode+" / "+sound+cursor_note);
             finish(Phase::control,statusStart,sample.control);
         } else {
             conclude(FrameOutcome::waiting);

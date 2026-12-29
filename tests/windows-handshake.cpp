@@ -177,7 +177,7 @@ void expect_invalid(fr::RequestReader& reader, SOCKET server, int protocol)
 void commands()
 {
     const fr::Request refresh{'R',1,0,0,0}, apply{'A',2,1,8000,60};
-    for (int protocol : {3,4,5,6}) {
+    for (int protocol : {3,4,5,6,7}) {
         loopback([&](SOCKET client, SOCKET server) {
             fr::RequestReader reader;
             write_all(client,"B",1);
@@ -188,11 +188,12 @@ void commands()
             }
         });
     }
-    for (int proto : {5,6}) loopback([&](SOCKET client, SOCKET server) {
+    for (int proto : {5,6,7}) loopback([&](SOCKET client, SOCKET server) {
         fr::RequestReader reader;
         const int len=static_cast<int>(fr::request_size(proto));
         auto command=apply;
-        if (proto==6) command.capture=2;
+        if (proto>=6) command.capture=2;
+        if (proto==7) command.cursors=3;
         const auto* bytes=reinterpret_cast<const char*>(&refresh);
         write_all(client,bytes,1);
         require(reader.read(server,proto,500).op==0,"partial command accepted");
@@ -200,7 +201,7 @@ void commands()
         write_all(client,reinterpret_cast<const char*>(&command),len);
         require(read_command(reader,server,proto).op=='R',"missing refresh");
         auto q=read_command(reader,server,proto);
-        require(q.op=='A' && q.id==2 && q.mbps==8000 && q.fps==60 && q.capture==command.capture,"missing apply");
+        require(q.op=='A' && q.id==2 && q.mbps==8000 && q.fps==60 && q.capture==command.capture && q.cursors==command.cursors,"missing apply");
         write_all(client,reinterpret_cast<const char*>(&command),len);
         expect_invalid(reader,server,proto); // duplicate id
     });
@@ -211,6 +212,13 @@ void commands()
             fr::RequestReader reader;
             write_all(client,reinterpret_cast<const char*>(&bad),sizeof(bad));
             expect_invalid(reader,server,6);
+        });
+    }
+    for (const auto& bad : {fr::Request{'A',1,1,8000,60,2,4}, fr::Request{'R',1,0,0,0,0,1}}) {
+        loopback([&](SOCKET client, SOCKET server) {
+            fr::RequestReader reader;
+            write_all(client,reinterpret_cast<const char*>(&bad),sizeof(bad));
+            expect_invalid(reader,server,7);
         });
     }
     const fr::Request invalid[]={{'X',1,0,0,0},{'R',1,0,1,0},{'A',1,0,8000,60},
@@ -322,7 +330,9 @@ int main()
         verify("FrameRelay/5\n", 5);
         verify("FrameRelay/6\n", 6);
         verify("FrameRelay/6\n", 0, false);
-        verify("FrameRelay/7\n", 0);
+        verify(fr::hello7, 7);
+        verify(fr::hello7, 0, false);
+        verify("FrameRelay/8\n", 0);
         verify("FrameRelay/4", 0);
         verify("FrameRelay/3\n", 0, false);
         verify("FrameRelay/4\n", 0, false);

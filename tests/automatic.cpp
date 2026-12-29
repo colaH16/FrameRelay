@@ -1,5 +1,6 @@
 #include "../windows/automatic.hpp"
 #include "../windows/client_box.hpp"
+#include "../windows/rates.hpp"
 #include <iostream>
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed at line " << __LINE__ << ": " #x "\n"; return 1; } } while(false)
 
@@ -10,6 +11,8 @@ struct Fake {
     static inline bool frame_error=false, logic_error=false;
     static inline bool geometry_changed=false;
     bool app=false, packed=false;
+    int cursor=-1, first_cursor=-1;
+    bool have_frame=false;
     Fake() { ++desktops; }
     explicit Fake(void*) : app(true) {
         ++windows;
@@ -21,6 +24,8 @@ struct Fake {
     bool source_current() const { return !fail; }
     void set_packed420(bool value) { packed=value; }
     void next(std::vector<uint8_t>& pixels) {
+        if (!have_frame) first_cursor=cursor;
+        have_frame=true;
         if (app && geometry_changed) throw automatic::CaptureError("Client offset changed");
         if (logic_error) throw std::logic_error("Private Title C:/secret/app.exe");
         if (frame_error)
@@ -112,8 +117,15 @@ int main() {
         if (!automatic_capture) return live.display_only();
         return live.update(focus?Scene::Fullscreen:Scene::Desktop,focus,false,ns);
     };
-    auto poll=[&](uint64_t t) { ns=t*ms; return video.poll(live,select,ns,true); };
+    uint32_t flags=SenderRates::default_cursors;
+    int setups=0;
+    auto setup=[&](Fake& driver,bool app) {
+        ++setups;
+        driver.cursor=SenderRates::cursor_enabled(flags,app) ? 1 : 0;
+    };
+    auto poll=[&](uint64_t t) { ns=t*ms; return video.poll(live,select,ns,true,setup); };
     CHECK(poll(1)==Result::Picture && video.image[0]==1);
+    CHECK(video.driver->first_cursor==1 && setups==1);
     focus=a; // Switch between readback and send.
     CHECK(!video.matches(live,select) && !video.driver && video.image.empty());
     Fake::fail=true;
@@ -127,7 +139,7 @@ int main() {
     CHECK(video.reason=="open");
     Fake::fail=false;
     CHECK(poll(1005)==Result::Picture && video.image[0]==2 && video.driver->packed);
-    CHECK(video.reason.empty());
+    CHECK(video.reason.empty() && video.driver->first_cursor==0);
     Fake::fail=true;
     CHECK(poll(1050)==Result::Blocked && video.image.empty());
     CHECK(video.reason=="source check");
@@ -190,5 +202,23 @@ int main() {
     CHECK(poll(10209)==Result::Blocked && video.image.empty());
     CHECK(poll(10210)==Result::Picture && video.image[0]==2 && video.reason.empty());
     CHECK(Fake::desktops==old_desktops);
+    // AC-130/135. The first frame after a retry, a policy change, or a
+    // desktop/app transition must use the selected driver's own setting.
+    CHECK(video.driver->first_cursor==0);
+    const int previous=setups;
+    flags=0;
+    CHECK(!video.discard_cursor_change(true,false));
+    CHECK(poll(10220)==Result::Picture && setups==previous && video.driver->first_cursor==0);
+    flags=2;
+    CHECK(video.discard_cursor_change(false,true) && !video.driver && video.image.empty());
+    CHECK(poll(10230)==Result::Picture && setups==previous+1 && video.driver->first_cursor==1);
+    automatic_capture=false;
+    CHECK(poll(10240)==Result::Picture && !video.opened && video.driver->first_cursor==0);
+    flags=3;
+    CHECK(video.discard_cursor_change(true,false) && video.image.empty());
+    CHECK(poll(10250)==Result::Picture && video.driver->first_cursor==1);
+    CHECK(!video.discard_cursor_change(false,true));
+    automatic_capture=true;
+    CHECK(poll(10260)==Result::Picture && video.opened==a && video.driver->first_cursor==1);
     std::cout<<"Auto capture checks passed\n";
 }

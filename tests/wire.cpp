@@ -61,7 +61,7 @@ int main() {
     report.id=1;
     report.display[511]='x';
     CHECK(!fr::valid_report(report));
-    CHECK(!fr::protocol("FrameRelay/7\n") && !fr::protocol("FrameRelay/4\r\n"));
+    CHECK(!fr::protocol("FrameRelay/8\n") && !fr::protocol("FrameRelay/4\r\n"));
     // AC-024–026. Version 5 does not carry or overwrite capture preferences.
     CHECK(fr::protocol(fr::hello6)==6);
     CHECK(!fr::valid_control(fr::control_header(6),5));
@@ -89,6 +89,26 @@ int main() {
     CHECK(fr::valid_report(report,6));
     report.active=4;
     CHECK(!fr::valid_report(report,6));
+    // AC-130. The greeting is the only way to opt into the wider records.
+    CHECK(fr::protocol(fr::hello7)==7);
+    for (int sender : {5,6,7})
+        for (int receiver : {5,6,7})
+            CHECK(fr::valid_control(fr::control_header(sender),receiver)==(sender==receiver));
+    CHECK(fr::request_size(8)==0 && fr::report_size(8)==0);
+    CHECK(fr::valid_request({'R',1,0,0,0},7));
+    CHECK(!fr::valid_request({'R',1,0,0,0,0,1},7));
+    change.capture=2;
+    report.active=fr::AppFrames;
+    for (uint32_t mask : {0u,1u,2u,3u,4u,0x80000000u,0xffffffffu}) {
+        change.cursors=report.cursors=mask;
+        CHECK(fr::valid_request(change,7)==(mask<=3));
+        CHECK(fr::valid_request(change,6)==(mask==0));
+        for (uint32_t status=0; status<=4; ++status) {
+            report.cursor_status=status;
+            CHECK(fr::valid_report(report,7)==(mask<=3 && status<=3));
+            CHECK(fr::valid_report(report,6)==(!mask && !status));
+        }
+    }
     std::string_view version,build;
     auto msg=fr::identity("0.1.1","5");
     CHECK(fr::parse_identity(msg,version,build) && version=="0.1.1" && build=="5");

@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <ktmw32.h>
 #include <shellapi.h>
 
 #include "../common/wire.hpp"
@@ -33,7 +34,8 @@ static_assert(std::string_view(fr::hello) == "FrameRelay/3\n");
 static_assert(std::string_view(fr::hello4) == "FrameRelay/4\n");
 static_assert(std::string_view(fr::hello5) == "FrameRelay/5\n");
 static_assert(std::string_view(fr::hello6) == "FrameRelay/6\n");
-constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 6/5/4/3";
+static_assert(std::string_view(fr::hello7) == "FrameRelay/7\n");
+constexpr wchar_t title[] = L"FrameRelay  " FR_VERSION "  ·  Build " FR_BUILD "  ·  Protocol 7/6/5/4/3";
 constexpr wchar_t registry[] = L"Software\\FrameRelay";
 constexpr UINT tray_event = WM_APP + 1;
 constexpr UINT update_status = WM_APP + 2;
@@ -88,6 +90,10 @@ uint32_t positive(std::wstring_view input, uint32_t limit)
     return result;
 }
 
+// Endpoints stays byte-compatible with Build 36. Never append fields that
+// would make a downgrade forget the configured addresses or saved port.
+enum class Write { endpoints, cursors, both };
+
 struct Settings {
     std::wstring local, peer;
     uint32_t mbps = 8000;
@@ -96,6 +102,7 @@ struct Settings {
     // On by default, including for records saved before the option existed.
     bool app_capture = true;
     uint16_t port = fr::port;
+    uint32_t cursors = SenderRates::default_cursors;
 
     uint16_t effective_port() const { return port_override ? port_override : port; }
 
@@ -136,20 +143,41 @@ struct Settings {
                std::to_wstring(fps) + (app_capture ? L" 1 " : L" 0 ") + std::to_wstring(port);
     }
 
-    bool save() const
+    bool save(Write fields) const
     {
         const auto joined = encode();
-        // A single value prevents a partial update from mixing two records:
-        // addresses, port, rates and capture mode are always written together.
+        // A single-value edit needs no transaction service. A combined
+        // protocol 7 edit must commit both values or neither, including if
+        // opening the transaction or either individual write fails.
+        HANDLE tx = nullptr;
         HKEY key{};
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, registry, 0, nullptr, 0, KEY_SET_VALUE,
-                            nullptr, &key, nullptr) != ERROR_SUCCESS)
+        if (fields == Write::both) {
+            tx = CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr);
+            if (tx == INVALID_HANDLE_VALUE) return false;
+            if (RegOpenKeyTransactedW(HKEY_CURRENT_USER, registry, 0, KEY_SET_VALUE,
+                                      &key, tx, nullptr) != ERROR_SUCCESS) {
+                CloseHandle(tx);
+                return false;
+            }
+        } else if (RegCreateKeyExW(HKEY_CURRENT_USER, registry, 0, nullptr, 0, KEY_SET_VALUE,
+                                   nullptr, &key, nullptr) != ERROR_SUCCESS) {
             return false;
-        const auto result = RegSetValueExW(
-            key, L"Endpoints", 0, REG_SZ, reinterpret_cast<const BYTE*>(joined.c_str()),
-            static_cast<DWORD>((joined.size() + 1) * sizeof(wchar_t)));
+        }
+        bool ok = true;
+        if (fields != Write::cursors)
+            ok = RegSetValueExW(key, L"Endpoints", 0, REG_SZ,
+                                reinterpret_cast<const BYTE*>(joined.c_str()),
+                                static_cast<DWORD>((joined.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        if (ok && fields != Write::endpoints)
+            ok = RegSetValueExW(key, L"Cursors", 0, REG_DWORD,
+                                reinterpret_cast<const BYTE*>(&cursors), sizeof(cursors)) == ERROR_SUCCESS;
         RegCloseKey(key);
-        return result == ERROR_SUCCESS;
+        if (tx) {
+            ok = ok && CommitTransaction(tx);
+            if (!ok) RollbackTransaction(tx);
+            CloseHandle(tx);
+        }
+        return ok;
     }
 
     static Settings decode(std::wstring_view text)
@@ -202,19 +230,25 @@ struct Settings {
     {
         wchar_t buffer[64]{};
         DWORD bytes = sizeof buffer;
+        Settings saved;
         if (RegGetValueW(HKEY_CURRENT_USER, registry, L"Endpoints", RRF_RT_REG_SZ,
-                         nullptr, buffer, &bytes) != ERROR_SUCCESS)
-            return {};
-        if (bytes != (std::wcslen(buffer) + 1) * sizeof(wchar_t))
-            return {};
-        // Older records migrate on read; the next save writes the new format.
-        return checked(buffer);
+                         nullptr, buffer, &bytes) == ERROR_SUCCESS &&
+            bytes == (std::wcslen(buffer) + 1) * sizeof(wchar_t))
+            saved = checked(buffer);
+        // A missing or malformed cursor preference must not disable media.
+        DWORD flags{};
+        bytes = sizeof(flags);
+        if (RegGetValueW(HKEY_CURRENT_USER, registry, L"Cursors", RRF_RT_REG_DWORD,
+                         nullptr, &flags, &bytes) == ERROR_SUCCESS && bytes == sizeof(flags) && flags <= 3)
+            saved.cursors = flags;
+        return saved;
     }
 
     bool same(const Settings& other) const
     {
         return local == other.local && peer == other.peer && mbps == other.mbps &&
-               fps == other.fps && app_capture == other.app_capture && port == other.port;
+               fps == other.fps && app_capture == other.app_capture && port == other.port &&
+               cursors == other.cursors;
     }
 };
 
@@ -227,10 +261,10 @@ uint32_t revision = 0;
 
 // Persistence is swappable so --self-test never touches HKCU.
 struct Persistence {
-    bool (*save)(const Settings&);
+    bool (*save)(const Settings&, Write);
     Settings (*load)();
 };
-Persistence store{[](const Settings& pair) { return pair.save(); }, &Settings::load};
+Persistence store{[](const Settings& pair, Write fields) { return pair.save(fields); }, &Settings::load};
 decltype(&serve) sender = &serve;
 
 // UI-thread view of what the open window displayed.
@@ -244,16 +278,21 @@ enum class Commit { saved, stale, failed };
 // lock, so a remote save either finished first (and bumped the revision this
 // edit was based on) or sees its stop token set. The caller joins later,
 // without the lock, so a server thread waiting here cannot deadlock.
-Commit commit_local(const Settings& pair, uint32_t seen)
+Commit commit_local(Settings pair, uint32_t seen)
 {
     std::lock_guard guard(rates_lock);
     if (revision != seen)
         return Commit::stale;
-    if (!store.save(pair))
+    // The local form has no cursor edits. Keep the latest committed flags,
+    // even after a remote refresh while the window was open.
+    pair.cursors = store.load().cursors;
+    if (revision && pair.cursors != active.cursors)
+        return Commit::failed;
+    if (!store.save(pair, Write::endpoints))
         return Commit::failed;
     if (!active.same(pair))
         ++revision;
-    active = pair;
+    active = std::move(pair);
     if (worker.joinable())
         worker.request_stop();
     return Commit::saved;
@@ -532,7 +571,7 @@ bool controls(HWND hwnd)
     fps_edit = add(L"EDIT", L"", 272, 432, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
     auto exceed = add(L"STATIC", L"Actual traffic can exceed this value.", 16, 460, 492, 18);
     add(L"STATIC", L"Trusted LAN only. Unencrypted screen and audio.\r\n"
-                   L"Allowed Mac can view device names and change Mbps, FPS and capture mode.",
+                   L"Allowed Mac can view device names and change rates, capture and cursors.",
         16, 484, 492, 32);
     // AC-024. Saved with Save and listen, not applied on click.
     capture_check = add(L"BUTTON", L"Use app capture for fullscreen and borderless windows",
@@ -634,11 +673,11 @@ void send_buffer_status(std::string text)
 SenderRates current_rates()
 {
     std::lock_guard guard(rates_lock);
-    return {active.mbps, active.fps, revision, active.app_capture};
+    return {active.mbps, active.fps, revision, active.app_capture, active.cursors};
 }
 
 bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps, uint32_t fps,
-                       bool app_capture)
+                       bool app_capture, uint32_t cursors)
 {
     {
         std::lock_guard guard(rates_lock);
@@ -646,7 +685,8 @@ bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps
         if (stop.stop_requested())
             return false;
         if (expected.revision != revision || expected.mbps != active.mbps ||
-            expected.fps != active.fps || expected.app_capture != active.app_capture)
+            expected.fps != active.fps || expected.app_capture != active.app_capture ||
+            expected.cursors != active.cursors || cursors > 3)
             return false;
         if (!mbps || mbps > 100000 || !fps || fps > 240 || !active.valid())
             return false;
@@ -654,15 +694,21 @@ bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps
         // A legacy record reads with app capture on, the migrated default.
         if (!store.load().same(active))
             return false;
-        if (mbps == active.mbps && fps == active.fps && app_capture == active.app_capture)
+        const bool endpoints_changed = mbps != active.mbps || fps != active.fps ||
+                                       app_capture != active.app_capture;
+        const bool cursors_changed = cursors != active.cursors;
+        if (!endpoints_changed && !cursors_changed)
             return true; // No-op: nothing written, revision unchanged.
+        const Write fields = !cursors_changed ? Write::endpoints :
+                             endpoints_changed ? Write::both : Write::cursors;
         auto next = active;
         next.mbps = mbps;
         next.fps = fps;
         next.app_capture = app_capture;
-        if (!store.save(next))
+        next.cursors = cursors;
+        if (!store.save(next, fields))
             return false; // Active settings and revision stay unchanged.
-        active = next;
+        active = std::move(next);
         ++revision;
     }
     if (HWND hwnd = window.load())
@@ -672,23 +718,31 @@ bool save_remote_rates(std::stop_token stop, SenderRates expected, uint32_t mbps
 
 namespace {
 // AC-014/016/024/025/026 self-test with fake persistence and a fake server
-// thread. The fake disk holds the encoded record text, exactly the single
-// value the real store writes, so legacy records can be planted as text.
+// thread. Keep the exact old record text and model the separate DWORD.
 std::wstring fake_text;
+uint32_t fake_cursors = SenderRates::default_cursors;
+Write fake_fields = Write::endpoints;
 bool fake_fail = false;
 std::atomic<int> fake_writes{0};
 std::atomic<int> fake_exits{0};
 
-bool fake_save(const Settings& pair)
+bool fake_save(const Settings& pair, Write fields)
 {
+    fake_fields = fields;
     if (fake_fail)
         return false;
-    fake_text = pair.encode();
+    if (fields != Write::cursors) fake_text = pair.encode();
+    if (fields != Write::endpoints) fake_cursors = pair.cursors;
     ++fake_writes;
     return true;
 }
 
-Settings fake_load() { return Settings::checked(fake_text); }
+Settings fake_load()
+{
+    auto saved = Settings::checked(fake_text);
+    saved.cursors = fake_cursors;
+    return saved;
+}
 
 // Keeps applying remote changes, of the rates and the capture option, until
 // a local save invalidates it.
@@ -884,8 +938,55 @@ bool rates_self_test()
          fake_load().port == 32001 && ntohs(active.address(active.local).sin_port) == 52110 &&
          save_remote_rates(session.get_token(), current_rates(), 900, 30, false) &&
          fake_load().port == 32001 && active.port == 32001 && active.effective_port() == 52110;
+    // AC-131/134/135. Both values are guarded by one revision. A cursor
+    // edit must not leak the command-line port into the Build 36 record.
+    const auto before_cursor = current_rates();
+    const auto endpoint_text = fake_text;
+    const auto request = session.get_token();
+    const int previous_writes = fake_writes;
+    auto wrong = before_cursor;
+    wrong.cursors = 2;
+    ok = ok && before_cursor.cursors == 1 &&
+         !save_remote_rates(request, wrong, 900, 30, false, 0) &&
+         !save_remote_rates(request, before_cursor, 900, 30, false, 4);
+    fake_cursors = 0;
+    ok = ok && !save_remote_rates(request, before_cursor, 900, 30, false, 2) &&
+         commit_local(custom_port, before_cursor.revision) == Commit::failed;
+    fake_cursors = 1;
+    fake_fail = true;
+    ok = ok && !save_remote_rates(request, before_cursor, 900, 30, false, 2) &&
+         fake_fields == Write::cursors &&
+         !save_remote_rates(request, before_cursor, 700, 60, true, 2) &&
+         fake_fields == Write::both && fake_text == endpoint_text && fake_cursors == 1 &&
+         fake_writes == previous_writes && fake_load().same(active) &&
+         current_rates().revision == before_cursor.revision;
+    fake_fail = false;
+    for (uint32_t mask : {0u, 2u, 3u}) {
+        const auto now = current_rates();
+        const int writes = fake_writes;
+        ok = ok && save_remote_rates(request, now, 900, 30, false, mask) &&
+             fake_fields == Write::cursors && fake_text == endpoint_text &&
+             fake_load().same(active) && fake_load().cursors == mask &&
+             current_rates().revision == now.revision + 1 &&
+             !save_remote_rates(request, now, 900, 30, false, 1) &&
+             save_remote_rates(request, current_rates(), 900, 30, false, mask) &&
+             fake_writes == writes + 1;
+    }
+    // An older receiver and the local form cannot change cursor choices.
+    ok = ok && save_remote_rates(request, current_rates(), 600, 60, true) &&
+         fake_fields == Write::endpoints && fake_load().cursors == 3 &&
+         commit_local(custom_port, current_rates().revision) == Commit::saved &&
+         fake_fields == Write::endpoints && current_rates().cursors == 3 &&
+         save_remote_rates(request, current_rates(), 750, 30, false, 2) &&
+         fake_fields == Write::both && active.cursors == 2 && fake_load().same(active) &&
+         active.effective_port() == 52110 &&
+         fake_text == L"192.168.1.2 192.168.1.3 750 30 0 32001";
+    // Build 36 decodes exactly the same Endpoints even without Cursors.
+    const auto downgrade = Settings::checked(fake_text);
     port_override = 0;
-    ok = ok && fake_load().effective_port() == 32001;
+    ok = ok && downgrade.valid() && downgrade.effective_port() == 32001 &&
+         downgrade.fps == 30 && !downgrade.app_capture && downgrade.cursors == 1 &&
+         fake_load().cursors == 2 && fake_load().effective_port() == 32001;
 
     store = real_store;
     sender = real_sender;

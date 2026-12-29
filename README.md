@@ -29,9 +29,17 @@ Build 36 uses **42110** when no port was saved. Set the same number in Windows s
 1. In **Actions → Windows sender**, download a successful run's Windows x64 artifact. Extract the EXE and launch it. Set **This Windows PC**, **Allowed Mac**, **Format selection (Mbps)** and **Target FPS**, then click **Save and listen**. The tray icon opens settings and status. To start automatically, put the EXE in a permanent location and select **Start at sign-in**. The checkbox takes effect immediately for the current Windows user, independently of Save and listen. A manual startup entry is left alone and prevents creating a duplicate. If the EXE moves, check the option again in the new location. The checkbox manages the shortcut. Windows Startup apps can independently disable it. Settings are saved for the current Windows account.
 2. With OBS closed, place the locally built `FrameRelay.plugin` in `~/Library/Application Support/obs-studio/plugins/`. Local builds are ad-hoc signed. Check the release notes for the signature of distributed builds. Use a local build if macOS blocks a downloaded bundle.
 3. In OBS, add a **FrameRelay** source. Fill in the local Mac and Windows sender addresses. Put the source on the active program scene. A hidden source or a properties preview alone should not start capture. Check source properties for errors. The source reports incoming color and audio independently. Differences from OBS output settings trigger a warning without blocking the connection. OBS may convert color or remix audio. FrameRelay never changes your OBS settings.
-4. Play known material and a channel identification signal for the selected speaker layout. Verify the channel meters and a short local recording. Hiding the source should release desktop capture on Windows. DXGI may omit the hardware mouse pointer. The sender transmits static desktops at the stream cadence by repeating the most recent image.
+4. Play known material and a channel identification signal for the selected speaker layout. Verify the channel meters and a short local recording. Hiding the source should release desktop capture on Windows. The sender transmits static desktops at the stream cadence by repeating the most recent image.
 
 To stop, choose **Exit** from the tray. To remove, delete the startup item and EXE, remove the source and quit OBS before removing the plugin. The Windows settings live in `HKCU\\Software\\FrameRelay`.
+
+## Choose which captures include the pointer (build 37)
+
+With both ends updated, open **Edit Windows settings** in OBS source properties. Set the desktop (DXGI) and application (WGC) pointer options independently, then click **Save and apply to Windows**. Windows remembers both settings. With no saved preferences, desktop capture includes the separate system pointer and app capture excludes it. The active capture method determines which option applies. Changing the active option can briefly interrupt video.
+
+The pointer becomes part of the transmitted image, including recordings and broadcasts. A game-drawn cursor or a pointer already embedded in the desktop pixels can remain visible even when disabled. If the system does not support pointer control or it fails, check the status in OBS and verify the image before recording. Hiding the pointer is not a privacy guarantee. These controls do not send mouse input.
+
+Test with a static desktop. Move the pointer across text, screen edges and a resize handle, then switch to a fullscreen or borderless app. Check each setting separately and repeat after restarting the sender. Keep these settings the same when comparing performance.
 
 ## Compare capture modes (build 10 and later)
 
@@ -73,7 +81,7 @@ Open **Docks → FrameRelay Monitor**. Select a source if several exist. Drag th
 
 ## Connection diagnostics
 
-In the FrameRelay source properties, check **Windows Sender** for the connected sender version and **macOS OBS Plugin** for the locally loaded receiver version. The two build numbers can differ. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. Build 10 tries protocol 6 first. If an older sender closes before replying, the receiver tries 5, 4 and then 3 on fresh connections. Protocol 5 retains FPS and Mbps controls and leaves the Windows capture preference untouched. **Windows Sender version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
+In the FrameRelay source properties, check **Windows Sender** for the connected sender version and **macOS OBS Plugin** for the locally loaded receiver version. The two build numbers can differ. Build 5 adds a single 48-byte sender identity reply to the protocol 4 greeting. A new sender accepts the original protocol 3 greeting from older receivers without sending extra bytes. Build 37 negotiates protocol 7 for pointer preferences. If an older sender closes before replying, the receiver tries 6, 5, 4 and then 3 on fresh connections. Earlier protocols cannot change the saved pointer options. Protocol 5 retains FPS and Mbps controls and leaves the Windows capture preference untouched. **Windows Sender version unavailable** is expected in that case. Invalid, partial or timed-out version replies are reported as errors. Neither version display authenticates the peer.
 
 - **Target** is the configured send rate. **Received** counts complete incoming video frames per elapsed second, including repeated images. Measure the game's FPS and OBS rendering separately.
 - **Media** is the combined video and audio receive rate in decimal Mbps, including media headers. It excludes connection setup, speed tests and network overhead. Arrival bursts can exceed the format selection value.
@@ -82,9 +90,9 @@ In the FrameRelay source properties, check **Windows Sender** for the connected 
 
 ## Adjust Windows from OBS (build 7 or later on both ends)
 
-**Save and listen** allows the configured Mac to read Windows device names and persist FPS, Mbps and, with both ends on build 10, the capture option over the existing unencrypted connection. This also applies on startup with a previously saved address pair. Only use this on a trusted, isolated network. Another device using the same allowed address could have the same access.
+**Save and listen** allows the configured Mac to read Windows device names and persist FPS, Mbps, the capture option (build 10+) and both pointer preferences (build 37+) over the existing unencrypted connection. This also applies on startup with a previously saved address pair. Only use this on a trusted, isolated network. Another device using the same allowed address could have the same access.
 
-1. Open the active FrameRelay source properties. Look for **Protocol 5** or **Protocol 6** and the saved Mbps and FPS. The primary display and default playback device / Windows mix are read on connection. Use **Refresh Windows devices and settings** for another snapshot. The separate **Receiving** line shows what actually arrives. A refresh does not switch the capture device.
+1. Open the active FrameRelay source properties. Look for **Protocol 5**, **Protocol 6** or **Protocol 7** and the saved Mbps and FPS. The primary display and default playback device / Windows mix are read on connection. Use **Refresh Windows devices and settings** for another snapshot. The separate **Receiving** line shows what actually arrives. A refresh does not switch the capture device.
 2. Click **Edit Windows settings**. The statistics panel pauses while you edit. Adjust **Format selection (Mbps)** and **Target FPS**. Check the expected format. If neither format fits, increase Mbps or lower FPS. A blocked stream can be recovered here. Windows validates the settings again before saving.
 3. Click **Save and apply to Windows**. A change can leave a gap in recorded audio and video. Build 8 removes the fixed one-second wait. When the format, FPS and capture preference stay the same, the sender keeps capturing during a remote save. Check the save result and wait for **Receiving** with the new format and frame rate. A save is independent of the OBS dialog's OK and Cancel buttons.
 4. The settings survive sender and PC restarts under the same Windows account. If a reply is lost, reconnecting reads the saved values again without repeating the write. Review conflicts before applying again. The address pair, monitor mode, playback device, game and OBS output settings stay unchanged.
@@ -118,7 +126,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The test runner compiles the four embedded HDR/SDR and chroma shader variants without opening a display and checks audio layout and packet validation. Live capture, device changes and game performance need Windows hardware.
+The test runner compiles the eight embedded HDR/SDR and chroma shader variants without opening a display and checks audio layout and packet validation. Live capture, device changes and game performance need Windows hardware.
 
 For macOS use Xcode command line tools, a matching OBS source tree (tested with 33.1.0-beta1), SIMDe headers (tested with 0.8.2) and an installed OBS.app. Set FR_QT_ROOT to the matching OBS Qt SDK root (tested with obs-deps macos-deps-qt6-2026-10-23-universal, Qt 6.11.1). The SDK provides headers under lib/QtCore.framework and its peers. At runtime the plugin uses the Qt frameworks shipped with OBS. Run from this repository with the paths adjusted to your system.
 
@@ -134,7 +142,7 @@ Set `FR_PACKED=1` before the loopback command to test packed 4:2:0. Add `FR_SPEE
 
 For the video and audio matrix, run the loopback script with `FR_CHANNELS=2`, `6`, `8` or `0` (no audio), with and without `FR_SDR=1`. Use `FR_OBS71=1 FR_CHANNELS=2` for stereo into a 7.1 profile. Use `FR_MISMATCH=1` for HDR and 7.1 into SDR stereo. The latter checks continued output and a warning, without asserting a particular tone map or downmix.
 
-Run `FR_CONTROL=1` separately for a simulated protocol 6 sender, including rejected edits, recovery from a blocked stream, response loss and speed test cancellation. Add `FR_BUILD9=1` to test protocol 5, or `FR_BUILD7=1` to check the older sender label and restart behavior.
+Run `FR_CONTROL=1` separately for a simulated protocol 7 sender, including rejected edits, recovery from a blocked stream, response loss and speed test cancellation. Add `FR_BUILD18=1` to test protocol 6, `FR_BUILD9=1` to test protocol 5, or `FR_BUILD7=1` to check the older sender label and restart behavior.
 
 Set `FR_LEGACY=1` for a protocol 3 sender and optionally `FR_RST=1` for a reset instead of an orderly close. Run `FR_ERRORS=1` separately to test a partial or malformed identity, a timeout and a successful reconnect. These cases use local synthetic media.
 

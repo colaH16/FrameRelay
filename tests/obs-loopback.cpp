@@ -85,7 +85,8 @@ unsigned reconnects=0;
 std::vector<fr::Header> sent;
 bool unread_supported{};
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
-const int wire_version=v6?6:5;
+const bool v7=v6 && !build17 && !getenv("FR_BUILD18");
+const int wire_version=v7?7:v6?6:5;
 const bool sdr_output=!hdr || mismatch;
 const unsigned channels=getenv("FR_CHANNELS")?std::atoi(getenv("FR_CHANNELS")):8;
 const bool wider=getenv("FR_OBS71")!=nullptr;
@@ -327,7 +328,8 @@ static int downgrade(int srv,int fd,const char *expected) {
     return handshake(srv,expected);
 }
 static int connect_client(int srv) {
-    int fd=handshake(srv,fr::hello6);
+    int fd=handshake(srv,fr::hello7);
+    if(!v7)fd=downgrade(srv,fd,fr::hello6);
     if(!v6)fd=downgrade(srv,fd,fr::hello5);
     if(!control)fd=downgrade(srv,fd,fr::hello4);
     if(fd<0)return -1;
@@ -336,7 +338,7 @@ static int connect_client(int srv) {
         unread_supported=ioctl(fd,FIONREAD,&unread)==0;
     }
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=v6 ? (build17 ? fr::identity("0.1.12","17") : fr::identity("0.1.13","18")) : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
+    auto id=v7 ? fr::identity("0.1.31","37") : v6 ? (build17 ? fr::identity("0.1.12","17") : fr::identity("0.1.13","18")) : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -857,6 +859,62 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
     }
     obs_properties_destroy(props);
 }
+// AC-130..135. Change one system cursor flag at a time. Windows reports
+// stored preferences separately from the current capture's ability to use them.
+static void exercise_cursors(obs_source_t *src,int fd) {
+    auto live=fr::Report{fr::Snapshot,0,28,6469,60,width,height,{},{},2,fr::AppFrames};
+    auto update=[&](uint32_t status,const char *expected) {
+        live.cursor_status=status;
+        report(fd,live);
+        expect_label(src,"cursor_status",expected);
+        expect_label(src,"status","Receiving");
+    };
+    update(fr::CursorUnsupported,"WGC) · Unsupported");
+    update(fr::CursorFailed,"WGC) · Could not apply");
+    update(fr::CursorApplied,"WGC) · Off (applied)");
+    auto change=[&](unsigned id,const char *key,bool selected,unsigned mask,const char *summary,bool reject=false) {
+        auto *props=obs_source_properties(src);
+        require(obs_property_button_clicked(obs_properties_get(props,"remote_edit"),src),"begin cursor edit");
+        auto *draft=obs_source_get_settings(src);
+        obs_data_set_bool(draft,key,selected);
+        obs_property_modified(obs_properties_get(props,key),draft);
+        obs_data_release(draft);
+        require(obs_property_button_clicked(obs_properties_get(props,"remote_apply"),src),"save cursor draft");
+        obs_properties_destroy(props);
+        expect_request(fd,{'A',id,live.revision,6469,60,2,mask});
+        if(!reject) {
+            ++live.revision;
+            live.cursors=mask;
+            live.cursor_status=fr::CursorUnknown;
+        }
+        auto ack=live;
+        ack.id=id;
+        ack.result=reject ? fr::Rejected : fr::Saved;
+        report(fd,ack);
+        expect_label(src,"remote_result",reject ? "Rejected" : "Check the system cursor status");
+        expect_label(src,"cursor_saved",summary);
+        expect_label(src,"status","Receiving");
+    };
+    change(8,"remote_cursor_dxgi",true,1,"DXGI On · WGC Off");
+    expect_label(src,"cursor_status","Waiting for confirmation");
+    update(fr::CursorApplied,"WGC) · Off (applied)");
+    live.active=fr::DesktopFrames;
+    update(fr::CursorApplied,"DXGI) · On (applied)");
+    change(9,"remote_cursor_wgc",true,3,"DXGI On · WGC On");
+    change(10,"remote_cursor_dxgi",false,2,"DXGI Off · WGC On");
+    update(fr::CursorApplied,"DXGI) · Off (applied)");
+    live.active=fr::AppFrames;
+    update(fr::CursorApplied,"WGC) · On (applied)");
+    change(11,"remote_cursor_wgc",false,0,"DXGI Off · WGC On",true);
+    auto *saved=obs_source_get_settings(src);
+    require(!obs_data_get_bool(saved,"remote_cursor_dxgi") && obs_data_get_bool(saved,"remote_cursor_wgc"),
+            "rejected save must restore Windows preferences");
+    obs_data_release(saved);
+}
+
+static void restored_report(int fd) {
+    report(fd,{fr::Snapshot,0,v7?32u:v6?29u:27u,9000,60,width,height,{},{},0,0,v7?2u:0u});
+}
 static int exercise_control(obs_source_t *src,int srv,int fd) {
     fr::Report r{fr::Snapshot,0,23,4000,120,width,height,{},{}};
     report(fd,r);
@@ -892,8 +950,29 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     auto *edit=obs_properties_get(cancel,"remote_edit");
     require(obs_property_button_clicked(edit,src),"begin draft");
     require(bool(capture && obs_property_visible(capture))==v6,"capture option negotiation");
+    for(auto key:{"remote_cursor_dxgi","remote_cursor_wgc","remote_cursor_warning"}) {
+        auto *field=obs_properties_get(cancel,key);
+        require(v7 ? field && obs_property_visible(field) : !field,"cursor option negotiation");
+    }
+    if(v7) {
+        auto text=prop(cancel,"remote_cursor_warning");
+        for (auto word:{"recordings","live streams","game"})
+            require(text.find(word)!=std::string::npos,"cursor inclusion warning");
+        auto *draft=obs_source_get_settings(src);
+        obs_data_set_bool(draft,"remote_cursor_dxgi",true);
+        obs_property_modified(obs_properties_get(cancel,"remote_cursor_dxgi"),draft);
+        obs_data_release(draft);
+        pollfd pending{fd,POLLIN,0};
+        require(!poll(&pending,1,50),"draft cursor preference sent without save");
+    }
     require(obs_property_button_clicked(edit,src),"discard draft");
     obs_properties_destroy(cancel);
+    if(v7) {
+        expect_label(src,"cursor_saved","DXGI Off · WGC Off");
+        auto *restored=obs_source_get_settings(src);
+        require(!obs_data_get_bool(restored,"remote_cursor_dxgi"),"discarded cursor draft persisted");
+        obs_data_release(restored);
+    }
     apply(src,4000,60,"Does not fit",false);
     apply(src,5000,60,"4:2:0");
     expect_request(fd,{'A',2,23,5000,60});
@@ -975,12 +1054,13 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
         report(fd,{fr::Snapshot,0,28,6469,60,width,height,{},{},2,fr::AppFrames});
         expect_label(src,"capture_mode","Application (WGC)");
     }
+    if(v7)exercise_cursors(src,fd);
     auto *writing=obs_source_properties(src);
     auto *stale=obs_source_properties(src);
     obs_property_button_clicked(obs_properties_get(stale,"remote_edit"),src);
     require(enabled(stale,"remote_apply"),"old session had active controls");
     apply(src,9000,60,"4:2:2",true,writing);
-    expect_request(fd,{'A',v6?8u:6u,v6?28u:26u,9000,60});
+    expect_request(fd,{'A',v7?12u:v6?8u:6u,v7?31u:v6?28u:26u,9000,60,0,v7?2u:0u});
     close(fd); // Saved on Windows, but the ACK never arrived.
     expect_label(src,"remote_result","unconfirmed");
     expect_label(src,"capture_mode","Unavailable");
@@ -991,7 +1071,7 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     fd=connect_client(srv);
     require(fd>=0,"reconnect after lost acknowledgement");
     ++reconnects;
-    report(fd,{fr::Snapshot,0,v6?29u:27u,9000,60,width,height,{},{}});
+    restored_report(fd);
     inject(fd,false,8,true);
     expect_label(src,"remote_rates","9000 Mbps · 60 fps");
     obs_property_button_clicked(obs_properties_get(stale,"remote_apply"),src);
@@ -1013,7 +1093,7 @@ static int loopback_socket(uint16_t port) {
     return fd;
 }
 static void exercise_ports(int standard) {
-    require(v6 && !getenv("FR_LEGACY"),"FR_PORTS needs protocol 6 (FR_CONTROL=1)");
+    require(v6 && !getenv("FR_LEGACY"),"FR_PORTS needs protocol 6 or 7 (FR_CONTROL=1)");
     const int custom=loopback_socket(42111),legacy=loopback_socket(fr::legacy_port);
     require(!listen(legacy,1),"listen on legacy port");
     auto activate=[](obs_source_t *src) {
@@ -1139,7 +1219,7 @@ int main(int argc,char **argv) {
     const auto trace_dir=trace_directory(argv[1]);
     signal(SIGPIPE,SIG_IGN);bool speed=getenv("FR_SPEED")!=nullptr;
     // AC-051. Keep the short control test by default and allow an explicit
-    // 180-second speed test on protocol 6 with the same control fixtures.
+    // 180-second speed test with the same control fixtures.
     bool cancel=(control && !speed) || getenv("FR_CANCEL")!=nullptr;
     bool packed=getenv("FR_PACKED")!=nullptr;
     require(!(raise_qos || large) || split,"FR_QOS=1 and FR_LARGE_BUFFERS=1 need FR_SPLIT=1");
@@ -1150,7 +1230,7 @@ int main(int argc,char **argv) {
     require(!fallback || (split && !trace),"run split failures with FR_SPLIT=1 and recording disabled");
     require(!(qos_stall || large_stall) || (!trace && !control && !speed && !cancel),
             "run delivery stalls separately");
-    alarm((speed?210:getenv("FR_ERRORS")?40:25)+15);
+    alarm((speed?210:25)+(getenv("FR_ERRORS")?36:0)+15);
     probe_receive_buffer();
     if(control) {
         base_get_log_handler(&original_log,&log_context);
@@ -1198,8 +1278,9 @@ int main(int argc,char **argv) {
     obs_set_output_source(0,obs_scene_get_source(scene));
     if(errors) {
         PropertyUpdates failures(src);
-        for (int protocol : {6,5,4}) for (int fault=0;fault<3;fault++) {
-            int bad_fd=handshake(srv,fr::hello6);
+        for (int protocol : {7,6,5,4}) for (int fault=0;fault<3;fault++) {
+            int bad_fd=handshake(srv,fr::hello7);
+            if(protocol<7)bad_fd=downgrade(srv,bad_fd,fr::hello6);
             if(protocol<6)bad_fd=downgrade(srv,bad_fd,fr::hello5);
             if(protocol==4)bad_fd=downgrade(srv,bad_fd,fr::hello4);
             if(bad_fd<0)return 16;
@@ -1283,7 +1364,7 @@ int main(int argc,char **argv) {
         fd=connect_client(srv);
         if(fd<0)return 14;
         ++reconnects;
-        if(control)report(fd,{fr::Snapshot,0,v6?29u:27u,9000,60,width,height,{},{}});
+        if(control)restored_report(fd);
     }
     // Only count frames after the connection has been re-established.
     for (auto &flag : seen) flag = false;
@@ -1323,11 +1404,18 @@ int main(int argc,char **argv) {
     auto diag=prop(props,"diagnostics");
     const auto rx_mode=prop(props,"rx_mode");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(v6 ? (build17 ? "Windows Sender 0.1.12 · Build 17 · Protocol 6" :
+    controls &= sender==(v7 ? "Windows Sender 0.1.31 · Build 37 · Protocol 7" : v6 ? (build17 ? "Windows Sender 0.1.12 · Build 17 · Protocol 6" :
                                     "Windows Sender 0.1.13 · Build 18 · Protocol 6") : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
                                      "Windows Sender 0.1.4 · Build 9 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
                           "Windows Sender 0.1.1 · Build 5 · Protocol 4");
+    if(v7) {
+        controls &= prop(props,"cursor_saved").find("DXGI Off · WGC On")!=std::string::npos;
+    } else {
+        controls &= prop(props,"cursor_status").find("protocol 7")!=std::string::npos &&
+            !obs_properties_get(props,"remote_cursor_dxgi") && !obs_properties_get(props,"remote_cursor_wgc") &&
+            !obs_properties_get(props,"cursor_saved");
+    }
     if(control)controls &= prop(props,"remote_rates").find("9000 Mbps · 60 fps")!=std::string::npos;
     else controls &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
     double hz=0,mbps=0;

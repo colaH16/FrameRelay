@@ -185,7 +185,7 @@ Reply identify(int fd, int protocol, std::string &label, bool &selection_only)
     std::string_view version, build;
     if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
     // Protocol 5 is unchanged. Build 7 still enforces a rolling limit.
-    // Protocol 6 senders follow the same format-selection rule.
+    // Protocol 6 and 7 senders follow the same format-selection rule.
     selection_only = protocol >= 5 && (build == "local" ? version != "0.1.2" :
                                         build.size() > 1 || build[0] >= '8');
     label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol " + std::to_string(protocol);
@@ -286,6 +286,7 @@ struct EditGuard {
     int protocol = 5;
     uint32_t mbps = 0, fps = 0;
     bool capture = false; // Draft only. Committed with the explicit save button.
+    uint32_t cursors = 0;
     bool editing = false, initialized = false, enabled = false, endpoint_edit = false;
 
     void hold(bool pending)
@@ -329,6 +330,8 @@ struct EditGuard {
             obs_property_set_visible(obs_properties_get(props, key), editing);
         for (auto key : {"remote_capture", "remote_capture_warning"})
             if (auto *p = obs_properties_get(props, key)) obs_property_set_visible(p, editing && protocol >= 6);
+        for (auto key : {"remote_cursor_dxgi", "remote_cursor_wgc", "remote_cursor_warning"})
+            if (auto *p = obs_properties_get(props, key)) obs_property_set_visible(p, editing && protocol >= 7);
         obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
             enabled && editing && !endpoint_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
@@ -352,11 +355,25 @@ struct EditGuard {
             obs_data_unset_user_value(settings, "remote_mbps");
             obs_data_unset_user_value(settings, "remote_fps");
             obs_data_unset_user_value(settings, "remote_capture");
+            obs_data_unset_user_value(settings, "remote_cursor_dxgi");
+            obs_data_unset_user_value(settings, "remote_cursor_wgc");
+            if (e.protocol >= 7) {
+                obs_data_set_default_bool(settings, "remote_cursor_dxgi", (e.saved.cursors & 1u) != 0);
+                obs_data_set_default_bool(settings, "remote_cursor_wgc", (e.saved.cursors & 2u) != 0);
+            }
             obs_data_set_default_int(settings, "remote_mbps", e.saved.mbps);
             obs_data_set_default_int(settings, "remote_fps", e.saved.fps);
             obs_data_set_default_bool(settings, "remote_capture", e.protocol >= 6 && e.saved.capture == 2);
         }
         e.capture = e.protocol >= 6 && obs_data_get_bool(settings, "remote_capture");
+        if (e.protocol >= 7) {
+            // A partial draft must preserve both Windows preferences when editing only rates.
+            auto flag = [&](const char *key, uint32_t bit) {
+                return obs_data_has_user_value(settings, key) ?
+                    (obs_data_get_bool(settings, key) ? bit : 0u) : e.saved.cursors & bit;
+            };
+            e.cursors = flag("remote_cursor_dxgi", 1u) | flag("remote_cursor_wgc", 2u);
+        }
         auto predict = [&] { return fr::choose(e.saved.width, e.saved.height, e.fps, e.mbps); };
         const auto old = predict();
         const auto limit = obs_data_get_int(settings, "remote_mbps");
@@ -733,7 +750,7 @@ class Receiver {
                 row->qos_state = static_cast<uint8_t>(state);
             }
             if (control) {
-                // Protocol 5 reports omit the trailing capture fields, which stay zero.
+                // Earlier protocols omit trailing fields. Keep the omitted bytes zero.
                 fr::Report report{};
                 if (!read_all(fd, &report, fr::report_size(protocol))) return "Incomplete Windows report.";
                 if (pipe && !pipe->drain(row ? cursor.token() : 0)) return {};
@@ -743,6 +760,7 @@ class Receiver {
                     if (generation != session) return {};
                     const auto previous_revision = remote.current.revision;
                     const auto previous_mode = remote.current.active;
+                    const auto previous_cursor = remote.current.cursor_status;
                     const bool dimensions_changed = remote.current.width != report.width ||
                                                     remote.current.height != report.height;
                     const auto previous_devices = remote.devices;
@@ -750,7 +768,7 @@ class Receiver {
                     if (restart || previous_revision != report.revision || previous_mode != report.active)
                         cursor.boundary();
                     if (report.id || previous_revision != report.revision || previous_mode != report.active ||
-                        dimensions_changed || previous_devices != remote.devices)
+                        previous_cursor != report.cursor_status || dimensions_changed || previous_devices != remote.devices)
                         refresh = true;
                     if (restart) {
                         clear_media_locked();
@@ -884,7 +902,8 @@ class Receiver {
         }
 
         constexpr size_t length = sizeof(fr::hello)-1;
-        const char *greeting = protocol == 6 ? fr::hello6 : protocol == 5 ? fr::hello5 :
+        const char *greeting = protocol == 7 ? fr::hello7 : protocol == 6 ? fr::hello6 :
+                               protocol == 5 ? fr::hello5 :
                                protocol == 4 ? fr::hello4 : fr::hello;
         if (send(fd, greeting, length, 0) != length)
             return "Could not send the protocol greeting.";
@@ -966,7 +985,7 @@ class Receiver {
             const auto session = generation;
             const auto target = ep;
             std::string result;
-            int protocol = 6; // Falls back to 5, 4 and 3 on a legacy close.
+            int protocol = 7; // Try 6, 5, 4 and 3 only on a legacy close.
             for (;;) {
                 const int fd = socket_fd = socket(AF_INET, SOCK_STREAM, 0);
                 guard.unlock();
@@ -1258,7 +1277,7 @@ public:
         const auto &saved = remote.current;
         if (edit.editing != apply || edit.endpoint_edit || !edit.enabled || !speed_available_locked() || socket_fd < 0 ||
             !saved.revision || edit.session != remote.session || edit.protocol != remote.protocol ||
-            edit.saved.revision != saved.revision ||
+            edit.saved.revision != saved.revision || edit.saved.cursors != saved.cursors ||
             edit.saved.width != saved.width || edit.saved.height != saved.height ||
             !shown || !active || (!apply && edit.dirty)) return false;
         fr::Request q{'R', remote.serial + 1, 0, 0, 0, 0};
@@ -1266,7 +1285,8 @@ public:
             if (!fr::choose(saved.width, saved.height, edit.fps, edit.mbps)) return false;
             // Protocol 6: 1 = display only (off), 2 = app capture on fullscreen (on).
             const uint32_t capture = remote.protocol >= 6 ? (edit.capture ? 2u : 1u) : 0u;
-            q = {'A', q.id, saved.revision, edit.mbps, edit.fps, capture};
+            q = {'A', q.id, saved.revision, edit.mbps, edit.fps, capture,
+                 remote.protocol >= 7 ? edit.cursors : 0u};
         }
         if (!q.id || !fr::valid_request(q, remote.protocol)) return false;
         remote.serial = q.id;
@@ -1275,7 +1295,7 @@ public:
         edit.enabled = false;
         edit.hold(false);
         force_refresh = refresh = true;
-        // Protocol 5 requests end before the capture field.
+        // Never send the v7 cursor flags to a legacy endpoint.
         const auto bytes = fr::request_size(remote.protocol);
         if (send(socket_fd, &q, bytes, MSG_DONTWAIT) != static_cast<ssize_t>(bytes)) {
             reset_locked();
@@ -1297,6 +1317,7 @@ public:
         int protocol = 5;
         bool selection_only = false;
         std::string capture_mode = "Capture mode · Unavailable";
+        std::string cursor_status = "System cursor · Unavailable";
         std::string devices = "Reading Windows devices…";
         std::string result{};
         std::string sender = "Windows Sender not connected";
@@ -1426,6 +1447,22 @@ private:
             default: out.capture_mode = "Capture mode · Waiting"; break;
             }
         }
+        // AC-130/133. A saved preference does not guarantee that Windows can
+        // apply it. Only associate an applied state with an active capture.
+        if (!sender_label.empty() && remote.protocol < 7) {
+            out.cursor_status = "System cursor controls unavailable. Update the Windows sender to protocol 7.";
+        } else if (remote.protocol >= 7 && remote.current.revision && !out.testing) {
+            const auto &r = remote.current;
+            const bool desktop = r.active == fr::DesktopFrames;
+            const bool app = r.active == fr::AppFrames;
+            out.cursor_status = desktop ? "System cursor (DXGI) · " : app ? "System cursor (WGC) · " :
+                                "System cursor · ";
+            if (r.cursor_status == fr::CursorUnsupported) out.cursor_status += "Unsupported";
+            else if (r.cursor_status == fr::CursorFailed) out.cursor_status += "Could not apply setting";
+            else if (r.cursor_status == fr::CursorApplied && (desktop || app))
+                out.cursor_status += (r.cursors & (desktop ? 1u : 2u)) ? "On (applied)" : "Off (applied)";
+            else out.cursor_status += "Waiting for confirmation";
+        }
         if (!remote.devices.empty()) out.devices = remote.devices;
         out.result = remote.pending.op == 'A' ? "Waiting for Windows to confirm the save…" :
                      remote.pending.op == 'R' ? "Refreshing Windows settings…" : remote.result;
@@ -1508,6 +1545,8 @@ obs_properties_t *properties(void *context)
                     obs_property_set_description(label, text.c_str());
             };
             update("media_stats", latest.rates);
+            update("capture_mode", latest.capture_mode);
+            update("cursor_status", latest.cursor_status);
             update("diagnostics", latest.diagnostics);
             update("rx_mode", latest.mode);
             update("speed_result", latest.speed);
@@ -1521,6 +1560,7 @@ obs_properties_t *properties(void *context)
         obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
     for (const auto &[key, text] : {std::pair{"sender_version", state.sender.c_str()},
                                     std::pair{"capture_mode", state.capture_mode.c_str()},
+                                    std::pair{"cursor_status", state.cursor_status.c_str()},
                                     std::pair{"media_stats", state.rates.c_str()},
                                     std::pair{"diagnostics", state.diagnostics.c_str()}}) {
         auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
@@ -1590,6 +1630,13 @@ obs_properties_t *properties(void *context)
         auto *devices = obs_properties_add_text(props, "remote_devices", state.devices.c_str(), OBS_TEXT_INFO);
         obs_property_text_set_info_word_wrap(devices, true);
         obs_properties_add_text(props, "remote_rates", rates.c_str(), OBS_TEXT_INFO);
+        if (state.protocol >= 7) {
+            std::string saved = "System cursor saved on Windows · DXGI ";
+            saved += (edit.saved.cursors & 1u) ? "On" : "Off";
+            saved += (edit.saved.cursors & 2u) ? " · WGC On" : " · WGC Off";
+            auto *label = obs_properties_add_text(props, "cursor_saved", saved.c_str(), OBS_TEXT_INFO);
+            obs_property_text_set_info_word_wrap(label, true);
+        }
         auto read = [](obs_properties_t *p, obs_property_t *, void *data) {
             return static_cast<Receiver *>(data)->remote_clicked(p, false);
         };
@@ -1615,6 +1662,20 @@ obs_properties_t *properties(void *context)
             obs_property_set_modified_callback2(capture, EditGuard::changed, &edit);
             auto *note = obs_properties_add_text(props, "remote_capture_warning",
                 "When off, the entire desktop is sent, including overlays and notifications. Switching to an ordinary window also shares the desktop.",
+                OBS_TEXT_INFO);
+            obs_property_text_set_info_word_wrap(note, true);
+            obs_property_text_set_info_type(note, OBS_TEXT_INFO_WARNING);
+        }
+        if (state.protocol >= 7) {
+            for (auto [key, text] : {std::pair{"remote_cursor_dxgi", "Include system cursor in display capture (DXGI)"},
+                                     std::pair{"remote_cursor_wgc", "Include system cursor in app capture (WGC)"}}) {
+                auto *field = obs_properties_add_bool(props, key, text);
+                obs_property_set_enabled(field, edit.enabled);
+                obs_property_set_modified_callback2(field, EditGuard::changed, &edit);
+            }
+            auto *note = obs_properties_add_text(props, "remote_cursor_warning",
+                "The cursor becomes part of the video, including recordings and live streams. "
+                "Turning it off cannot remove cursors already in the image or drawn by a game.",
                 OBS_TEXT_INFO);
             obs_property_text_set_info_word_wrap(note, true);
             obs_property_text_set_info_type(note, OBS_TEXT_INFO_WARNING);
