@@ -10,11 +10,19 @@ A Beam-based alternative to NDI Screen Capture for streaming HDR video and 7.1 s
 
 ## Before you start
 
-Use only a trusted, isolated LAN. The stream includes the whole primary desktop and system playback audio. It is unencrypted. Address filtering and the protocol greeting do not authenticate devices. Do not forward TCP port 52110 to the internet. If a firewall rule is needed, limit inbound access to the sender app, dedicated interface and receiver address.
+Use only a trusted, isolated LAN. The stream includes the whole primary desktop and system playback audio. It is unencrypted. Address filtering and the protocol greeting do not authenticate devices. Do not forward the selected TCP port (default 42110) to the internet. If a firewall rule is needed, limit inbound access to the sender app, dedicated interface and receiver address.
 
 - Windows x64 with a non-rotated HDR10 or SDR primary display, DXGI desktop duplication and a Direct3D 11 GPU. The default playback endpoint can expose a 48 kHz float mix in stereo, 5.1 or 7.1 surround. A virtual device exposing only stereo sends two channels. If audio is missing, unsupported or lost, video continues. After changing audio devices, hide and show the source to reconnect.
 - An Apple Silicon Mac with OBS Studio 33. For HDR recording use P010, Rec. 2100 (PQ), Limited. For SDR use Rec. 709. Match audio channels to the Windows mix. Match the OBS canvas and frame rate to the incoming signal to avoid scaling or frame conversion.
 - An isolated wired LAN with manually configured private IPv4 addresses on the same subnet. Use the same pair at each end.
+
+## Connecting on the same TCP port
+
+Build 36 uses **42110** when no port was saved. Set the same number in Windows settings and in each OBS source. Change it outside recordings because reconnecting interrupts video and audio. Port changes are local to each device. The Mac can save its destination while the sender is offline.
+
+- Choose a decimal port from 1024 through 49151. To connect to an older build, manually select **52110** on the newer end. Windows may reserve this legacy port. Neither end searches for a fallback.
+- For one Windows launch, use `FrameRelay.exe --port 42110`. The override takes priority over the saved port for that process. Exit any existing sender first. Use the settings window for persistent changes.
+- If Windows reports a port in use or access denied, choose a free port on both devices. If desktop capture reports access denied, a lock or secure desktop may be active. Return to the normal desktop and allow the sender to retry.
 
 ## Try a build
 
@@ -120,7 +128,7 @@ mac/build.sh "$OBS_SOURCE" "$SIMDE_ROOT" "$OBS_APP" "$TMPDIR/FrameRelay"
 tests/obs-loopback.sh "$OBS_SOURCE" "$SIMDE_ROOT" "$OBS_APP" "$TMPDIR/FrameRelay"
 ```
 
-The loopback test uses TCP 52110 on localhost, creates its own libobs context and checks PQ or SDR levels, independent channels and disconnect. It does not install a source into an existing OBS configuration. The reported unique-frame count distinguishes repeated pixels from actual frame updates.
+The loopback test uses TCP 42110 on localhost, creates its own libobs context and checks PQ or SDR levels, independent channels and disconnect. It does not install a source into an existing OBS configuration. The reported unique-frame count distinguishes repeated pixels from actual frame updates.
 
 Set `FR_PACKED=1` before the loopback command to test packed 4:2:0. Add `FR_SPEED=1` for a 180-second throttled synthetic stream, or `FR_CANCEL=1` to exercise cancellation and reconnection. These runs do not measure LAN capacity.
 

@@ -54,11 +54,21 @@ uint32_t address(const char *text)
     return fr::private_ip(host) ? host : 0;
 }
 
+// AC-123. OBS drafts may lack defaults. Only an absent user setting
+// inherits the new port. An empty, malformed or wrong-type value fails closed.
+std::string port_text(obs_data_t *settings)
+{
+    return obs_data_has_user_value(settings, "port") ?
+        obs_data_get_string(settings, "port") : std::to_string(fr::port);
+}
+
 struct Endpoint {
     uint32_t local{}, sender{};
+    uint16_t port{};
     bool operator==(const Endpoint &) const = default;
     bool valid() const
     {
+        if (!fr::valid_port(port)) return false;
         if (local == INADDR_LOOPBACK || sender == INADDR_LOOPBACK) return local == sender;
         return local && sender && local != sender;
     }
@@ -131,7 +141,7 @@ const char *dial(int fd, Endpoint ep, unsigned index)
     if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr))
         return "Could not bind the local address.";
     addr.sin_addr.s_addr = htonl(ep.sender);
-    addr.sin_port = htons(fr::port);
+    addr.sin_port = htons(ep.port);
     if (fcntl(fd, F_SETFL, O_NONBLOCK)) return "Could not configure the socket.";
     if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr)) {
         int error = errno;
@@ -139,11 +149,11 @@ const char *dial(int fd, Endpoint ep, unsigned index)
             pollfd pfd{fd, POLLOUT, 0};
             socklen_t len = sizeof error;
             int ready = poll(&pfd, 1, 1000);
-            if (!ready) return "Connection timed out. Check the sender address and LAN.";
+            if (!ready) return "Connection timed out. Check the sender address, port and LAN.";
             if (ready < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len))
                 return "Connection interrupted.";
         }
-        if (error == ECONNREFUSED) return "Connection refused. Check Save and listen on Windows.";
+        if (error == ECONNREFUSED) return "Connection refused. Check the Windows listening port.";
         if (error == EHOSTUNREACH || error == ENETUNREACH) return "Sender unreachable on this interface.";
         if (error) return "Connection failed. Check the sender and network.";
     }
@@ -256,7 +266,7 @@ struct SpeedStats {
 };
 
 // OBS recreates every widget on update_properties. Pause that signal while
-// an address edit is pending, without pausing counters or using draft IPs.
+// an endpoint edit is pending, without pausing counters or using drafts.
 // Properties can outlive the source, so the guard owns no Receiver pointer.
 struct Edits {
     std::atomic_uint pending{0};
@@ -265,7 +275,7 @@ struct Edits {
 
 struct EditGuard {
     std::shared_ptr<Edits> edits;
-    std::string local, sender;
+    std::string local, sender, port;
     bool dirty = false, trace_available = false, switch_available = false, requested_split = false;
     bool requested_qos = false, requested_large = false;
     uint64_t session = 0;
@@ -276,7 +286,7 @@ struct EditGuard {
     int protocol = 5;
     uint32_t mbps = 0, fps = 0;
     bool capture = false; // Draft only. Committed with the explicit save button.
-    bool editing = false, initialized = false, enabled = false, address_edit = false;
+    bool editing = false, initialized = false, enabled = false, endpoint_edit = false;
 
     void hold(bool pending)
     {
@@ -294,8 +304,8 @@ struct EditGuard {
 
     void protect_controls(obs_properties_t *props)
     {
-        hold(address_edit || editing);
-        // Cancel and Stop stay available even during an address edit.
+        hold(endpoint_edit || editing);
+        // Cancel and Stop stay available even during an endpoint edit.
         if (auto *confirm = obs_properties_get(props, "speed_confirm")) {
             obs_property_set_enabled(obs_properties_get(props, "speed"), enabled && !dirty);
             if (dirty) obs_property_set_enabled(confirm, false);
@@ -314,22 +324,23 @@ struct EditGuard {
         protect_controls(props);
         auto *button = obs_properties_get(props, "remote_edit");
         obs_property_set_description(button, editing ? "Discard Windows edits" : "Edit Windows settings");
-        obs_property_set_enabled(button, enabled && !address_edit);
+        obs_property_set_enabled(button, enabled && !endpoint_edit);
         for (auto key : {"remote_mbps", "remote_fps", "remote_preview", "remote_warning", "remote_apply"})
             obs_property_set_visible(obs_properties_get(props, key), editing);
         for (auto key : {"remote_capture", "remote_capture_warning"})
             if (auto *p = obs_properties_get(props, key)) obs_property_set_visible(p, editing && protocol >= 6);
         obs_property_set_enabled(obs_properties_get(props, "remote_apply"),
-            enabled && editing && !address_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
+            enabled && editing && !endpoint_edit && fr::choose(saved.width, saved.height, fps, mbps) != fr::None);
         obs_property_set_enabled(obs_properties_get(props, "remote_refresh"), enabled && !dirty);
     }
 
     static bool changed(void *data, obs_properties_t *props, obs_property_t *, obs_data_t *settings)
     {
         auto &e = *static_cast<EditGuard *>(data);
-        const bool before = e.address_edit;
-        e.address_edit = e.local != obs_data_get_string(settings, "local") ||
-                         e.sender != obs_data_get_string(settings, "sender");
+        const bool before = e.endpoint_edit;
+        e.endpoint_edit = e.local != obs_data_get_string(settings, "local") ||
+                          e.sender != obs_data_get_string(settings, "sender") ||
+                          e.port != port_text(settings);
         if (!e.saved.revision) {
             e.protect_controls(props);
             return false;
@@ -358,8 +369,8 @@ struct EditGuard {
                               kind == fr::Packed ? "Expected 4:2:0 (P010)" :
                               "Does not fit. Increase Mbps or lower the target FPS.";
         obs_property_set_description(obs_properties_get(props, "remote_preview"),
-            e.address_edit ? "Finish editing addresses first." : preview);
-        return before != e.address_edit || old != kind;
+            e.endpoint_edit ? "Finish editing the addresses and port first." : preview);
+        return before != e.endpoint_edit || old != kind;
     }
 };
 
@@ -373,7 +384,7 @@ class Receiver {
     std::mutex lock;
     std::condition_variable changed;
     Endpoint ep;
-    std::string applied_local, applied_sender;
+    std::string applied_local, applied_sender, applied_port;
     bool shown = false, active = false, exiting = false, refresh = false;
     Output output;
     uint32_t input_profile = 0;
@@ -1021,12 +1032,14 @@ public:
     {
         std::string local = obs_data_get_string(settings, "local");
         std::string sender = obs_data_get_string(settings, "sender");
-        Endpoint next{address(local.c_str()), address(sender.c_str())};
+        auto port = port_text(settings);
+        Endpoint next{address(local.c_str()), address(sender.c_str()), fr::parse_port(port)};
         std::lock_guard guard(lock);
         // A deferred dialog may already have written drafts into the source
-        // settings when OBS rebuilds it. Only update() commits the addresses.
+        // settings when OBS rebuilds it. Only update() commits the endpoint.
         applied_local = std::move(local);
         applied_sender = std::move(sender);
+        applied_port = std::move(port);
         if (ep != next) {
             ep = next;
             connected_once = false;
@@ -1055,16 +1068,18 @@ public:
         reset_locked();
     }
 
-    void watch_edits(obs_properties_t *props, obs_property_t *local, obs_property_t *sender)
+    void watch_edits(obs_properties_t *props, obs_property_t *local, obs_property_t *sender,
+                     obs_property_t *port)
     {
         EditGuard *edit;
         {
             std::lock_guard guard(lock);
-            edit = new EditGuard{edits, applied_local, applied_sender};
+            edit = new EditGuard{edits, applied_local, applied_sender, applied_port};
         }
         obs_properties_set_param(props, edit, [](void *ptr) { delete static_cast<EditGuard *>(ptr); });
         obs_property_set_modified_callback2(local, EditGuard::changed, edit);
         obs_property_set_modified_callback2(sender, EditGuard::changed, edit);
+        obs_property_set_modified_callback2(port, EditGuard::changed, edit);
     }
 
     void tick()
@@ -1224,7 +1239,7 @@ public:
     {
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         std::lock_guard guard(lock);
-        if (!edit.enabled || edit.address_edit || !speed_available_locked() ||
+        if (!edit.enabled || edit.endpoint_edit || !speed_available_locked() ||
             edit.session != remote.session || edit.protocol != remote.protocol ||
             edit.saved.revision != remote.current.revision) return false;
         edit.editing = !edit.editing;
@@ -1241,7 +1256,7 @@ public:
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
         std::lock_guard guard(lock);
         const auto &saved = remote.current;
-        if (edit.editing != apply || edit.address_edit || !edit.enabled || !speed_available_locked() || socket_fd < 0 ||
+        if (edit.editing != apply || edit.endpoint_edit || !edit.enabled || !speed_available_locked() || socket_fd < 0 ||
             !saved.revision || edit.session != remote.session || edit.protocol != remote.protocol ||
             edit.saved.revision != saved.revision ||
             edit.saved.width != saved.width || edit.saved.height != saved.height ||
@@ -1429,7 +1444,8 @@ private:
             }
         }
         if (edits->pending.load()) out.can_start = false;
-        if (!ep.valid()) out.message = "Enter the two private IPv4 addresses on the dedicated network.";
+        if (!fr::valid_port(ep.port)) out.message = "Invalid TCP port. Connection stopped.";
+        else if (!ep.valid()) out.message = "Enter the two private IPv4 addresses on the dedicated network.";
         else if (!shown || !active) out.message = "Inactive. Connection stopped.";
         else if (status.empty()) out.message = "Connecting";
         else if (out.receiving) {
@@ -1446,6 +1462,7 @@ private:
             }
             out.warning = !channels || !differences.empty();
         }
+        if (fr::valid_port(ep.port)) out.message += " · Configured TCP port " + std::to_string(ep.port);
         return out;
     }
 };
@@ -1453,7 +1470,7 @@ private:
 obs_properties_t *properties(void *context)
 {
     auto *props = obs_properties_create();
-    // Avoid connecting to an unintended, partially typed IPv4 address.
+    // Avoid connecting to a partially typed IPv4 address or port.
     obs_properties_set_flags(props, OBS_PROPERTIES_DEFER_UPDATE);
     auto state = context ? static_cast<Receiver *>(context)->display() : Receiver::Display{};
     auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
@@ -1469,7 +1486,17 @@ obs_properties_t *properties(void *context)
     obs_property_text_set_info_word_wrap(trace_info, true);
     auto *local = obs_properties_add_text(props, "local", "Local IPv4 (Mac)", OBS_TEXT_DEFAULT);
     auto *sender = obs_properties_add_text(props, "sender", "Sender IPv4 (Windows)", OBS_TEXT_DEFAULT);
-    if (context) static_cast<Receiver *>(context)->watch_edits(props, local, sender);
+    // AC-124. Keep the exact text until commit. A spin box would silently
+    // clamp invalid input and allow values between 49151 and the legacy port.
+    auto *port = obs_properties_add_text(props, "port", "Sender TCP port", OBS_TEXT_DEFAULT);
+    auto *notice = obs_properties_add_text(props, "port_notice",
+        "Enter 1024–49151 (default 42110). Use 52110 only for older builds. Windows may reserve it. "
+        "Set the same port on Windows separately. OK saves this source even offline. "
+        "Changing ports interrupts video and audio until reconnection. Invalid input stops the connection.",
+        OBS_TEXT_INFO);
+    obs_property_text_set_info_word_wrap(notice, true);
+    obs_property_text_set_info_type(notice, OBS_TEXT_INFO_WARNING);
+    if (context) static_cast<Receiver *>(context)->watch_edits(props, local, sender, port);
     // Only refresh labels. Do not recreate EditGuard, reapply settings or
     // issue a Windows request, even while the user is editing a draft.
     auto *stats = obs_properties_add_button2(props, "stats_refresh", "Refresh statistics",
@@ -1783,6 +1810,12 @@ bool obs_module_load()
     info.type = OBS_SOURCE_TYPE_INPUT;
     info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
     info.get_name = [](void *) { return "FrameRelay"; };
+    info.get_defaults = [](obs_data_t *settings) {
+        // libobs assigns the default's type to the entire item. Never
+        // reinterpret existing user data of a different type as a string.
+        if (!obs_data_has_user_value(settings, "port"))
+            obs_data_set_default_string(settings, "port", std::to_string(fr::port).c_str());
+    };
     info.create = [](obs_data_t *settings, obs_source_t *source) -> void * {
         try {
             auto receiver = std::make_unique<Receiver>(source);

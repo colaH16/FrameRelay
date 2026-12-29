@@ -3,8 +3,21 @@
 #include "../common/handshake.hpp"
 #include "../common/packed.hpp"
 #include <iostream>
+#include <string>
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed at line " << __LINE__ << ": " #x "\n"; return 1; } } while(false)
 int main() {
+    // AC-123. Both UIs and the command line must reject malformed input.
+    static_assert(fr::port == 42110 && fr::legacy_port == 52110);
+    static_assert(fr::parse_port("42110") == fr::port && fr::parse_port(L"52110") == fr::legacy_port);
+    for (uint32_t i = 0; i <= 65536; ++i) {
+        const auto expected = ((i >= 1024 && i <= 49151) || i == 52110) ? i : 0u;
+        CHECK(fr::parse_port(std::to_string(i)) == expected);
+        CHECK(fr::parse_port(std::to_wstring(i)) == expected);
+    }
+    for (const auto *bad : {"", "01024", "+1234", "-1234", "1024 ", " 1024", "1024x", "1024.0",
+                            "4e03", "0x400", "9999999999999999999"})
+        CHECK(!fr::parse_port(bad));
+    CHECK(!fr::parse_port(std::wstring_view(L"1024\0", 5)));
     // AC-012 media rates and sequence gaps
     fr::MediaStats s;
     CHECK(!s.ready);

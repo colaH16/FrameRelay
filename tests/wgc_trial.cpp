@@ -1,5 +1,6 @@
 // AC-037 / AC-038. No GPU, desktop or WinRT required.
 #include "../windows/profile.hpp"
+#include "../windows/capture_error.hpp"
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -54,7 +55,53 @@ static void wgc_options() {
     CHECK(parse(repeated+L" --gpu-trace baseline --frame-trace").invalid);
 }
 
+static void port_options() {
+    CHECK(!parse(L"").portOverride && !parse(L"--profile").portOverride);
+    for (auto number : {1024, 42110, 49151, 52110}) {
+        const auto arg=L"--port "+std::to_wstring(number);
+        const auto plain=parse(arg);
+        CHECK(!plain.invalid && !plain.profile && plain.portOverride==number);
+        for (auto cmd : {L"--profile --probe-none --frame-trace",
+                         L"--profile --wgc-8ms --wgc-trace --gpu-trace baseline --frame-trace",
+                         L"--profile --send-buffer-mib 256 --retry-readback-pair-4ms "
+                         L"--wgc-early-submit --gpu-trace fence --frame-trace",
+                         L"--retry-readback-delayed-4ms"}) {
+            const auto base=parse(cmd);
+            for (const auto& option : {parse(arg+L" "+cmd),parse(cmd+std::wstring(L" ")+arg)}) {
+                CHECK(!option.invalid && option.portOverride==number && option.profile==base.profile);
+                CHECK(option.mode==base.mode && option.probe==base.probe && option.gpuTrace==base.gpuTrace);
+                CHECK(option.sendBufferMib==base.sendBufferMib && option.wgcTrace==base.wgcTrace &&
+                      option.frameTrace==base.frameTrace && option.wgcEarlySubmit==base.wgcEarlySubmit &&
+                      option.retryReadbackPair4ms==base.retryReadbackPair4ms &&
+                      option.retryReadbackDelayed4ms==base.retryReadbackDelayed4ms);
+            }
+        }
+    }
+    const auto middle=parse(L"--profile --port 32001 --send-buffer-mib 256 --frame-trace");
+    CHECK(!middle.invalid && middle.portOverride==32001 && middle.sendBufferMib==256 && middle.frameTrace);
+    for (auto cmd : {L"--port", L"--port ", L"--port  1024", L"--port 1024 ", L"--port 0",
+                     L"--port 1023", L"--port 49152", L"--port 65535", L"--port 42110x",
+                     L"--port +1024", L"--port -1024", L"--port 01024", L"--port 4295009406",
+                     L"--port 42110 --port 42110", L"--port 1024 --profile --port 1025",
+                     L"--port 42110 --self-test", L"--self-test --port 42110", L"--port=42110",
+                     L"--profile--port 42110", L"--profile --port --frame-trace",
+                     L"--profile --send-buffer-mib --port 1024 256",
+                     L"--profile --gpu-trace --port 1024 fence --frame-trace",
+                     L"--profile --gpu-trace fence --port 1024 --frame-trace",
+                     L"--profile --wgc-trace --port 1024 --gpu-trace baseline --frame-trace",
+                     L"--retry-readback-pair-4ms --port 1024 --wgc-early-submit",
+                     L"--port 1024 --wgc-early-submit", L"--port 1024 --profile --gpu-trace fence"}) {
+        const auto bad=parse(cmd);
+        CHECK(bad.invalid && !bad.portOverride && !bad.profile);
+    }
+    const auto denial=automatic::desktop_error("DuplicateOutput1 failed",0x80070005u).diagnostic();
+    for (auto word : {"DXGI", "0x80070005", "locked", "secure screen", "Retrying"})
+        CHECK(denial.find(word)!=std::string::npos);
+    CHECK(automatic::desktop_error("Stage",0x80004005u).diagnostic()=="Stage (HRESULT 0x80004005)");
+}
+
 int main() {
+    port_options();
     wgc_options();
     CHECK(!parse(L"").profile && !parse(L"").invalid);
     CHECK(parse(L"").mode==Mode::interval8);

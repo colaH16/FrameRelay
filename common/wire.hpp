@@ -1,6 +1,7 @@
 // FrameRelay adapts xObsBeam's plane and timestamp model.
 // Copyright (c) 2023-2024 YorVeX. See LICENSE-Beam. Not wire-compatible with Beam.
 #pragma once
+#include "port.hpp"
 #include <bit>
 #include <cstdint>
 #include <initializer_list>
@@ -8,7 +9,6 @@
 
 namespace fr {
 static_assert(std::endian::native == std::endian::little);
-inline constexpr uint16_t port = 52110;
 inline constexpr char hello[] = "FrameRelay/3\n";
 inline constexpr uint32_t signature = 0x33525246;
 enum Kind : uint32_t { None = 0, Video = 1, Audio = 2, Error = 3, Packed = 4, Speed = 5, Blocked = 6 };

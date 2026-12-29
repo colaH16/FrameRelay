@@ -1,9 +1,11 @@
 #pragma once
 // AC-037. Process-local. Set once in wWinMain before starting any worker.
+#include "../common/port.hpp"
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -29,8 +31,9 @@ struct Options {
     bool frameTrace{};
     GpuTrace gpuTrace{}; // Only together with frameTrace.
     bool wgcTrace{}; // Only immediately before the baseline GPU trace.
+    uint16_t portOverride{}; // Zero uses the stored setting. Never persisted.
 };
-constexpr Options parse(std::wstring_view args) noexcept {
+constexpr Options parse_trial(std::wstring_view args) noexcept {
     // AC-076. Once, as the last option of an otherwise valid profile command.
     // Only a first occurrence at the very end passes, so this recurses once.
     constexpr std::wstring_view frames=L" --frame-trace";
@@ -54,7 +57,7 @@ constexpr Options parse(std::wstring_view args) noexcept {
         constexpr std::wstring_view wgc=L" --wgc-trace";
         const bool observe=gpu==GpuTrace::baseline && rest.ends_with(wgc);
         if (observe) rest.remove_suffix(wgc.size());
-        auto options=parse(rest);
+        auto options=parse_trial(rest);
         if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
         // Build 32 allows either GPU trace with a 4 ms retry, but not the WGC trace.
         if ((options.retryReadbackDelayed4ms || options.retryReadbackPair4ms) && observe) return {false,true};
@@ -83,7 +86,7 @@ constexpr Options parse(std::wstring_view args) noexcept {
         if (args!=name && !first && !last) continue;
         Options options;
         if (first || last) {
-            options=parse(first ? args.substr(size+1) : args.substr(0,args.size()-size-1));
+            options=parse_trial(first ? args.substr(size+1) : args.substr(0,args.size()-size-1));
             if (!options.profile || options.probe!=Probe::off) return {false,true};
         }
         options.retryReadback=name==retry;
@@ -98,7 +101,7 @@ constexpr Options parse(std::wstring_view args) noexcept {
     if (const auto at=args.find(flag); at!=args.npos) {
         const auto value=args.substr(at+flag.size());
         const uint32_t mib=value==L"32" ? 32 : value==L"128" ? 128 : value==L"256" ? 256 : 0;
-        auto options=parse(args.substr(0,at));
+        auto options=parse_trial(args.substr(0,at));
         if (!mib || !options.profile) return {false,true};
         options.sendBufferMib=mib;
         return options;
@@ -112,6 +115,39 @@ constexpr Options parse(std::wstring_view args) noexcept {
     if (args == L"--profile --wgc-pool3") return {true, false, Mode::pool3};
     // Never silently run an ambiguous trial as a valid measurement.
     return {false, !args.empty() && args!=L"--self-test", Mode::interval8};
+}
+// AC-126. Extract exactly one standalone --port N before applying the
+// unchanged diagnostic grammar. Never interpret a decorated self-test as a
+// live sender. Keep the ordinary no-override path allocation-free.
+constexpr Options parse(std::wstring_view args) {
+    constexpr std::wstring_view flag=L"--port ";
+    const auto at=args.find(flag);
+    if (at==args.npos) return parse_trial(args);
+    if (args.front()==L' ' || (at && args[at-1]!=L' ') || args.find(flag,at+flag.size())!=args.npos ||
+        args.find(L"--self-test")!=args.npos)
+        return {false,true};
+    const auto value=at+flag.size(), end=args.find(L' ',value);
+    const auto number=fr::parse_port(args.substr(value,end-value));
+    // Do not split a switch from its value or a required adjacent modifier.
+    const auto suffix=end==args.npos ? std::wstring_view{} : args.substr(end+1);
+    if (!number || (end!=args.npos && !suffix.starts_with(L"--")) ||
+        suffix.starts_with(L"--wgc-early-submit"))
+        return {false,true};
+    Options options;
+    if (at==0) {
+        if (end!=args.npos) options=parse_trial(suffix);
+    } else if (end==args.npos) {
+        options=parse_trial(args.substr(0,at-1));
+    } else {
+        const auto prefix=args.substr(0,at);
+        if (prefix.ends_with(L"--wgc-trace ") || prefix.ends_with(L"--gpu-trace baseline ") ||
+            prefix.ends_with(L"--gpu-trace fence ")) return {false,true};
+        std::wstring rest(prefix);
+        rest.append(suffix);
+        options=parse_trial(rest);
+    }
+    if (!options.invalid) options.portOverride=number;
+    return options;
 }
 enum class Status : unsigned {
     absent, baseline, applied, unsupported, mismatch, failed

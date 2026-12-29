@@ -8,6 +8,7 @@
 #include "app_icon.hpp"
 #include "devices.hpp"
 #include "rates.hpp"
+#include "listener.hpp"
 #include "startup.hpp"
 #include "profile_writer.hpp"
 #include "wgc_trial.hpp"
@@ -23,7 +24,6 @@
 #include <string_view>
 #include <thread>
 
-void serve(std::stop_token, std::string local, std::string peer, uint32_t mbps, uint32_t fps) noexcept;
 int self_test();
 
 namespace {
@@ -49,8 +49,11 @@ std::atomic<HWND> window;
 std::mutex status_lock;
 std::wstring current = L"Configure both endpoints to enable capture.";
 std::wstring buffer_state; // Empty unless --send-buffer-mib was given.
+// Owned by the UI. The worker gets a shared reference, never the override.
+fr::Binding listening;
+uint16_t port_override = 0;
 std::jthread worker;
-HWND local_edit, peer_edit, mbps_edit, fps_edit, details, monitor_text, playback_text;
+HWND local_edit, peer_edit, port_edit, port_note, mbps_edit, fps_edit, details, monitor_text, playback_text;
 HWND startup_check, capture_check;
 std::wstring monitor_result, playback_result;
 std::jthread inspector;
@@ -92,6 +95,18 @@ struct Settings {
     // AC-024/025. Use app capture for fullscreen and borderless windows.
     // On by default, including for records saved before the option existed.
     bool app_capture = true;
+    uint16_t port = fr::port;
+
+    uint16_t effective_port() const { return port_override ? port_override : port; }
+
+    sockaddr_in address(const std::wstring& ip) const
+    {
+        sockaddr_in result{};
+        result.sin_family = AF_INET;
+        result.sin_port = htons(effective_port());
+        InetPtonW(AF_INET, ip.c_str(), &result.sin_addr); // Already checked by valid().
+        return result;
+    }
 
     bool rates(std::wstring_view bandwidth, std::wstring_view rate)
     {
@@ -107,25 +122,25 @@ struct Settings {
     bool valid() const
     {
         IN_ADDR a{}, b{};
-        return InetPtonW(AF_INET, local.c_str(), &a) == 1 &&
+        return fr::valid_port(port) && InetPtonW(AF_INET, local.c_str(), &a) == 1 &&
                InetPtonW(AF_INET, peer.c_str(), &b) == 1 &&
                fr::private_ip(ntohl(a.s_addr)) && fr::private_ip(ntohl(b.s_addr)) &&
                a.s_addr != b.s_addr && ntohl(a.s_addr) != INADDR_LOOPBACK &&
                ntohl(b.s_addr) != INADDR_LOOPBACK;
     }
 
-    // "local peer mbps fps flag", flag "1" (app capture) or "0" (desktop).
+    // "local peer mbps fps flag port", flag "1" (app capture) or "0" (desktop).
     std::wstring encode() const
     {
         return local + L" " + peer + L" " + std::to_wstring(mbps) + L" " +
-               std::to_wstring(fps) + (app_capture ? L" 1" : L" 0");
+               std::to_wstring(fps) + (app_capture ? L" 1 " : L" 0 ") + std::to_wstring(port);
     }
 
     bool save() const
     {
         const auto joined = encode();
         // A single value prevents a partial update from mixing two records:
-        // addresses, rates and capture mode are always written together.
+        // addresses, port, rates and capture mode are always written together.
         HKEY key{};
         if (RegCreateKeyExW(HKEY_CURRENT_USER, registry, 0, nullptr, 0, KEY_SET_VALUE,
                             nullptr, &key, nullptr) != ERROR_SUCCESS)
@@ -160,7 +175,13 @@ struct Settings {
             return {};
         if (flag == text.npos)
             return saved; // Legacy record without the option: app capture on.
-        const auto option = text.substr(flag + 1);
+        text.remove_prefix(flag + 1);
+        const auto split_port = text.find(L' ');
+        const auto option = text.substr(0, split_port);
+        if (split_port != text.npos) {
+            saved.port = fr::parse_port(text.substr(split_port + 1));
+            if (!saved.port) return {}; // Only a missing field gets the new default.
+        }
         if (option == L"1")
             saved.app_capture = true;
         else if (option == L"0")
@@ -193,7 +214,7 @@ struct Settings {
     bool same(const Settings& other) const
     {
         return local == other.local && peer == other.peer && mbps == other.mbps &&
-               fps == other.fps && app_capture == other.app_capture;
+               fps == other.fps && app_capture == other.app_capture && port == other.port;
     }
 };
 
@@ -345,6 +366,12 @@ void settings(HWND hwnd)
     }
     SetWindowTextW(local_edit, saved.local.c_str());
     SetWindowTextW(peer_edit, saved.peer.c_str());
+    SetWindowTextW(port_edit, std::to_wstring(saved.port).c_str());
+    if (port_override) {
+        const auto note = L"This run uses --port " + std::to_wstring(port_override) +
+                          L". Restart without --port to use or edit the saved port.";
+        SetWindowTextW(port_note, note.c_str());
+    }
     show_rates(saved.mbps, saved.fps, saved.app_capture, seen);
     show_startup();
     ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -353,7 +380,7 @@ void settings(HWND hwnd)
     inspect_devices(hwnd);
 }
 
-void start(const Settings& pair)
+void start(const Settings& pair, fr::Binding ready = {})
 {
     if (worker.joinable()) {
         worker.request_stop();
@@ -365,14 +392,8 @@ void start(const Settings& pair)
     }
     if (HWND hwnd = window.load())
         PostMessageW(hwnd, update_status, 0, 0);
-    // InetPtonW has already restricted these strings to IPv4 literals.
-    const auto ascii = [](const std::wstring& ip) {
-        std::string out;
-        for (wchar_t c : ip)
-            out.push_back(static_cast<char>(c));
-        return out;
-    };
-    worker = std::jthread(sender, ascii(pair.local), ascii(pair.peer), pair.mbps, pair.fps);
+    listening = ready ? std::move(ready) : fr::listener_for({}, pair.address(pair.local));
+    worker = std::jthread(sender, listening, pair.address(pair.peer));
 }
 
 void save(HWND hwnd)
@@ -390,13 +411,35 @@ void save(HWND hwnd)
                     MB_ICONWARNING);
         return;
     }
+    pair.port = fr::parse_port(read(port_edit));
+    if (!pair.port) {
+        MessageBoxW(hwnd, L"Enter a TCP port from 1024 to 49151 or 52110 for older versions. "
+                          L"Windows may reserve 52110.", title, MB_ICONWARNING);
+        return;
+    }
     if (!pair.rates(read(mbps_edit), read(fps_edit))) {
         MessageBoxW(hwnd, L"Use whole numbers from 1 to 100000 Mbps and 1 to 240 FPS.",
                     title, MB_ICONWARNING);
         return;
     }
     pair.app_capture = capture_checked();
-    switch (commit_local(pair, shown_revision)) {
+    // AC-125. Hold the exclusive socket across the save and the handoff.
+    // A conflict or failed write discards only the candidate.
+    int error = 0;
+    Commit result = Commit::failed;
+    auto ready = fr::reserve_and_save(listening, pair.address(pair.local), error, [&] {
+        result = commit_local(pair, shown_revision);
+        return result == Commit::saved;
+    });
+    if (error) {
+        const auto reason = fr::listen_error(pair.effective_port(), error);
+        const auto text = std::wstring(reason.begin(), reason.end()) +
+                          L" Nothing was changed." +
+                          (port_override ? L" Restart without --port to change the port." : L"");
+        MessageBoxW(hwnd, text.c_str(), title, MB_ICONERROR);
+        return;
+    }
+    switch (result) {
     case Commit::stale: {
         // The Mac changed the settings after this window was filled in. Keep
         // the user's entries; a second Save deliberately applies them.
@@ -421,7 +464,7 @@ void save(HWND hwnd)
         break;
     }
     ShowWindow(hwnd, SW_HIDE);
-    start(pair); // Joins the already invalidated worker without holding rates_lock.
+    start(pair, std::move(ready)); // Joins the already invalidated worker without holding rates_lock.
 }
 
 // Refresh the open window after a remote change, unless the user has edited
@@ -472,32 +515,40 @@ bool controls(HWND hwnd)
     playback_text = add(L"STATIC", L"", 30, 117, 464, 54, 0, SS_NOPREFIX);
     add(L"BUTTON", L"Transmission", 16, 182, 492, 85, 0, BS_GROUPBOX);
     details = add(L"STATIC", L"", 30, 203, 464, 58, 0, SS_NOPREFIX);
-    add(L"STATIC", L"This Windows PC (IPv4)", 16, 282, 236, 20);
-    add(L"STATIC", L"Allowed Mac (IPv4)", 272, 282, 236, 20);
-    local_edit = add(L"EDIT", L"", 16, 302, 236, 24, 201, WS_BORDER | WS_TABSTOP);
-    peer_edit = add(L"EDIT", L"", 272, 302, 236, 24, 202, WS_BORDER | WS_TABSTOP);
-    add(L"STATIC", L"Format selection (Mbps)", 16, 336, 236, 20);
-    add(L"STATIC", L"Target FPS", 272, 336, 236, 20);
-    mbps_edit = add(L"EDIT", L"", 16, 356, 236, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
-    fps_edit = add(L"EDIT", L"", 272, 356, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
-    auto exceed = add(L"STATIC", L"Actual traffic can exceed this value.", 16, 384, 492, 18);
+    add(L"STATIC", L"This Windows PC (IPv4)", 16, 282, 175, 20);
+    add(L"STATIC", L"Allowed Mac (IPv4)", 207, 282, 175, 20);
+    add(L"STATIC", L"Saved TCP port", 398, 282, 110, 20);
+    local_edit = add(L"EDIT", L"", 16, 302, 175, 24, 201, WS_BORDER | WS_TABSTOP);
+    peer_edit = add(L"EDIT", L"", 207, 302, 175, 24, 202, WS_BORDER | WS_TABSTOP);
+    port_edit = add(L"EDIT", L"", 398, 302, 110, 24, 205,
+                    WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | (port_override ? ES_READONLY : 0));
+    port_note = add(L"STATIC", L"Use the default 42110 or enter a port for this PC and the Mac.", 16, 334, 492, 33);
+    auto port_warning = add(L"STATIC",
+        L"Use 1024-49151 or legacy 52110. Windows may reserve 52110.\r\n"
+        L"Match the port in OBS. Switching interrupts video and audio.", 16, 369, 492, 34);
+    add(L"STATIC", L"Format selection (Mbps)", 16, 412, 236, 20);
+    add(L"STATIC", L"Target FPS", 272, 412, 236, 20);
+    mbps_edit = add(L"EDIT", L"", 16, 432, 236, 24, 203, WS_BORDER | WS_TABSTOP | ES_NUMBER);
+    fps_edit = add(L"EDIT", L"", 272, 432, 236, 24, 204, WS_BORDER | WS_TABSTOP | ES_NUMBER);
+    auto exceed = add(L"STATIC", L"Actual traffic can exceed this value.", 16, 460, 492, 18);
     add(L"STATIC", L"Trusted LAN only. Unencrypted screen and audio.\r\n"
                    L"Allowed Mac can view device names and change Mbps, FPS and capture mode.",
-        16, 408, 492, 32);
+        16, 484, 492, 32);
     // AC-024. Saved with Save and listen, not applied on click.
     capture_check = add(L"BUTTON", L"Use app capture for fullscreen and borderless windows",
-                        16, 444, 492, 20, capture_id, WS_TABSTOP | BS_AUTOCHECKBOX);
+                        16, 520, 492, 20, capture_id, WS_TABSTOP | BS_AUTOCHECKBOX);
     if (capture_check)
         SendMessageW(capture_check, BM_SETCHECK, BST_CHECKED, 0);
     auto warning = add(L"STATIC",
                        L"When off, the full desktop is sent, including overlays and notifications.",
-                       34, 464, 474, 18, 0, SS_NOPREFIX);
-    startup_check = add(L"BUTTON", L"Start at sign-in (this Windows user)", 16, 488, 492, 20,
+                       34, 540, 474, 18, 0, SS_NOPREFIX);
+    startup_check = add(L"BUTTON", L"Start at sign-in (this Windows user)", 16, 564, 492, 20,
                         startup_id, WS_TABSTOP | BS_CHECKBOX);
-    auto apply = add(L"BUTTON", L"Save and listen", 370, 514, 138, 30, save_id,
+    auto apply = add(L"BUTTON", L"Save and listen", 370, 590, 138, 30, save_id,
                      WS_TABSTOP | BS_DEFPUSHBUTTON);
-    add(L"BUTTON", L"Exit", 16, 514, 82, 30, quit_id, WS_TABSTOP);
-    return local_edit && peer_edit && mbps_edit && fps_edit && details && apply &&
+    add(L"BUTTON", L"Exit", 16, 590, 82, 30, quit_id, WS_TABSTOP);
+    return local_edit && peer_edit && port_edit && port_note && port_warning &&
+           mbps_edit && fps_edit && details && apply &&
            monitor_text && playback_text && exceed && startup_check && capture_check && warning;
 }
 
@@ -641,7 +692,7 @@ Settings fake_load() { return Settings::checked(fake_text); }
 
 // Keeps applying remote changes, of the rates and the capture option, until
 // a local save invalidates it.
-void fake_serve(std::stop_token stop, std::string, std::string, uint32_t, uint32_t) noexcept
+void fake_serve(std::stop_token stop, fr::Binding, sockaddr_in) noexcept
 {
     for (;;) {
         const auto now = current_rates();
@@ -680,9 +731,20 @@ bool rates_self_test()
     longest.fps = 240;
     longest.app_capture = false;
     bool ok = base.app_capture && longest.encode().size() < 64 &&
-              base.encode() == legacy + L" 1" &&
+              base.encode() == legacy + L" 1 42110" &&
               Settings::decode(longest.encode()).same(longest) &&
               Settings::decode(base.encode()).same(base);
+
+    // AC-123. The old five-field format can also have a non-default mode.
+    auto old = Settings::checked(L"192.168.1.2 192.168.1.3 600 24 0");
+    ok = ok && old.valid() && old.mbps == 600 && old.fps == 24 &&
+         !old.app_capture && old.port == fr::port;
+    for (auto port : {1024, 49151, 52110}) {
+        old.port = static_cast<uint16_t>(port);
+        ok = ok && Settings::checked(old.encode()).same(old);
+    }
+    for (auto bad : {L"", L"0", L"1023", L"49152", L"42110 ", L"42110 1", L"-2000", L"65536"})
+        ok = ok && !Settings::checked(legacy + L" 0 " + bad).valid();
 
     // AC-025. Legacy records migrate on read with app capture on.
     fake_text = L"192.168.1.2 192.168.1.3";
@@ -716,6 +778,8 @@ bool rates_self_test()
     fake_text = legacy + L" 0";
     ok = ok && !save_remote_rates(token, first, 8000, 60, true);
     ok = ok && !save_remote_rates(token, first, 8000, 60, false);
+    fake_text = legacy + L" 1 52110";
+    ok = ok && !save_remote_rates(token, first, 500, 30, true);
     fake_text = legacy + L" 2";
     ok = ok && !save_remote_rates(token, first, 8000, 60, false);
     fake_text = legacy;
@@ -737,7 +801,7 @@ bool rates_self_test()
     // Option-only change persists the full record and bumps the revision once.
     ok = ok && save_remote_rates(token, first, 8000, 60, false) &&
          equal(current_rates(), 8000, 60, 2, false) && fake_writes == 1 &&
-         fake_text == legacy + L" 0";
+         fake_text == legacy + L" 0 42110";
     // Replaying the old expectation is a conflict.
     ok = ok && !save_remote_rates(token, first, 8000, 60, false) &&
          !save_remote_rates(token, first, 500, 30, true);
@@ -748,11 +812,11 @@ bool rates_self_test()
     // A rate change keeps the option and the addresses.
     ok = ok && save_remote_rates(token, second, 500, 30, false) &&
          equal(current_rates(), 500, 30, 3, false) && fake_writes == 2 &&
-         fake_text == L"192.168.1.2 192.168.1.3 500 30 0";
+         fake_text == L"192.168.1.2 192.168.1.3 500 30 0 42110";
     // Rates and option together: one write, one revision.
     ok = ok && save_remote_rates(token, current_rates(), 600, 24, true) &&
          equal(current_rates(), 600, 24, 4, true) && fake_writes == 3 &&
-         fake_text == L"192.168.1.2 192.168.1.3 600 24 1";
+         fake_text == L"192.168.1.2 192.168.1.3 600 24 1 42110";
     // A stopped worker can no longer apply anything.
     live.request_stop();
     ok = ok && !save_remote_rates(token, current_rates(), 700, 30, true) &&
@@ -766,11 +830,11 @@ bool rates_self_test()
     fake_fail = true;
     ok = ok && commit_local(base, 4) == Commit::failed && commit_local(off, 4) == Commit::failed &&
          equal(current_rates(), 600, 24, 4, true) &&
-         fake_text == L"192.168.1.2 192.168.1.3 600 24 1";
+         fake_text == L"192.168.1.2 192.168.1.3 600 24 1 42110";
     fake_fail = false;
     // Local option-only save persists the option and bumps the revision.
     ok = ok && commit_local(off, 4) == Commit::saved && equal(current_rates(), 600, 24, 5, false) &&
-         fake_text == L"192.168.1.2 192.168.1.3 600 24 0" && fake_writes == 4;
+         fake_text == L"192.168.1.2 192.168.1.3 600 24 0 42110" && fake_writes == 4;
     // Saving the same record again does not bump the revision.
     ok = ok && commit_local(off, 5) == Commit::saved && equal(current_rates(), 600, 24, 5, false);
 
@@ -808,6 +872,20 @@ bool rates_self_test()
             worker.join();
         ok = ok && fake_exits == 2;
     }
+
+    // AC-126. A temporary override affects only the address used to bind.
+    // Local and remote writes preserve the saved port across the next launch.
+    listening.reset();
+    port_override = 52110;
+    auto custom_port = base;
+    custom_port.port = 32001;
+    std::stop_source session;
+    ok = ok && commit_local(custom_port, current_rates().revision) == Commit::saved &&
+         fake_load().port == 32001 && ntohs(active.address(active.local).sin_port) == 52110 &&
+         save_remote_rates(session.get_token(), current_rates(), 900, 30, false) &&
+         fake_load().port == 32001 && active.port == 32001 && active.effective_port() == 52110;
+    port_override = 0;
+    ok = ok && fake_load().effective_port() == 32001;
 
     store = real_store;
     sender = real_sender;
@@ -965,7 +1043,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
-        if (std::wcsstr(args, L"--wgc-early-submit"))
+        if (std::wcsstr(args, L"--port"))
+            MessageBoxW(nullptr, L"Invalid command. Use --port once, with a decimal number from 1024 "
+                                 L"to 49151 or legacy 52110, which Windows may reserve. "
+                                 L"Keep the usual diagnostic option order. Nothing was started.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--wgc-early-submit"))
             MessageBoxW(nullptr, L"Invalid early submit command. Nothing was started.\r\n\r\n"
                                  L"Use --wgc-early-submit once, directly after --retry-readback-pair-4ms, "
                                  L"alone or with a live profile. "
@@ -1001,6 +1084,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
                                  L"and --retry-readback-delayed (not with a probe) and then --frame-trace can follow it.", title, MB_ICONERROR);
         return ERROR_INVALID_PARAMETER;
     }
+    port_override = options.portOverride;
     fr::trial::requested = options.mode;
     fr::trial::probe = options.probe;
     fr::trial::gpu_trace = options.gpuTrace;
@@ -1075,7 +1159,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     if (!RegisterClassExW(&wc))
         return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_SYSMENU | WS_CAPTION;
-    RECT box{0, 0, 524, 560};
+    RECT box{0, 0, 524, 636};
     AdjustWindowRect(&box, style, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT,
                                 CW_USEDEFAULT, box.right-box.left, box.bottom-box.top,
@@ -1119,6 +1203,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
         worker.request_stop();
         worker.join();
     }
+    listening.reset();
     if (inspector.joinable()) inspector.join();
     UnregisterClassW(wc.lpszClassName, instance);
     fr::perf::stop_writer();

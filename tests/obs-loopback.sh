@@ -9,6 +9,8 @@ src="$(cd "$(dirname "$0")" && pwd)"
 #   FR_QOS=1                  Keep raised priority (with FR_SPLIT=1)
 #   FR_LARGE_BUFFERS=1        Keep large buffers (with FR_SPLIT=1)
 #   FR_DEFAULTS=1             Keep all three without clicking anything
+# FR_PORTS=1 FR_CONTROL=1 also tests offline storage, concurrent sources and
+# live changes on loopback TCP ports 42110, 42111 and 52110 before media.
 # FR_TEST_FALLBACK=1 builds the plugin with the simulated faults and
 # FR_LARGE_REDUCED=1, which caps the receive buffer request at 4 MiB.
 if [[ ${FR_TEST_FALLBACK:-} == 1 ]]; then

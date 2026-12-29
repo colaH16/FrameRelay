@@ -28,4 +28,12 @@ public:
               std::to_string(expected_h)) {}
     std::string diagnostic() const { return what(); }
 };
+// AC-127. The HRESULT does not identify which desktop is active. Keep
+// window capture diagnostics and the desktop reconnect path unchanged.
+inline CaptureError desktop_error(Label stage, uint32_t hr)
+{
+    if (hr == 0x80070005u)
+        return CaptureError("DXGI screen access denied. Windows may be locked or showing a secure screen. Retrying on reconnect", hr);
+    return CaptureError(stage, hr);
+}
 } // namespace automatic

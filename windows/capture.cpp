@@ -805,6 +805,8 @@ struct Capture::Impl {
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
             fail("GPU device removed or reset; recreate the capture",
                 device->GetDeviceRemovedReason());
+        if (!window)
+            throw automatic::desktop_error(what, static_cast<uint32_t>(hr));
         fail(what, hr);
     }
 

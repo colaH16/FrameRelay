@@ -26,6 +26,7 @@
 #include "window_sample.hpp"
 #include "../common/wire.hpp"
 #include "negotiate.hpp"
+#include "listener.hpp"
 #include "control.hpp"
 #include "devices.hpp"
 #include "rates.hpp"
@@ -75,14 +76,6 @@ struct Timer {
     }
 };
 uint64_t now() { return fr::qpc_ns(); }
-sockaddr_in endpoint(const std::string& ip) {
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(fr::port);
-    if (InetPtonA(AF_INET,ip.c_str(),&a.sin_addr)!=1 || !fr::private_ip(ntohl(a.sin_addr.s_addr)))
-        throw std::runtime_error("Select a private IPv4 interface and peer.");
-    return a;
-}
 void check_route(const sockaddr_in& local,const sockaddr_in& peer) {
     MIB_IPFORWARDROW route{};
     if (GetBestRoute(peer.sin_addr.s_addr,local.sin_addr.s_addr,&route)!=NO_ERROR ||
@@ -741,21 +734,25 @@ void handle_client(std::stop_token stop, SOCKET fd,const sockaddr_in& local,cons
         shutdown(fd,SD_SEND);
     }
 }
-void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr_in& peer) {
-    Socket listener{socket(AF_INET,SOCK_STREAM,IPPROTO_TCP)};
-    BOOL exclusive=TRUE;
-    if (listener.fd==INVALID_SOCKET ||
-        setsockopt(listener.fd,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<char*>(&exclusive),sizeof(exclusive)) ||
-        bind(listener.fd,reinterpret_cast<const sockaddr*>(&local),sizeof(local)) || listen(listener.fd,1))
-        throw std::runtime_error("Cannot listen on selected IPv4 address, TCP 52110. Retrying.");
-    status("Waiting for OBS on selected LAN");
+void listen_for_obs(std::stop_token stop,fr::Listener& listener,const sockaddr_in& peer) {
+    const auto& local=listener.local;
+    if (!fr::private_ip(ntohl(peer.sin_addr.s_addr)))
+        throw std::runtime_error("Select a private IPv4 interface and peer.");
+    const auto number=ntohs(local.sin_port);
+    SOCKET listening=INVALID_SOCKET;
+    if (const int error=listener.ensure(listening))
+        throw std::runtime_error(fr::listen_error(number,error)+" Retrying.");
+    status("Waiting for OBS on selected LAN, TCP "+std::to_string(number));
     while (!stop.stop_requested()) {
-        WSAPOLLFD p{listener.fd,POLLRDNORM,0};
+        WSAPOLLFD p{listening,POLLRDNORM,0};
         int result=WSAPoll(&p,1,200);
         if (!result) continue;
-        if (result<0 || !(p.revents&POLLRDNORM)) throw std::runtime_error("Listener interrupted. Retrying.");
+        if (result<0 || !(p.revents&POLLRDNORM)) {
+            listener.interrupted();
+            throw std::runtime_error("Listener interrupted. Retrying.");
+        }
         sockaddr_in remote{}; int len=sizeof(remote);
-        Socket client{accept(listener.fd,reinterpret_cast<sockaddr*>(&remote),&len)};
+        Socket client{accept(listening,reinterpret_cast<sockaddr*>(&remote),&len)};
         if (client.fd==INVALID_SOCKET || remote.sin_addr.s_addr!=peer.sin_addr.s_addr) continue;
         std::stop_callback interrupt(stop,[fd=client.fd]{ shutdown(fd,SD_BOTH); });
         try { handle_client(stop,client.fd,local,peer); }
@@ -767,11 +764,11 @@ void listen_for_obs(std::stop_token stop,const sockaddr_in& local,const sockaddr
     }
 }
 }
-void serve(std::stop_token stop,std::string local,std::string peer,uint32_t,uint32_t) noexcept {
+void serve(std::stop_token stop,fr::Binding listener,sockaddr_in peer) noexcept {
     while (!stop.stop_requested()) {
         try {
             Com com;
-            listen_for_obs(stop,endpoint(local),endpoint(peer));
+            listen_for_obs(stop,*listener,peer);
         } catch (const std::exception& e) {
             status(e.what());
             for (int i=0;i<20 && !stop.stop_requested();++i) std::this_thread::sleep_for(100ms);

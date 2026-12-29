@@ -18,7 +18,7 @@ SenderRates current_rates();
 
 // Atomically applies new rates and capture mode when `expected` still
 // matches the active rates, capture mode and revision and the persisted
-// record is unchanged. The record (addresses, rates and capture mode) is
+// record is unchanged. The record (addresses, port, rates and capture mode) is
 // written as one value. Returns true for an applied change or a no-op (same
 // rates and mode); false for a conflict, invalid values, a save failure, or
 // when `stop` shows this worker was superseded.

@@ -359,6 +359,7 @@ static void expect_label(obs_source_t *src,const char *key,const char *expected)
     for(int i=0;i<100;i++) {
         auto *props=obs_source_properties(src);
         bool found=prop(props,key).find(expected)!=std::string::npos;
+        if (i==99 && !found) std::fprintf(stderr,"Expected %s in %s, got %s\n",expected,key,prop(props,key).c_str());
         obs_properties_destroy(props);
         if(found)return;
         usleep(10000);
@@ -999,6 +1000,140 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     require(!poll(&unexpected,1,100),"automatic replay or stale click");
     return fd;
 }
+// AC-123/124. A legacy scene lacks a port. Test its new default alongside
+// an independent source with offline edits, reload and live port changes.
+static int loopback_socket(uint16_t port) {
+    int fd=socket(AF_INET,SOCK_STREAM,0),one=1;
+    sockaddr_in addr{};
+    addr.sin_family=AF_INET;
+    addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    addr.sin_port=htons(port);
+    require(fd>=0 && !setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one) &&
+            !bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof addr),"bind loopback port");
+    return fd;
+}
+static void exercise_ports(int standard) {
+    require(v6 && !getenv("FR_LEGACY"),"FR_PORTS needs protocol 6 (FR_CONTROL=1)");
+    const int custom=loopback_socket(42111),legacy=loopback_socket(fr::legacy_port);
+    require(!listen(legacy,1),"listen on legacy port");
+    auto activate=[](obs_source_t *src) {
+        require(src,"create port fixture");
+        obs_source_inc_showing(src);
+        obs_source_inc_active(src);
+    };
+    auto remove=[](obs_source_t *src) {
+        obs_source_dec_active(src);
+        obs_source_dec_showing(src);
+        obs_source_release(src);
+    };
+    auto commit=[](obs_source_t *src,const char *value) {
+        auto *change=obs_data_create();
+        obs_data_set_string(change,"port",value);
+        obs_source_update(src,change);
+        obs_data_release(change);
+    };
+    auto *data=obs_data_create();
+    obs_data_set_string(data,"local","127.0.0.1");
+    obs_data_set_string(data,"sender","127.0.0.1");
+    obs_data_set_int(data,"unrelated",17);
+    auto *other=obs_source_create("framerelay","Old scene",data,nullptr);
+    obs_data_release(data);
+    data=obs_data_create();
+    obs_data_set_string(data,"local","127.0.0.1");
+    obs_data_set_string(data,"sender","127.0.0.1");
+    obs_data_set_int(data,"unrelated",17);
+    obs_data_set_int(data,"port",42110); // A malformed saved type must never select a port.
+    auto *src=obs_source_create("framerelay","Bad port",data,nullptr);
+    obs_data_release(data);
+    activate(src);
+    expect_label(src,"status","Invalid TCP port");
+    commit(src,"42111"); // Bound but not listening. No unintended service can answer.
+    // A local firewall can silently drop the SYN instead of returning RST.
+    bool offline=false;
+    for (int i=0; i<250 && !offline; ++i) {
+        auto *props=obs_source_properties(src);
+        const auto message=prop(props,"status");
+        obs_properties_destroy(props);
+        offline=message.starts_with("Connection refused") || message.starts_with("Connection timed out");
+        if (!offline) usleep(10000);
+    }
+    require(offline,"unavailable port must fail offline");
+    expect_label(src,"status","Configured TCP port 42111");
+    pollfd idle[]={{standard,POLLIN,0},{legacy,POLLIN,0}};
+    require(!poll(idle,2,1150),"port mismatch fell back to another listener");
+    auto *saved=obs_source_get_settings(src);
+    auto *copy=obs_data_create_from_json(obs_data_get_json(saved));
+    obs_data_release(saved);
+    remove(src);
+    obs_wait_for_destroy_queue();
+    require(copy && std::string_view(obs_data_get_string(copy,"port"))=="42111" &&
+            obs_data_get_int(copy,"unrelated")==17,"offline port persistence");
+    src=obs_source_create("framerelay","Restored",copy,nullptr);
+    obs_data_release(copy);
+    require(!listen(custom,1),"listen on custom port");
+    activate(other);
+    activate(src);
+    int peer=connect_client(standard);
+    int fd=connect_client(custom);
+    require(peer>=0 && fd>=0,"default and saved ports");
+    expect_label(other,"status","Configured TCP port 42110");
+    auto *old=obs_source_get_settings(other);
+    require(std::string_view(obs_data_get_string(old,"port"))=="42110" &&
+            obs_data_get_int(old,"unrelated")==17,"default migration");
+    obs_data_release(old);
+    auto ready=[&] {
+        report(fd,{fr::Snapshot,0,1,4000,60,width,height,{},{}});
+        inject(fd,false,2,true);
+        expect_label(src,"status","Receiving");
+        expect_label(src,"remote_rates","4000 Mbps");
+    };
+    ready();
+    auto *edit=obs_source_properties(src);
+    auto *field=obs_properties_get(edit,"port");
+    require(field && obs_property_text_type(field)==OBS_TEXT_DEFAULT &&
+            (obs_properties_get_flags(edit)&OBS_PROPERTIES_DEFER_UPDATE),"deferred port input");
+    for(auto word:{"42110","52110","reserve","offline","video and audio"})
+        require(prop(edit,"port_notice").find(word)!=std::string::npos,"port instructions");
+    require(obs_property_button_clicked(obs_properties_get(edit,"speed"),src),"arm on custom port");
+    auto *draft=obs_source_get_settings(src);
+    obs_data_set_string(draft,"port","52110");
+    obs_property_modified(field,draft);
+    require(!enabled(edit,"remote_refresh") && !enabled(edit,"speed_confirm") &&
+            !obs_property_button_clicked(obs_properties_get(edit,"speed_confirm"),src) &&
+            !enabled(edit,"rx_start") && switches_off(edit),"draft port interlocks");
+    expect_label(src,"status","Configured TCP port 42111");
+    pollfd pending[]={{legacy,POLLIN,0},{fd,POLLIN,0}};
+    require(!poll(pending,2,100),"draft port affected live session");
+    obs_data_set_string(draft,"port","42111");
+    obs_property_modified(field,draft);
+    obs_data_release(draft);
+    require(obs_property_button_clicked(obs_properties_get(edit,"speed"),src),"rearm after discard");
+    commit(src,"52110");
+    expect_disconnect(fd,1500);
+    fd=connect_client(legacy);
+    require(fd>=0,"manual legacy port");
+    expect_label(src,"status","Configured TCP port 52110");
+    auto *fresh=obs_source_properties(src);
+    require(!obs_properties_get(fresh,"remote_rates"),"previous remote settings leaked");
+    obs_properties_destroy(fresh);
+    ready(); // Same settings, different session. Old callbacks must still fail.
+    require(!obs_property_button_clicked(obs_properties_get(edit,"remote_refresh"),src) &&
+            !obs_property_button_clicked(obs_properties_get(edit,"speed_confirm"),src),
+            "stale control after port change");
+    obs_properties_destroy(edit);
+    commit(src,"");
+    expect_disconnect(fd,1500);
+    expect_label(src,"status","Invalid TCP port");
+    pollfd all[]={{standard,POLLIN,0},{custom,POLLIN,0},{legacy,POLLIN,0},{peer,POLLIN,0}};
+    require(!poll(all,4,150),"empty port selected a fallback or affected the other source");
+    remove(src);
+    remove(other);
+    expect_disconnect(peer,1500);
+    close(custom);
+    close(legacy);
+    std::puts("Per-source TCP ports, offline save, live change and session isolation passed.");
+}
+
 int main(int argc,char **argv) {
     if(argc!=4)return 2;
     const auto trace_dir=trace_directory(argv[1]);
@@ -1028,15 +1163,11 @@ int main(int argc,char **argv) {
                       sdr_output?VIDEO_CS_709:VIDEO_CS_2100_PQ,VIDEO_RANGE_PARTIAL,OBS_SCALE_BILINEAR};
     if(!obs_reset_audio(&ai)||obs_reset_video(&vi))return 4;
     obs_set_video_levels(300,1000);
-    int srv=socket(AF_INET,SOCK_STREAM,0),one=1;
-    sockaddr_in addr{};
-    addr.sin_family=AF_INET;
-    addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    addr.sin_port=htons(fr::port);
-    setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
-    if(bind(srv,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))||listen(srv,1))return 5;
+    int srv=loopback_socket(fr::port);
+    if(listen(srv,1))return 5;
     obs_module_t *mod=nullptr;
     if(obs_open_module(&mod,argv[1],argv[2])||!obs_init_module(mod))return 6;
+    if(getenv("FR_PORTS") && !std::strcmp(getenv("FR_PORTS"),"1"))exercise_ports(srv);
     auto *d=obs_data_create();
     obs_data_set_string(d,"local","127.0.0.1");
     obs_data_set_string(d,"sender","127.0.0.1");

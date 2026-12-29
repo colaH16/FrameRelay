@@ -1,6 +1,7 @@
 // AC-013–017. Exercise the same Windows greeting handler without linking any
 // capture, audio or tray code. Both ends are IPv4 loopback on an OS-chosen port.
 #include "../windows/negotiate.hpp"
+#include "../windows/listener.hpp"
 #include "../windows/control.hpp"
 #include "../windows/send_buffer.hpp"
 #include <cstdio>
@@ -44,6 +45,63 @@ void loopback(Test test)
     Socket server{accept(listener.fd, nullptr, nullptr)};
     require(server.fd != INVALID_SOCKET, "loopback accept failed");
     test(client.fd,server.fd);
+}
+
+// AC-125. Real exclusive listeners and a live connection on loopback.
+// The OS selects ports here so this does not depend on a free default port.
+void listener_changes()
+{
+    sockaddr_in requested{};
+    requested.sin_family = AF_INET;
+    requested.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int error = 0;
+    auto current = fr::reserve_and_save({}, requested, error, [] { return true; });
+    SOCKET fd = INVALID_SOCKET;
+    require(current && !error && !current->ensure(fd), "missing prepared listener");
+    sockaddr_in occupied{};
+    auto* address = reinterpret_cast<sockaddr*>(&occupied);
+    int len = sizeof(occupied);
+    require(!getsockname(fd, address, &len) && occupied.sin_port, "missing assigned port");
+    Socket client{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    require(!connect(client.fd, address, len), "prepared listener did not accept");
+    Socket server{accept(fd, nullptr, nullptr)};
+    require(server.fd != INVALID_SOCKET, "loopback accept failed");
+
+    int writes = 0;
+    const auto save = [&] { ++writes; return true; };
+    // A separate bind to the assigned number must fail before persistence.
+    auto conflict = fr::reserve_and_save(current, occupied, error, save);
+    require(!conflict && (error == WSAEADDRINUSE || error == WSAEACCES) && !writes,
+            "conflicting listener saved");
+    auto invalid = requested;
+    invalid.sin_addr.s_addr = htonl(INADDR_ANY);
+    require(!fr::reserve_and_save(current, invalid, error, save) &&
+            error == WSAEADDRNOTAVAIL && !writes, "wildcard listener saved");
+
+    // Reserve another OS-assigned socket, then reject the write. Also fail
+    // a save that would reuse the current socket. Keep serving in both cases.
+    const auto fail = [&] { ++writes; return false; };
+    require(!fr::reserve_and_save({}, requested, error, fail) && !error && writes == 1,
+            "failed write kept a new listener");
+    require(!fr::reserve_and_save(current, requested, error, fail) && !error && writes == 2,
+            "failed write lost the old listener");
+    write_all(server.fd, "live", 4);
+    char data[4]{};
+    require(recv(client.fd, data, 4, MSG_WAITALL) == 4 && std::string_view(data, 4) == "live",
+            "active connection interrupted");
+    auto reuse = fr::reserve_and_save(current, requested, error, save);
+    SOCKET after = INVALID_SOCKET;
+    require(reuse == current && !error && writes == 3 && !reuse->ensure(after) && fd == after,
+            "same listener was rebound");
+    Socket another{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    require(!connect(another.fd, address, len), "listener stopped accepting");
+    Socket accepted{accept(after, nullptr, nullptr)};
+    require(accepted.fd != INVALID_SOCKET, "lost listener after save");
+    const auto denied = fr::listen_error(52110, WSAEACCES);
+    const auto busy = fr::listen_error(42110, WSAEADDRINUSE);
+    require(denied.find("52110 (10013) Access denied") != std::string::npos &&
+            busy.find("42110 (10048) Address already in use") != std::string::npos,
+            "listener errors indistinguishable");
 }
 
 void greeting(SOCKET client, SOCKET server, std::string_view request, int expected, bool allowed)
@@ -269,6 +327,7 @@ int main()
         verify("FrameRelay/3\n", 0, false);
         verify("FrameRelay/4\n", 0, false);
         verify("FrameRelay/5\n", 0, false);
+        listener_changes();
         commands();
         send_buffers();
         labels();
