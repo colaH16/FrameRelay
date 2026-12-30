@@ -1144,7 +1144,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
-        if (std::wcsstr(args, L"--port"))
+        if (std::wcsstr(args, L"--wgc-early-followup") && std::wcsstr(args, L"--early-window-trace"))
+            MessageBoxW(nullptr, L"--wgc-early-followup and --early-window-trace cannot be used together, in any order. "
+                                 L"A second early submission would cut the traced window short. "
+                                 L"Remove one of them. Nothing was started.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--port"))
             MessageBoxW(nullptr, L"Invalid command. Use --port once, with a decimal number from 1024 "
                                  L"to 49151 or legacy 52110, which Windows may reserve. "
                                  L"Keep the usual diagnostic option order. Nothing was started.",
@@ -1158,6 +1163,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
                                  L"and can also come first or before the send buffer option. "
                                  L"Keep the three trace options last, in this order. --port N can come first or last. "
                                  L"Other retries, probes, --wgc-trace and --gpu-trace baseline are incompatible.",
+                        title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--wgc-early-followup"))
+            MessageBoxW(nullptr, L"Invalid early follow-up command. Nothing was started.\r\n\r\n"
+                                 L"Use --retry-readback-pair-4ms --wgc-early-submit --wgc-early-followup once, "
+                                 L"together and in this order, alone or with a live profile. "
+                                 L"With --profile, --gpu-trace baseline or fence can follow, directly before a final --frame-trace. "
+                                 L"Other retries, probes, --wgc-trace and --early-window-trace are incompatible.",
                         title, MB_ICONERROR);
         else if (std::wcsstr(args, L"--wgc-early-submit"))
             MessageBoxW(nullptr, L"Invalid early submit command. Nothing was started.\r\n\r\n"
@@ -1204,6 +1216,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     fr::readback::delayed = options.retryReadbackDelayed || fr::readback::four_ms;
     fr::readback::requested = options.retryReadback || fr::readback::delayed;
     fr::early::requested = options.wgcEarlySubmit && fr::readback::paired;
+    fr::early::followup = options.wgcEarlyFollowup && fr::early::requested;
     if (std::wcscmp(args, L"--self-test") == 0) {
         // AC-006. Exercise the settings decoder without touching HKCU.
         const auto legacy = Settings::decode(L"local peer");

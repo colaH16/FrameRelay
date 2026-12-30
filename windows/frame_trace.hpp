@@ -133,6 +133,13 @@ struct FrameTick {
     // Whether image_id and sent_id came from an early submission, and the early
     // submission among discarded_id1..3.
     Cell image_pre=absent, sent_pre=absent, pre_discarded=absent;
+    // Build 39. Written only with the follow-up option. The pre_* cells describe
+    // the one attempt of the wait at either depth. follow_eligible tells whether
+    // it was a follow-up and follow_first the tick of the first submission it
+    // follows. follow_skip is why no follow-up was submitted, as early::Skip. It
+    // is blank after one and if the previous tick had no early submission.
+    // pre_depth is the depth of the job that reached the GPU queue, 0 for none.
+    Cell follow_eligible=absent, follow_first=absent, follow_skip=absent, pre_depth=absent;
 
     // Before the wait. Stays as it is if the wait never drains the pool.
     void offered(const fr::early::Opportunity& chance,bool enabled) noexcept {
@@ -141,9 +148,20 @@ struct FrameTick {
         if (chance.known()) pre_origin=cell(chance.tick);
         pre_skip=cell(chance.eligible() ? fr::early::Skip::no_drain : chance.skip);
         pre_submitted=0;
+        const bool follows=chance.eligible() && chance.depth==2;
+        follow_eligible=follows;
+        pre_depth=0;
+        if (follows) {
+            follow_first=cell(chance.tick);
+            follow_skip=pre_skip;
+        } else if (!chance.known() || chance.follow!=fr::early::Skip::no_send) {
+            follow_skip=cell(chance.known() ? chance.follow : chance.skip);
+        }
     }
     void decided(const fr::early::Attempt& a,uint64_t due_ns) noexcept {
         pre_skip=a.submitted() ? absent : cell(a.skip);
+        if (follow_eligible==1) follow_skip=pre_skip;
+        pre_depth=cell(uint64_t{a.depth});
         pre_drain_slack=cell(due_ns)-cell(a.drained);
         if (a.checked) pre_copy_slack=cell(due_ns)-cell(a.checked);
         if (!a.begin) return;
@@ -256,6 +274,10 @@ struct FrameTick {
         put("","pre_slot",pre_slot); put("","pre_job",pre_job);
         put("","image_pre",image_pre); put("","sent_pre",sent_pre);
         put("","pre_discarded_id",pre_discarded);
+        // Appended in build 39. Also fixed for the whole process.
+        if (!fr::early::followup) return;
+        put("","follow_eligible",follow_eligible); put("","follow_first_tick",follow_first);
+        put("","follow_skip",follow_skip); put("","pre_depth",pre_depth);
     }
 };
 static_assert(std::is_trivially_copyable_v<FrameTick>);

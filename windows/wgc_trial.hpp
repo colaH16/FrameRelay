@@ -28,6 +28,7 @@ struct Options {
     bool retryReadbackDelayed4ms{};
     bool retryReadbackPair4ms{}; // At most one retry option.
     bool wgcEarlySubmit{}; // Only together with retryReadbackPair4ms.
+    bool wgcEarlyFollowup{}; // Only together with wgcEarlySubmit.
     bool frameTrace{};
     GpuTrace gpuTrace{}; // Only together with frameTrace.
     bool wgcTrace{}; // Only immediately before the baseline GPU trace.
@@ -67,7 +68,8 @@ constexpr Options parse_trial(std::wstring_view args) noexcept {
         if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
         // Build 32 allows either GPU trace with a 4 ms retry, but not the WGC trace.
         if ((options.retryReadbackDelayed4ms || options.retryReadbackPair4ms) && observe) return {false,true};
-        if (window && !options.wgcEarlySubmit) return {false,true};
+        // AC-148. A follow-up would end the window of the first submission.
+        if (window && (!options.wgcEarlySubmit || options.wgcEarlyFollowup)) return {false,true};
         options.earlyWindowTrace=window;
         options.frameTrace=true;
         options.gpuTrace=gpu;
@@ -81,12 +83,14 @@ constexpr Options parse_trial(std::wstring_view args) noexcept {
     // Build 35. The modifier exists only directly behind its retry option, as one
     // name. A duplicate or any other position is unknown and therefore invalid.
     constexpr std::wstring_view early4=L"--retry-readback-pair-4ms --wgc-early-submit";
+    // AC-143/151. The same rule for the follow-up, directly behind early submission.
+    constexpr std::wstring_view follow4=L"--retry-readback-pair-4ms --wgc-early-submit --wgc-early-followup";
     // Reject duplicates before recursing, so input length never sets the depth.
     // All retry names start the same way, so this also rejects using them together.
     if (const auto at=args.find(retry);
         at!=args.npos && args.find(retry,at+retry.size())!=args.npos)
         return {false,true};
-    for (const auto name:{early4,retry,late,late4,pair4}) { // The longer name first.
+    for (const auto name:{follow4,early4,retry,late,late4,pair4}) { // The longer name first.
         const auto size=name.size();
         const bool longer=args.size()>size;
         const bool first=longer && args.starts_with(name) && args[size]==L' ';
@@ -100,8 +104,9 @@ constexpr Options parse_trial(std::wstring_view args) noexcept {
         options.retryReadback=name==retry;
         options.retryReadbackDelayed=name==late;
         options.retryReadbackDelayed4ms=name==late4;
-        options.retryReadbackPair4ms=name==pair4 || name==early4;
-        options.wgcEarlySubmit=name==early4;
+        options.wgcEarlyFollowup=name==follow4;
+        options.wgcEarlySubmit=name==early4 || name==follow4;
+        options.retryReadbackPair4ms=name==pair4 || options.wgcEarlySubmit;
         return options;
     }
     // The send buffer option is last and can follow any one profile trial.
@@ -139,7 +144,7 @@ constexpr Options parse(std::wstring_view args) {
     // Do not split a switch from its value or a required adjacent modifier.
     const auto suffix=end==args.npos ? std::wstring_view{} : args.substr(end+1);
     if (!number || (end!=args.npos && !suffix.starts_with(L"--")) ||
-        suffix.starts_with(L"--wgc-early-submit"))
+        suffix.starts_with(L"--wgc-early-submit") || suffix.starts_with(L"--wgc-early-followup"))
         return {false,true};
     Options options;
     if (at==0) {

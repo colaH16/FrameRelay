@@ -319,7 +319,8 @@ struct Capture::Impl {
     // Build 35. Facts of the last next() and of the wait after it.
     const uint64_t id = capture_ids.fetch_add(1, std::memory_order_relaxed) + 1;
     fr::early::Work work;
-    bool earlySubmitted = false;
+    // Build 39. Depth of the job that the current wait queued, 0 for none.
+    unsigned earlyDepth = 0;
     bool ready = false;
     bool probePacked=false, probeSeen=false;
     bool submittedAny = false;
@@ -1105,7 +1106,6 @@ struct Capture::Impl {
             auto* stats=fr::perf::active;
             const auto start=stats ? fr::perf::clock_ns() : 0;
             taken=true;
-            earlySubmitted=true;
             // Build 38. Opens before any of the work and ends with later polls.
             if (observed) observed->begin(signal ? &signal->early : nullptr,frames.current());
             frames.begin_pre();
@@ -1124,6 +1124,7 @@ struct Capture::Impl {
                 ++sourceId;
             }
             submit();
+            earlyDepth=gate.depth();
             if (observed) observed->submitted();
             frames.end_pre();
             return Skip::none;
@@ -1131,6 +1132,8 @@ struct Capture::Impl {
             // Never continue with a half finished submission. The next poll
             // rethrows this and the capture is discarded as usual.
             if (taken) {
+                // The ring was empty. A job in it was queued by this call.
+                if (pending) earlyDepth=gate.depth();
                 if (observed) observed->close(fr::perf::EarlyWindowEnd::submit_failed);
                 frames.end_pre();
                 gpu.finish(context.Get(),false);
@@ -1306,7 +1309,7 @@ struct Capture::Impl {
     {
         pass.begin();
         work={};
-        work.early=std::exchange(earlySubmitted,false);
+        work.early=std::exchange(earlyDepth,0u);
         frames.enter();
         // AC-041. Never enter desktop duplication or the copy/pack/readback
         // path in a probe, even when diagnostics are unavailable.
@@ -1392,6 +1395,7 @@ void Capture::prepare_window() noexcept { impl_->prepare_window(); }
 uint64_t Capture::capture_id() const noexcept { return impl_->id; }
 bool Capture::holds_frame() const noexcept { return bool(impl_->candidate.peek()); }
 fr::early::Work Capture::early_work() const noexcept { return impl_->early_work(); }
+unsigned Capture::early_depth() const noexcept { return impl_->earlyDepth; }
 fr::early::Skip Capture::submit_early(const fr::early::Gate& gate) noexcept { return impl_->submit_early(gate); }
 
 uint32_t Capture::width() const { return impl_->width; }

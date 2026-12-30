@@ -700,6 +700,23 @@ Existing logs, capture decisions and the wire format stay the same. Exit the
 sender normally before reading the files.
 See [format, analysis and limits](docs/early-window-trace.md).
 
+### Allow a follow-up early submission (experimental, Windows build 39)
+
+After a first early submission was sent and the regular poll of that tick
+found no frame, this option allows one more early submission before the next tick.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-pair-4ms --wgc-early-submit --wgc-early-followup --gpu-trace fence --frame-trace
+python windows/compare_followup.py --off A.frames.tsv --on B.frames.tsv
+```
+
+It is off by default and never saved. Set Target FPS to 60 and enable app
+capture. Keep the option directly after `--wgc-early-submit`. It cannot be
+combined with `--early-window-trace`. A follow-up never leads to another one
+and needs the same 12 ms. The additional GPU job can compete with the game.
+Without the option, submissions and trace formats stay the same.
+See [conditions, trace columns and comparison](docs/early-followup.md).
+
 ### Trace WGC notifications (experimental, Windows build 29)
 
 Compare the GPU baseline above with a separate run using this command.
@@ -894,7 +911,9 @@ final `--frame-trace` (build 26). For live capture, build 28 also accepts
 Build 29 allows `--wgc-trace` directly before `--gpu-trace baseline` for live
 capture. The 4 ms readback mode excludes the WGC notification trace and, before
 build 32, the fence trace. Build 38 allows `--early-window-trace` directly
-before `--gpu-trace fence` together with `--wgc-early-submit`.
+before `--gpu-trace fence` together with `--wgc-early-submit`. Build 39 allows
+`--wgc-early-followup` directly after `--wgc-early-submit`, but not together
+with `--early-window-trace`.
 Other combinations and unrecognized arguments exit with code 87
 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the

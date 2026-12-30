@@ -406,6 +406,7 @@ bool capture_loop(Session& session) {
     const bool early_watched=fr::readback::active(fr::readback::requested,fps) &&
         fr::readback::paired && !synthetic;
     const bool early_enabled=early_watched && fr::early::requested;
+    const bool early_followup=early_enabled && fr::early::followup; // Build 39.
     fr::early::Opportunity opportunity;
     // Build 38. Only observes. Destroyed before the capture on every way out.
     std::optional<fr::perf::EarlyWindow> early_window;
@@ -673,7 +674,7 @@ bool capture_loop(Session& session) {
             // never the diagnostic sample.
             if (early_watched && video.opened)
                 opportunity=fr::early::after_send(video.driver->early_work(),tick!=expected,
-                                                  tick,video.driver->capture_id());
+                                                  tick,video.driver->capture_id(),early_followup);
             if (trace) {
                 // The ordinal is known only if this packet entered the packet trace.
                 trace->row.sent(synthetic ? FrameOutcome::synthetic :

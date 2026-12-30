@@ -81,6 +81,9 @@ public:
     bool holds_frame() const noexcept;
     fr::early::Work early_work() const noexcept;
     fr::early::Skip submit_early(const fr::early::Gate& gate) noexcept;
+    // Build 39. Depth of the job that submit_early() queued since the last
+    // next(), also if it then failed. Zero if nothing was queued.
+    unsigned early_depth() const noexcept;
 
     // Cheap-ish periodic check that the source still matches this instance:
     // primary display identity, size, rotation and color space for the desktop;

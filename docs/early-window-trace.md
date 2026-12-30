@@ -26,7 +26,8 @@ commands above for comparisons. The parser also accepts these variations:
 `--early-window-trace --gpu-trace fence --frame-trace` stays in this order
 after all other options except `--port`. Other combinations are refused with
 exit code 87. So is a saved Target FPS other than 60 or app capture turned
-off. Desktop capture produces no rows.
+off. Desktop capture produces no rows. Build 39 also refuses this trace
+together with [`--wgc-early-followup`](early-followup.md), in any order.
 
 Exit the sender normally. The extra `.early.tsv` file is written to
 `%LOCALAPPDATA%\FrameRelay\Diagnostics` and holds numbers only. Keep it

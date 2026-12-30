@@ -257,6 +257,7 @@ struct Driver {
     }
     uint64_t capture_id() const { return 1; }
     bool holds_frame() const { return bool(latest.peek()); }
+    unsigned early_depth() const { return early ? 1 : 0; }
     fr::early::Skip submit_early(fr::early::Gate gate) {
         if (const auto skip=gate(); skip!=fr::early::Skip::none) return skip;
         auto* observed=early_window_active;

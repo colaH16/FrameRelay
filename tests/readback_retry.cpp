@@ -253,6 +253,7 @@ void early_policy() {
         Skip validation=Skip::none;
         uint64_t capture_id() const { return 8; }
         bool holds_frame() const { return held; }
+        unsigned early_depth() const { return submitted; }
         Skip submit_early(Gate permit) {
             ++visited;
             if (validation==Skip::unavailable) return validation;
