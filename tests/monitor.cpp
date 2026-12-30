@@ -96,12 +96,12 @@ int main(int argc, char **argv)
     live.session = 7;
     live.can_start = true;
     live.queues = live.split = true;
-    live.video_limit = 18;
-    live.audio_limit_ms = 350;
+    live.video_limit = 36;
+    live.audio_limit_ms = 700;
     live.error = "<b>literal text</b>";
     tick();
     assert(combo->currentIndex() == 0 && button->isEnabled());
-    assert(displays("0 / 18") && displays("0.0 / 350") && displays("<b>literal text</b>"));
+    assert(displays("0 / 36") && displays("0.0 / 700") && displays("<b>literal text</b>"));
     const auto geometry = button->geometry();
     scroll->setValue(30);
     assert(scroll->value() == 30);
@@ -109,7 +109,7 @@ int main(int argc, char **argv)
     live.error.assign(500, 'x');
     live.received = "0.0";
     tick();
-    assert(!displays("0 / 18") && !displays("0.0 / 350") && displays("0.0"));
+    assert(!displays("0 / 36") && !displays("0.0 / 700") && displays("0.0"));
     assert(scroll->value() == 30 && geometry == button->geometry());
 
     // Stale start after reconnect must retain the previously displayed session.

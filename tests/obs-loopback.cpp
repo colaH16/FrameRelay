@@ -728,7 +728,7 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
             value(queue_wait);
             const auto previous=buffers;
             for(size_t i=0;i<buffers.size();++i)buffers[i]=value(first_buffer+i);
-            require(buffers[0]<=(large_active?18u:1u) && buffers[0]<=value(queue_depth) &&
+            require(buffers[0]<=(large_active?36u:1u) && buffers[0]<=value(queue_depth) &&
                     buffers[2]>=value(6),"split queue occupancy");
             for(size_t i=0;i<3;++i)require(buffers[i]<=buffers[i+3],"occupancy above its high-water mark");
             if(rows && stream==value(0))for(size_t i=3;i<buffers.size();++i)

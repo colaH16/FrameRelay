@@ -1404,7 +1404,10 @@ private:
         if (want_large) {
             // The queue can be active while macOS grants a smaller socket buffer.
             out.buffers = std::string("Large buffers · Requested · ") + (large_active ?
-                "Queue active, up to 18 waiting video frames and 350 ms audio" : "Queue pending");
+                "Queue active, up to " + std::to_string(fr::rx::large_depth.waiting_videos) +
+                " waiting video frames and " +
+                std::to_string(fr::rx::large_depth.audio_frames * 1000 / fr::sample_rate) + " ms audio" :
+                std::string("Queue pending"));
             const auto wanted = std::to_string(large_receive_buffer);
             if (!large_actual)
                 out.buffers += " · Receive buffer pending, " + wanted + " bytes requested";

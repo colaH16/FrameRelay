@@ -265,7 +265,12 @@ reconnects by itself. Treat that run as failed and restart the sender to retry.
 **Mac buffers.** Wait for **Active Split**. Build 28 requests large buffers
 at startup. To re-enable them manually between recordings, choose
 **Use large buffers and reconnect**. This requests an 8 MiB TCP receive buffer and raises the Split queue limit from
-one waiting video frame and 100 ms of audio to 18 frames and 350 ms.
+one waiting video frame and 100 ms of audio to 36 frames and 700 ms (33,600 audio
+frames) in Mac 0.1.34 Build 40.
+
+The 36 video frames span 600 ms at 60 fps. The receiver starts delivering immediately.
+A backlog builds only while delivery falls behind. Video and audio share one FIFO and keep the sender timestamps. Reaching
+either limit makes the reader wait.
 
 - Check **Queue active** and **Actual receive buffer** separately. macOS may
   grant less than 8 MiB even with the larger queue active. Build 28 marks a
@@ -318,14 +323,17 @@ one waiting video frame and 100 ms of audio to 18 frames and 350 ms.
   these columns are labeled `legacy` and still compared.
 
 **Memory and risks.** The Windows size is a requested capacity, not a guaranteed
-memory cap. Actual system memory use can differ. On the Mac, up to 20 video
-payloads per source can be allocated, about 252 MiB at 3440×1440 v210 or 422 MiB at 3840×2160 v210. Audio, conversion and the TCP
-buffer are extra. The 960 MB plugin cap still applies, so several sources can
-exhaust it. Memory from a past backlog stays allocated until the session ends.
-A larger queue can hide a slow stage and add delay without raising sustained
-throughput. Pending Mac packets are discarded on disconnect. Stop if memory
-pressure, audio sync or recording continuity gets worse. To undo everything,
-restore normal buffers on the Mac and relaunch Windows without options.
+memory cap. Actual system memory use can differ. On the Mac, payloads grow on
+first use. Up to 38 video payloads per source can be allocated, about 479 MiB at
+3440×1440 v210 or 802 MiB at 3840×2160 v210. Audio, conversion and the TCP
+buffer are extra. All sources share the plugin cap of 960,000,000 bytes, so several
+sources can exhaust it. A source that cannot allocate with large buffers uses the
+existing fallback to normal buffers. This cannot guarantee enough room if other
+sources still hold the memory. Memory from a past backlog stays allocated until
+the session ends. A larger queue can hide a slow stage and add delay without
+raising sustained throughput. Pending Mac packets are discarded on disconnect.
+Stop if memory pressure, audio sync or recording continuity gets worse. To undo
+everything, restore normal buffers on the Mac and relaunch Windows without options.
 
 ### Retry a late readback (experimental, Windows build 25)
 

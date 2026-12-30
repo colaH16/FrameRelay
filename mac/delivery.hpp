@@ -44,8 +44,9 @@ struct Depth {
     uint32_t audio_frames;
 };
 inline constexpr Depth normal_depth{1, 18, sample_rate / 10};
-// 350 ms even with 128-frame packets, plus delivery and fill.
-inline constexpr Depth large_depth{18, 134, sample_rate * 35 / 100};
+// 700 ms of audio. Slots cover 128-frame packets, plus delivery and fill.
+inline constexpr uint32_t large_audio_frames = sample_rate * 7 / 10;
+inline constexpr Depth large_depth{36, (large_audio_frames + 127) / 128 + 2, large_audio_frames};
 
 class Delivery {
     DeliveryStats &stats;
