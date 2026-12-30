@@ -31,6 +31,7 @@ struct Options {
     bool frameTrace{};
     GpuTrace gpuTrace{}; // Only together with frameTrace.
     bool wgcTrace{}; // Only immediately before the baseline GPU trace.
+    bool earlyWindowTrace{}; // Only with wgcEarlySubmit, before the fence GPU trace.
     uint16_t portOverride{}; // Zero uses the stored setting. Never persisted.
 };
 constexpr Options parse_trial(std::wstring_view args) noexcept {
@@ -57,10 +58,17 @@ constexpr Options parse_trial(std::wstring_view args) noexcept {
         constexpr std::wstring_view wgc=L" --wgc-trace";
         const bool observe=gpu==GpuTrace::baseline && rest.ends_with(wgc);
         if (observe) rest.remove_suffix(wgc.size());
+        // AC-137. The same position before the fence trace, and only in a launch
+        // that submits early. Anywhere else it is unknown and therefore invalid.
+        constexpr std::wstring_view early=L" --early-window-trace";
+        const bool window=gpu==GpuTrace::fence && rest.ends_with(early);
+        if (window) rest.remove_suffix(early.size());
         auto options=parse_trial(rest);
         if (!options.profile || (gpu!=GpuTrace::off && options.probe!=Probe::off)) return {false,true};
         // Build 32 allows either GPU trace with a 4 ms retry, but not the WGC trace.
         if ((options.retryReadbackDelayed4ms || options.retryReadbackPair4ms) && observe) return {false,true};
+        if (window && !options.wgcEarlySubmit) return {false,true};
+        options.earlyWindowTrace=window;
         options.frameTrace=true;
         options.gpuTrace=gpu;
         options.wgcTrace=observe;
@@ -140,8 +148,8 @@ constexpr Options parse(std::wstring_view args) {
         options=parse_trial(args.substr(0,at-1));
     } else {
         const auto prefix=args.substr(0,at);
-        if (prefix.ends_with(L"--wgc-trace ") || prefix.ends_with(L"--gpu-trace baseline ") ||
-            prefix.ends_with(L"--gpu-trace fence ")) return {false,true};
+        if (prefix.ends_with(L"--wgc-trace ") || prefix.ends_with(L"--early-window-trace ") ||
+            prefix.ends_with(L"--gpu-trace baseline ") || prefix.ends_with(L"--gpu-trace fence ")) return {false,true};
         std::wstring rest(prefix);
         rest.append(suffix);
         options=parse_trial(rest);

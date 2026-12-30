@@ -682,6 +682,24 @@ step was skipped. A controlled opportunity is not a successful send.
   `pre_discarded_id` identifies an early image superseded by a newer
   result. Check the frame outcome to distinguish a repeat from a fresh send.
 
+### Trace the polls after an early submission (experimental, Windows build 38)
+
+This option records callback, poll and frame times around the regular poll
+that follows an early WGC submission.
+
+```powershell
+./FrameRelay.exe --profile --send-buffer-mib 256 --retry-readback-pair-4ms --wgc-early-submit --early-window-trace --gpu-trace fence --frame-trace
+python windows/analyze_early.py run.early.tsv
+```
+
+It is off by default and never saved. Set Target FPS to 60 and enable app
+capture. Keep the three trace options together in the order shown above.
+The send buffer setting is optional. The extra local `.early.tsv` file
+holds up to 256 submissions or 1 MiB.
+Existing logs, capture decisions and the wire format stay the same. Exit the
+sender normally before reading the files.
+See [format, analysis and limits](docs/early-window-trace.md).
+
 ### Trace WGC notifications (experimental, Windows build 29)
 
 Compare the GPU baseline above with a separate run using this command.
@@ -875,7 +893,8 @@ final `--frame-trace` (build 26). For live capture, build 28 also accepts
 `--gpu-trace baseline` or `--gpu-trace fence` immediately before `--frame-trace`.
 Build 29 allows `--wgc-trace` directly before `--gpu-trace baseline` for live
 capture. The 4 ms readback mode excludes the WGC notification trace and, before
-build 32, the fence trace.
+build 32, the fence trace. Build 38 allows `--early-window-trace` directly
+before `--gpu-trace fence` together with `--wgc-early-submit`.
 Other combinations and unrecognized arguments exit with code 87
 to avoid starting live capture on a typo.
 To inspect an invalid invocation in PowerShell, check the ExitCode of the

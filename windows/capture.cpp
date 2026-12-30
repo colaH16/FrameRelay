@@ -35,6 +35,7 @@
 
 #include "desktop_cursor.hpp"
 #include "pack_shader.hpp"
+#include "early_window_trace.hpp"
 #include "frame_trace.hpp"
 #include "wgc_trace.hpp"
 #include "gpu_fence.hpp"
@@ -343,6 +344,7 @@ struct Capture::Impl {
         std::atomic<uint64_t> arrivals{0};
         fr::trial::Arrivals gaps;
         fr::perf::WgcObserver observer;
+        fr::perf::EarlyArrivals early; // Build 38. Closed unless a window is observed.
         ~Signal() { if (event) CloseHandle(event); }
     };
     std::shared_ptr<Signal> signal;
@@ -479,6 +481,9 @@ struct Capture::Impl {
 
     void close_window_session() noexcept
     {
+        // Build 38. Before anything else, so that no later callback counts.
+        if (auto* observed = fr::perf::early_window_active; observed && signal)
+            observed->release(&signal->early);
         if (pool && signal) {
             try { pool.FrameArrived(arrivedToken); } catch (...) {}
         }
@@ -728,10 +733,12 @@ struct Capture::Impl {
                     notify->observer={fr::perf::wgc_channel(),row->stream,fr::perf::cell(frames.current())};
                 const bool measure=fr::perf::enabled();
                 arrivedToken=pool.FrameArrived([notify,measure](const auto&, const auto&) noexcept {
-                    notify->observer.arrived(fr::qpc_ns,[&]() noexcept {
-                        if (measure) notify->gaps.add(fr::perf::clock_ns());
-                        if (!notify->arrivals.fetch_add(1,std::memory_order_relaxed))
-                            SetEvent(notify->event);
+                    notify->early.arrived(fr::qpc_ns,[&]() noexcept {
+                        notify->observer.arrived(fr::qpc_ns,[&]() noexcept {
+                            if (measure) notify->gaps.add(fr::perf::clock_ns());
+                            if (!notify->arrivals.fetch_add(1,std::memory_order_relaxed))
+                                SetEvent(notify->event);
+                        });
                     });
                 });
                 signal=std::move(notify);
@@ -891,6 +898,7 @@ struct Capture::Impl {
     void drain_window(bool early)
     {
         frames.begin_drain(early);
+        fr::perf::EarlyPoll observed(early,frames.current());
         if (closed->load(std::memory_order_acquire))
             throw automatic::CaptureError("Captured window was closed; recreate the capture");
         // Reset before exchanging. An arrival concurrent with this drain
@@ -916,14 +924,22 @@ struct Capture::Impl {
             });
             probeSeen=probeSeen || count!=0;
         } else {
+            observed.begin();
             fr::perf::observe_drain(early,fr::qpc_ns,[&] {
                 candidate.drain([&] {
                     auto next=take();
                     if (next && fr::perf::active) heldSince=fr::perf::clock_ns();
-                    if (next) frames.dequeued();
+                    if (next) {
+                        // Build 38. The held frame is closed once this returns.
+                        observed.replacing(frames.held_id(),
+                            [&]() noexcept { return frame_time(candidate.peek()); });
+                        frames.dequeued();
+                        observed.dequeued(frames.held_id());
+                    }
                     return next;
                 },count,replaced);
             });
+            observed.end(frames.held_id(),count==8);
         }
         frames.end_drain(count==8);
         if (auto* stats=fr::perf::active) {
@@ -952,6 +968,13 @@ struct Capture::Impl {
         }
     }
 
+    // Build 38. Reads one property of a frame that is already ours. -1 if unknown.
+    static int64_t frame_time(const wgc::Direct3D11CaptureFrame& frame) noexcept
+    {
+        try { return frame ? frame.SystemRelativeTime().count() : -1; }
+        catch (...) { return -1; }
+    }
+
     // AC-032. SystemRelativeTime is a QPC timestamp in 100 ns units.
     // Instrumentation failure must never invalidate the actual frame.
     void measure_frame(const wgc::Direct3D11CaptureFrame& frame, fr::perf::Bucket& stats) noexcept
@@ -965,6 +988,7 @@ struct Capture::Impl {
                 const auto ns=counter/freq*1'000'000'000+(counter%freq)*1'000'000'000/freq;
                 stats.observe_stamp(raw,ns,previousTime);
                 frames.stamp(raw,ns);
+                if (auto* observed=fr::perf::early_window_active) observed->stamped(raw);
                 return;
             } else ++stats.clock_error;
         } catch (...) { ++stats.stamp_error; }
@@ -978,7 +1002,10 @@ struct Capture::Impl {
         drain_window(false);
         const FrameGuard guard(candidate.take());
         frames.take();
+        auto* observed=fr::perf::early_window_active;
+        if (observed) observed->taken(frames.selected_id());
         if (!guard.get()) {
+            if (observed) observed->settled();
             if (auto* stats=fr::perf::active) {
                 ++stats->empty_ticks;
                 stats->empty_run_max=(std::max)(stats->empty_run_max,++emptyRun);
@@ -986,6 +1013,7 @@ struct Capture::Impl {
             return false;
         }
         note_taken(guard.get());
+        if (observed) observed->settled();
         const auto texture = frame_texture(guard.get());
         copy_client(texture.Get());
         return true;
@@ -1063,6 +1091,7 @@ struct Capture::Impl {
             return Skip::source;
         }
         bool taken=false;
+        auto* observed=fr::perf::early_window_active;
         try {
             auto texture=frame_texture(candidate.peek());
             if (const auto skip=gate(); skip!=Skip::none) {
@@ -1077,11 +1106,14 @@ struct Capture::Impl {
             const auto start=stats ? fr::perf::clock_ns() : 0;
             taken=true;
             earlySubmitted=true;
+            // Build 38. Opens before any of the work and ends with later polls.
+            if (observed) observed->begin(signal ? &signal->early : nullptr,frames.current());
             frames.begin_pre();
             {
                 // Back to the pool before the submission, as in a regular tick.
                 const FrameGuard guard(candidate.take());
                 frames.take();
+                if (observed) observed->taken(frames.selected_id());
                 copy_client(texture.Get());
                 note_taken(guard.get());
                 texture.Reset();
@@ -1092,12 +1124,14 @@ struct Capture::Impl {
                 ++sourceId;
             }
             submit();
+            if (observed) observed->submitted();
             frames.end_pre();
             return Skip::none;
         } catch (...) {
             // Never continue with a half finished submission. The next poll
             // rethrows this and the capture is discarded as usual.
             if (taken) {
+                if (observed) observed->close(fr::perf::EarlyWindowEnd::submit_failed);
                 frames.end_pre();
                 gpu.finish(context.Get(),false);
             } else {

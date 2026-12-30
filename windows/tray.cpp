@@ -1149,6 +1149,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
                                  L"to 49151 or legacy 52110, which Windows may reserve. "
                                  L"Keep the usual diagnostic option order. Nothing was started.",
                         title, MB_ICONERROR);
+        else if (std::wcsstr(args, L"--early-window-trace"))
+            MessageBoxW(nullptr, L"Invalid early window trace command. Nothing was started.\r\n\r\n"
+                                 L"Use --profile --send-buffer-mib 256 --retry-readback-pair-4ms --wgc-early-submit "
+                                 L"--early-window-trace --gpu-trace fence --frame-trace. "
+                                 L"The send buffer option is optional and also accepts 32 or 128. One WGC setting can "
+                                 L"directly follow --profile. The retry option and --wgc-early-submit stay together "
+                                 L"and can also come first or before the send buffer option. "
+                                 L"Keep the three trace options last, in this order. --port N can come first or last. "
+                                 L"Other retries, probes, --wgc-trace and --gpu-trace baseline are incompatible.",
+                        title, MB_ICONERROR);
         else if (std::wcsstr(args, L"--wgc-early-submit"))
             MessageBoxW(nullptr, L"Invalid early submit command. Nothing was started.\r\n\r\n"
                                  L"Use --wgc-early-submit once, directly after --retry-readback-pair-4ms, "
@@ -1244,6 +1254,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2,2), &data))
         return 1;
+    if (options.earlyWindowTrace) {
+        // AC-137. Refuse saved settings that rule out live app capture at 60
+        // FPS. A later change only leaves the trace without further rows.
+        const auto now = store.load();
+        if (now.valid() && (now.fps != 60 || !now.app_capture)) {
+            MessageBoxW(nullptr, L"--early-window-trace needs a saved Target FPS of 60 and app capture turned on. "
+                                 L"Nothing was started. Start once without the option, change the settings and try again.",
+                        title, MB_ICONERROR);
+            WSACleanup();
+            CloseHandle(singleton);
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
     taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     // Keep both sizes alive for the window and any TaskbarCreated re-registration.
     const auto large_icon = fr::load_app_icon(instance, SM_CXICON, SM_CYICON);
@@ -1281,7 +1304,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
     refresh(hwnd, NIM_ADD);
 
     if (options.profile) fr::perf::start_writer(options.frameTrace,
-                                                 options.gpuTrace != fr::trial::GpuTrace::off, options.wgcTrace);
+                                                 options.gpuTrace != fr::trial::GpuTrace::off, options.wgcTrace,
+                                                 options.earlyWindowTrace);
     const auto saved = store.load();
     if (saved.valid()) {
         {

@@ -346,6 +346,10 @@ public:
     // For the GPU trace. The candidate last submitted to a slot, 0 for none.
     uint64_t current() const noexcept { return generation; }
     uint64_t submitted_id(std::size_t slot) const noexcept { return slots[slot]; }
+    // For the early window trace. The candidate held for the next tick and the
+    // one taken last, 0 for none.
+    uint64_t held_id() const noexcept { return held; }
+    uint64_t selected_id() const noexcept { return selected; }
 
     // A drain counts as failed until it ends.
     void begin_drain(bool before_tick) noexcept {
@@ -482,11 +486,14 @@ enum class FrameEnd { stop, cap, failure };
 inline constexpr uint64_t frame_file_limit=64ull*1024*1024;
 inline constexpr uint64_t frame_footer_reserve=96;
 
+struct NeverCapped { bool operator()() const noexcept { return false; } };
+
 // Shared worker only. available(i) waits for a contiguous batch, returning
 // i on shutdown. release(i) gives every slot before i back to its producers.
-template<class Output,class Available,class Format,class Release,class Lost>
+// capped() tells after shutdown whether the producer stopped at its own limit.
+template<class Output,class Available,class Format,class Release,class Lost,class Capped=NeverCapped>
 bool drain_trace(Output& write,uint64_t used,uint64_t limit,
-                 Available available,Format format,Release release,Lost lost) {
+                 Available available,Format format,Release release,Lost lost,Capped capped={}) {
     auto store=[&](const std::string& text) noexcept {
         try { return bool(write(text)); } catch (...) { return false; }
     };
@@ -523,6 +530,7 @@ bool drain_trace(Output& write,uint64_t used,uint64_t limit,
             discarded+=batch;
         }
     }
+    if (state==FrameEnd::stop && capped()) state=FrameEnd::cap;
     // A failed write can leave a partial line. Keep the footer separate.
     const auto footer=std::string(state==FrameEnd::failure ? "\n" : "")+"#end\t"+
         std::to_string(static_cast<int>(state))+'\t'+std::to_string(written)+'\t'+

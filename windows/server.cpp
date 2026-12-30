@@ -407,6 +407,10 @@ bool capture_loop(Session& session) {
         fr::readback::paired && !synthetic;
     const bool early_enabled=early_watched && fr::early::requested;
     fr::early::Opportunity opportunity;
+    // Build 38. Only observes. Destroyed before the capture on every way out.
+    std::optional<fr::perf::EarlyWindow> early_window;
+    if (early_enabled)
+        if (auto* queue=fr::perf::early_window_queue()) early_window.emplace(*queue,&fr::qpc_ns);
     uint64_t notice_at=0;
     uint64_t audio_seq=0, tick=0, origin=now(), last_check=origin;
     // AC-030. One stream id per capture loop, including restarts after a speed test.

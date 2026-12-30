@@ -2,6 +2,7 @@
 // AC-090..092. Observe existing callbacks and polls. The frame and GPU files
 // own the drain results, candidate and job ids. Join by stream/tick/generation,
 // never by file order or a presumed one-to-one callback/frame correspondence.
+#include "early_window_trace.hpp"
 #include "frame_trace.hpp"
 #include "window_sample.hpp"
 #include <atomic>
@@ -223,20 +224,30 @@ bool observe_wait(WgcEvent* row,bool watched,Wait wait) {
 // A notification is a hint. Never wait a second time for the event.
 template<class Driver,class Clock,class Wait,class Prepared>
 void wait_for_tick(Driver* window,uint64_t t,uint64_t deadline,Clock now,Wait wait,Prepared prepared) {
+    // Build 38. An early window uses the same codes without a WGC trace. Tell it
+    // before the preparation, whose failure closes that window.
+    auto* observed=early_window_active && early_window_active->awaits_next() ? early_window_active : nullptr;
+    if (observed) observed->waited(cell(WgcWait::none),cell(EarlyReason::due));
     if (t>=deadline) return;
     const bool eligible=window && capture::can_prepare(t,deadline);
     auto arrival=eligible ? window->arrival_event() : nullptr;
-    auto* row=wgc_active;
+    WgcEvent local;
+    local.wait_result=cell(WgcWait::none);
+    auto* row=wgc_active ? wgc_active : observed ? &local : nullptr;
+    auto tell=[&] { if (observed) observed->waited(row->wait_result,row->early_reason); };
+    if (observed) observed->waited(cell(WgcWait::failed),cell(EarlyReason::failed)); // If the wait throws.
     if (row) row->early_reason=cell(EarlyReason::failed);
     if (!wait(deadline,arrival,row)) {
         if (row) row->early_reason=cell(!window ? EarlyReason::no_window :
             row->wait_result==cell(WgcWait::none) ? EarlyReason::due :
             !eligible ? EarlyReason::outside : !arrival ? EarlyReason::unregistered : EarlyReason::timer);
+        tell();
         return;
     }
     const auto early=now();
     const bool prepare=capture::can_prepare(early,deadline);
     if (row) row->early_reason=cell(prepare ? EarlyReason::prepare : EarlyReason::late);
+    tell();
     if (prepare) {
         window->prepare_window();
         prepared(early);

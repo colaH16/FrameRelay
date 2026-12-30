@@ -1,6 +1,7 @@
 #include "profile_writer.hpp"
 #include "profile.hpp"
 #include "packet_trace.hpp"
+#include "early_window_trace.hpp"
 #include "frame_trace.hpp"
 #include "gpu_trace.hpp"
 #include "wgc_trace.hpp"
@@ -148,6 +149,7 @@ struct TraceWriter {
 std::unique_ptr<TraceWriter<FrameQueue<4096>>> frames;
 std::unique_ptr<TraceWriter<GpuQueue<8192>>> gpu;
 std::unique_ptr<TraceWriter<WgcQueue>> wgc;
+std::unique_ptr<TraceWriter<EarlyWindowQueue>> early_window;
 const std::shared_ptr<WgcChannel> no_channel;
 
 // Each optional sidecar has its own failure boundary and cannot fill the
@@ -192,7 +194,7 @@ void start_trace(const GUID& id,const wchar_t* suffix,std::string (*columns)(),
 }
 }
 
-void start_writer(bool frame_trace, bool gpu_trace, bool wgc_trace) noexcept
+void start_writer(bool frame_trace, bool gpu_trace, bool wgc_trace, bool early_window_trace) noexcept
 {
     if (writer)
         return;
@@ -212,6 +214,7 @@ void start_writer(bool frame_trace, bool gpu_trace, bool wgc_trace) noexcept
         if (frame_trace) start_trace(id,L".frames.tsv",frame_header,frames);
         if (gpu_trace) start_trace(id,L".gpu.tsv",gpu_header,gpu);
         if (wgc_trace) start_trace(id,L".wgc.tsv",wgc_header,wgc);
+        if (early_window_trace) start_trace(id,L".early.tsv",early_window_header,early_window);
     } catch (...) {
         // No output file or worker is required to stream.
     }
@@ -268,8 +271,19 @@ const std::shared_ptr<WgcChannel>& wgc_channel() noexcept
     return tracing_wgc() ? wgc->queue.channel() : no_channel;
 }
 
+bool tracing_early_window() noexcept
+{
+    return early_window && early_window->running.load();
+}
+
+EarlyWindowQueue* early_window_queue() noexcept
+{
+    return tracing_early_window() ? &early_window->queue : nullptr;
+}
+
 void stop_writer() noexcept
 {
+    early_window.reset();
     wgc.reset();
     gpu.reset();
     frames.reset();
@@ -285,7 +299,7 @@ bool writer_self_test() noexcept
     try {
         Row row{};
         enqueue(row);
-        if (enabled() || writer || tracing_wgc() || wgc_channel() || tracing_ticks())
+        if (enabled() || writer || tracing_wgc() || wgc_channel() || early_window_queue() || tracing_ticks())
             return false;
 
         std::string output;
