@@ -26,6 +26,7 @@
 #include <thread>
 
 int self_test();
+int compression_main(const wchar_t* args) noexcept;
 
 namespace {
 // AC-010. The label belongs to this running binary, even if the EXE on
@@ -1142,6 +1143,8 @@ bool startup_self_test()
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int)
 {
+    if (args && std::wcsstr(args, L"--compression-test"))
+        return compression_main(args);
     const auto options = fr::trial::parse(args);
     if (options.invalid) {
         if (std::wcsstr(args, L"--wgc-early-followup") && std::wcsstr(args, L"--early-window-trace"))

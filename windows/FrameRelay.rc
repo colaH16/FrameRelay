@@ -1,3 +1,5 @@
 #include "resource.h"
 
 IDI_FRAMERELAY ICON "FrameRelay.ico"
+// Preserve the BSD redistribution notice inside the standalone executable.
+411 RCDATA "../third_party/lz4/LICENSE"
