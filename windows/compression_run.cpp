@@ -21,6 +21,9 @@
 #include "compression_run.hpp"
 #include "compression_hevc.hpp"
 #include "compression_vpl.hpp"
+#include "compression_pixels.hpp"
+#include <sstream>
+#include <locale>
 #include "pack_shader.hpp"
 
 #include <algorithm>
@@ -227,7 +230,7 @@ public:
         identity.device = about.DeviceId;
         if (about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) fail("adapter_is_software");
 
-        if (is_query(options.mode) && about.VendorId != intel_vendor) fail("adapter_not_intel");
+        if ((is_query(options.mode) || options.candidate >= 0) && about.VendorId != intel_vendor) fail("adapter_not_intel");
         if (is_8bit(options.mode)) require_integrated_intel(about);
 
         const bool video = is_hevc(options.mode) || is_query(options.mode);
@@ -636,6 +639,51 @@ void run_readback(const Options& options, Gpu& gpu, std::vector<Row>& rows, doub
     }
 }
 
+// AC-166/168. An independent IDR. Never include it in the timed counters.
+// The pixel trial keeps only synthetic samples and runs after encoder shutdown.
+void run_sample(const Options& options, Gpu& gpu, std::string& summary)
+{
+    const bool nv12 = is_8bit(options.mode);
+    {
+        Planar planar(gpu, true, options.mode);
+        if (options.pixels) {
+            pixel_begin(nv12);
+            if (!pixel_reference(planar.texture(), 0)) fail("pixel_reference_failed");
+        } else {
+            Source source(gpu, true);
+            source.draw(0, 0);
+            planar.record(source.view());
+        }
+        gpu.wait(gpu.submit());
+        Encoder encoder;
+        const auto require = [&](bool ok) {
+            if (FAILED(gpu.device()->GetDeviceRemovedReason())) fail("device_lost");
+            if (!ok) {
+                const auto error = encoder.status();
+                fail(error && *error && std::strcmp(error, "ok") != 0 ? error : "sample_failed");
+            }
+        };
+        require(encoder.open(gpu.device(), true, true, nv12, options.candidate,
+                             options.pixels ? pixel_packet : nullptr));
+        std::vector<Encoded> packets;
+        encoder.start_timing(std::chrono::steady_clock::now());
+        require(encoder.push(planar.texture(), 0, packets));
+        require(encoder.finish(packets));
+        if (packets.size()!=1 || packets[0].index || !packets[0].bytes || !packets[0].key)
+            fail("sample_invalid");
+    }
+    std::ostringstream lines;
+    lines.imbue(std::locale::classic());
+    if (!write_hevc_diagnostics(lines) || !lines.good()) fail("sample_diagnostics");
+    if (options.pixels) {
+        std::ostringstream metrics;
+        metrics.imbue(std::locale::classic());
+        const bool ok = pixel_compare(metrics);
+        summary = metrics.str();
+        if (!ok || !metrics.good()) fail("pixels_unverified");
+    }
+}
+
 void run_hevc(const Options& options, Gpu& gpu, std::vector<Row>& rows, double& cpu)
 {
     const Schedule schedule(options.seconds);
@@ -659,7 +707,7 @@ void run_hevc(const Options& options, Gpu& gpu, std::vector<Row>& rows, double& 
     };
     // The second flag selects 4:2:0, the last one narrows it to 8-bit NV12.
     require(encoder.open(gpu.device(), options.hdr, options.mode != Mode::Hevc422,
-                         options.mode == Mode::Hevc420_8));
+                         options.mode == Mode::Hevc420_8, options.candidate));
 
     struct Frame {
         long long begin = 0;
@@ -745,6 +793,7 @@ int run(const Options& options)
     Failure status("internal_error");
     std::vector<Row> rows;
     Adapter adapter;
+    std::string sample;
     double cpu = -1;
     try {
         const bool known = options.mode == Mode::Generate || options.mode == Mode::Raw ||
@@ -754,18 +803,36 @@ int run(const Options& options)
             (is_hdr_only(options.mode) && !options.hdr))
             fail("invalid_options");
         if (is_query(options.mode)) {
+            // AC-167. Pairs around construction, query, GPU and COM teardown.
+            vpl_mark(1);
+            {
+                const Apartment apartment;
+                vpl_mark(2);
+                {
+                    Gpu gpu(options, adapter);
+                    vpl_mark(3);
+                    status = run_query(options, gpu);
+                    vpl_mark(4);
+                }
+                vpl_mark(5);
+            }
+            vpl_mark(6);
+        } else if (options.pixels) {
             const Apartment apartment;
             Gpu gpu(options, adapter);
-            status = run_query(options, gpu);
+            run_sample(options, gpu, sample);
+            status = Failure("pixels_measured");
         } else {
             const auto total = Schedule(options.seconds).total;
             rows.reserve(total);
             {
                 const Apartment apartment; // Outlives every COM object of the run.
                 Gpu gpu(options, adapter);
-                if (is_hevc(options.mode))
+                if (is_hevc(options.mode)) {
+                    if (options.candidate>=0 && options.seconds==180)
+                        run_sample(options, gpu, sample);
                     run_hevc(options, gpu, rows, cpu);
-                else
+                } else
                     run_readback(options, gpu, rows, cpu);
             }
             if (rows.size() != total) fail("missing_frames");
@@ -780,8 +847,14 @@ int run(const Options& options)
     }
 
     try {
-        const bool written = report(options, status.token(), rows, cpu, adapter.vendor, adapter.device);
-        const char* expected = is_query(options.mode) ? "query_supported" : "ok";
+        if (is_query(options.mode)) vpl_mark(7);
+        const bool written = report(options, status.token(), rows, cpu, adapter.vendor, adapter.device, sample);
+        if (is_query(options.mode)) {
+            vpl_mark(8, written ? 0 : -1);
+            if (!vpl_trace_valid()) return 1;
+        }
+        const char* expected = is_query(options.mode) ? "query_supported" :
+                               options.pixels ? "pixels_measured" : "ok";
         return written && std::strcmp(status.token(), expected) == 0 ? 0 : 1;
     } catch (...) {
         return 1;

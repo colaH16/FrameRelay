@@ -1,5 +1,5 @@
 #pragma once
-// Builds 41 and 42. Hardware-only HEVC probe on the caller's D3D11 device.
+// Builds 41 to 43. Hardware-only HEVC probe on the caller's D3D11 device.
 #include <chrono>
 #include <iosfwd>
 #include <memory>
@@ -17,6 +17,12 @@ struct Encoded {
     std::chrono::steady_clock::time_point observed{};
 };
 
+// AC-166. Annex B data, bytes, frame index. Gets each packet unchanged once all
+// checks of the stream passed for it. The data is valid only during the call.
+// Parameter sets are in it only if the transform put them there; nothing is
+// added. Returns false to fail the run. Its time counts against the 500 ms limits.
+using PacketObserver = bool (*)(const unsigned char*, unsigned, unsigned);
+
 // 1920x1200 at 60 Hz. Use from one MTA thread, which must also be the only user
 // of the immediate context during a call. Never falls back to software, another
 // adapter, another chroma format or another bit depth.
@@ -32,7 +38,12 @@ public:
     // hdr selects BT.2020 PQ, otherwise BT.709. Both use limited range.
     // nv12 (AC-162) is the explicit 8-bit PQ trial: DXGI_FORMAT_NV12 and Main.
     // It needs hdr, p010 and an Intel adapter, and is not HDR10.
-    bool open(ID3D11Device* device,bool hdr,bool p010,bool nv12=false);
+    // candidate (AC-165) is the zero based position, up to 31, in the list of
+    // hardware transforms of this adapter. It needs hdr, p010 and an Intel
+    // adapter, and is never replaced by another transform. The position is valid
+    // for this run only. -1 keeps the automatic selection of build 42.
+    bool open(ID3D11Device* device,bool hdr,bool p010,bool nv12=false,int candidate=-1,
+              PacketObserver observer=nullptr);
     void start_timing(std::chrono::steady_clock::time_point origin);
     void* wake_event() const;
     bool poll(std::vector<Encoded>& output);

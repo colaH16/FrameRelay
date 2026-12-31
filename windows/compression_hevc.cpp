@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include "compression_candidate.hpp"
 #include "compression_hevc.hpp"
 #include "compression_sps.hpp"
 
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <iterator>
 #include <mutex>
@@ -146,6 +148,10 @@ struct Diagnostics {
     Bounded<ListNote,24> lists;
     Bounded<TestNote,64> tests;
     SpsLog sps;
+    // AC-165. Reported only for a fixed candidate.
+    bool fixed=false;
+    CandidateReport candidate;
+    NalCounts key_sets; // Key packets that carry at least one set of each kind.
 
     AttemptNote* current() {
         return attempt<0 ? nullptr : &attempts.items[static_cast<std::size_t>(attempt)];
@@ -156,6 +162,9 @@ struct Diagnostics {
     }
 };
 std::unique_ptr<Diagnostics> diagnostics;
+// AC-168. The dedicated process opens at most twice. The first IDR check and
+// timed instance must refer to the same entry. No identifier leaves memory.
+std::unique_ptr<CandidateFacts> checked_entry;
 
 // Takes a note of every result.
 HRESULT step(const char* name,HRESULT hr)
@@ -431,6 +440,34 @@ HRESULT enumerate(const DXGI_ADAPTER_DESC1& adapter,ActivateList& list)
     return hr;
 }
 
+// AC-165. For comparison within this process only. The URL names a device
+// instance and must never be reported.
+std::vector<CandidateFacts> candidate_facts(const ActivateList& list)
+{
+    std::vector<CandidateFacts> result(list.count);
+    for (UINT32 i=0;i<list.count;++i) {
+        const auto activate=list.items[i];
+        if (!activate) continue;
+        auto& facts=result[i];
+        facts.present=true;
+        GUID id{};
+        std::array<std::uint8_t,16> component{};
+        static_assert(sizeof(id)==sizeof(component));
+        if (SUCCEEDED(activate->GetGUID(MFT_TRANSFORM_CLSID_Attribute,&id))) {
+            std::memcpy(component.data(),&id,sizeof(id));
+            if (component!=std::array<std::uint8_t,16>{}) facts.component=component;
+        }
+        wchar_t* text=nullptr;
+        UINT32 length=0;
+        if (SUCCEEDED(activate->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute,&length)) &&
+            length<=4096 && SUCCEEDED(activate->GetAllocatedString(MFT_ENUM_HARDWARE_URL_Attribute,&text,&length))) {
+            const std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> owned(text,CoTaskMemFree);
+            if (text && length) facts.url.emplace(text,length);
+        }
+    }
+    return result;
+}
+
 // Preferences. They change size and delay, but not the validity of a packet, so
 // an encoder that lacks one of them can still be measured. index follows
 // kCodecNames.
@@ -474,7 +511,7 @@ class Encoder::Impl {
 public:
     ~Impl() { close(); }
     const char* status() const { return status_; }
-    bool open(ID3D11Device* device,bool hdr,bool p010,bool nv12);
+    bool open(ID3D11Device* device,bool hdr,bool p010,bool nv12,int candidate,PacketObserver observer);
     bool push(ID3D11Texture2D* input,unsigned index,std::vector<Encoded>& output);
     bool finish(std::vector<Encoded>& output);
     void start_timing(std::chrono::steady_clock::time_point origin) { origin_=origin; }
@@ -509,7 +546,9 @@ private:
     bool collect(std::vector<Encoded>& output);
     bool change_format();
     bool accept(IMFSample* sample,std::vector<Encoded>& output);
-    const char* scan(SpsSource source,const uint8_t* data,std::size_t size,bool& picture,bool& key);
+    const char* scan(SpsSource source,const uint8_t* data,std::size_t size,bool& picture,bool& key,
+                     NalCounts* counts=nullptr);
+    bool observe(const uint8_t* data,unsigned size,unsigned index) const;
     const char* check_sequence_header();
     bool wait(ULONGLONG deadline) const;
     std::chrono::steady_clock::time_point origin_{};
@@ -557,6 +596,8 @@ private:
     bool own_samples_=false, received_=false;
     bool header_checked_=false, profile_conflict_=false;
     Rejected rejected_=Rejected::none;
+    PacketObserver observer_=nullptr;
+    bool stream_checked_=false;
     SpsSignal signal_;
     DWORD input_id_=0, output_id_=0, output_size_=0, output_alignment_=0;
     UINT bind_=0;
@@ -624,7 +665,8 @@ void Encoder::Impl::close()
     if (state_==State::streaming) state_=State::closed;
 }
 
-bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
+bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010,bool nv12,int candidate,
+                         PacketObserver observer)
 {
     close();
     state_=State::closed;
@@ -632,14 +674,21 @@ bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
     hdr_=hdr;
     p010_=p010;
     nv12_=nv12;
+    observer_=observer;
+    stream_checked_=false;
     next_=0;
-    if (!diagnostics) diagnostics.reset(new(std::nothrow) Diagnostics);
+    diagnostics.reset(new(std::nothrow) Diagnostics);
     if (!diagnostics) return fail("diagnostics_out_of_memory"); // No run without evidence.
     diagnostics->hdr=hdr;
     diagnostics->p010=p010;
     diagnostics->nv12=nv12;
     diagnostics->attempt=-1;
     diagnostics->phase=0;
+    const bool fixed=candidate!=kNoCandidate;
+    diagnostics->fixed=fixed;
+    diagnostics->candidate={};
+    diagnostics->candidate.ordinal=candidate;
+    if (const auto error=check_candidate_request(candidate,hdr,p010)) return fail(error);
     // D-287. 8 bits exist only as an explicit 4:2:0 PQ trial on Intel graphics.
     if (nv12 && !p010) return fail("nv12_requires_420");
     if (nv12 && !hdr) return fail("nv12_requires_pq");
@@ -661,6 +710,7 @@ bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
         return fail("adapter_unknown");
     if (description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE) return fail("adapter_is_software");
     if (nv12_ && description.VendorId!=0x8086) return fail("nv12_adapter_not_intel");
+    if (fixed && description.VendorId!=0x8086) return fail("candidate_adapter_not_intel");
 
     // The transform uses the device from its own threads.
     ComPtr<ID3D11Multithread> threads;
@@ -692,12 +742,29 @@ bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
     }
     if (FAILED(enumerated)) return fail("encoder_enumeration");
 
+    // AC-165. The position means something only while the list stays the same, so
+    // compare it with a second one before anything is activated.
+    if (fixed) {
+        ActivateList again;
+        if (FAILED(step("enumerate_again",enumerate(description,again)))) return fail("encoder_enumeration");
+        if (list.count>kCandidateSlots || again.count>kCandidateSlots)
+            return fail("candidate_limit");
+        auto facts=candidate_facts(list);
+        if (const auto error=choose_candidate(facts,candidate_facts(again),candidate,diagnostics->candidate))
+            return fail(error);
+        auto& selected=facts[static_cast<unsigned>(candidate)];
+        if (checked_entry && !same_entry(checked_entry.get(),selected))
+            return fail("candidate_preflight_unconfirmed");
+        checked_entry=std::make_unique<CandidateFacts>(std::move(selected));
+    }
+
     // More than one is unusual, but all of them are hardware on this adapter
-    // and each must accept the exact same configuration.
+    // and each must accept the exact same configuration. A fixed candidate is
+    // the only one that is ever started.
     fail("no_hardware_encoder");
     unsigned probes=0;
     for (UINT32 i=0;i<list.count;++i) {
-        if (!list.items[i]) continue;
+        if (!list.items[i] || !candidate_allows(candidate,i)) continue;
         // Without a record the run could not pass. Count the transform as
         // dropped, do not try it, and keep the last recorded reason.
         if (!diagnostics->attempts.add()) continue;
@@ -745,6 +812,18 @@ void Encoder::Impl::probe(UINT32 index,UINT32 count,const GUID& id,const DXGI_AD
         FAILED(list.items[index]->GetGUID(MFT_TRANSFORM_CLSID_Attribute,&same)) || same!=id) {
         step("same_transform",MF_E_NOT_FOUND);
         return;
+    }
+    if (diagnostics->fixed) {
+        const auto entries=candidate_facts(list);
+        LUID reported{};
+        UINT32 bytes=0;
+        if (!same_entry(checked_entry.get(),entries[index]) ||
+            FAILED(list.items[index]->GetBlob(MFT_ENUM_ADAPTER_LUID,reinterpret_cast<UINT8*>(&reported),
+                                               sizeof(reported),&bytes)) || bytes!=sizeof(reported) ||
+            reported.LowPart!=adapter.AdapterLuid.LowPart || reported.HighPart!=adapter.AdapterLuid.HighPart) {
+            step("probe_identity_unconfirmed",MF_E_NOT_FOUND);
+            return;
+        }
     }
     ComPtr<IMFMediaType> output, input;
     if (stop() || prepare(list.items[index]) || FAILED(step("make_types",make_types(output,input)))) return;
@@ -1150,24 +1229,33 @@ bool Encoder::Impl::change_format()
     note_type(type.Get(),TypeSource::offered_output); // Before anything is filled in.
     bool complete=false;
     if (const auto error=mismatch(type.Get(),MFVideoFormat_HEVC,complete)) return fail(error);
-    if (!complete)
+    if (!complete && !diagnostics->fixed)
         for (const auto& [key,value] : colors())
             if (FAILED(type->SetUINT32(key,value))) return fail("format_change_rejected");
     if (FAILED(step("set_offered_output",transform_->SetOutputType(output_id_,type.Get(),0))))
         return fail("format_change_rejected");
     signal_.renew();
+    stream_checked_=false;
     header_checked_=false;
     return verify_types();
 }
 
-// Reads up to the first coded slice and checks every SPS before it.
-const char* Encoder::Impl::scan(SpsSource source,const uint8_t* data,std::size_t size,bool& picture,bool& key)
+// The observer is foreign code. An exception is its failure, not ours.
+bool Encoder::Impl::observe(const uint8_t* data,unsigned size,unsigned index) const
+{
+    try { return !observer_ || observer_(data,size,index); }
+    catch (...) { return false; }
+}
+
+// Checks every SPS of the packet, also behind the first coded slice.
+const char* Encoder::Impl::scan(SpsSource source,const uint8_t* data,std::size_t size,bool& picture,bool& key,
+                                NalCounts* counts)
 {
     const char* error=nullptr;
     const auto result=scan_nals(data,size,picture,key,[&](const uint8_t* nal,std::size_t length) {
         error=signal_.add(source,nal,length);
         return !error;
-    });
+    },counts);
     const bool stream=source==SpsSource::stream;
     switch (result) {
     case NalScan::ok: return nullptr;
@@ -1221,24 +1309,33 @@ bool Encoder::Impl::accept(IMFSample* sample,std::vector<Encoded>& output)
         if (!lock.good()) return fail("packet_buffer");
         if (!lock.size) return fail("packet_empty");
         bool picture=false;
-        if (const auto error=scan(SpsSource::stream,lock.data,lock.size,picture,packet.key)) {
+        NalCounts sets;
+        if (const auto error=scan(SpsSource::stream,lock.data,lock.size,picture,packet.key,&sets)) {
             // Put the other source on record too. It cannot change the result.
             if (!header_checked_) static_cast<void>(check_sequence_header());
             return fail(error);
         }
         if (!picture) return fail("packet_without_picture");
+        stream_checked_=stream_checked_ || sets.prefix_sps;
+        if (diagnostics->fixed && !stream_checked_) return fail("inband_sps_missing");
         packet.bytes=lock.size;
+        if (!header_checked_ || !signal_.verified())
+            if (const auto error=check_sequence_header()) return fail(error);
+        if (profile_conflict_) return fail("negotiated_profile_mismatch");
+        if (!received_ && !packet.key) return fail("first_packet_not_key");
+        received_=true;
+        if (diagnostics) {
+            ++diagnostics->packets;
+            diagnostics->keys+=packet.key;
+            if (packet.key) {
+                diagnostics->key_sets.vps+=sets.vps!=0;
+                diagnostics->key_sets.sps+=sets.sps!=0;
+                diagnostics->key_sets.pps+=sets.pps!=0;
+            }
+        }
+        packet.observed=std::chrono::steady_clock::now();
+        if (!observe(lock.data,packet.bytes,packet.index)) return fail("packet_observer_failed");
     }
-    if (!header_checked_ || !signal_.verified())
-        if (const auto error=check_sequence_header()) return fail(error);
-    if (profile_conflict_) return fail("negotiated_profile_mismatch");
-    if (!received_ && !packet.key) return fail("first_packet_not_key");
-    received_=true;
-    if (diagnostics) {
-        ++diagnostics->packets;
-        diagnostics->keys+=packet.key;
-    }
-    packet.observed=std::chrono::steady_clock::now();
     output.push_back(packet);
     pending_.erase(found);
     return true;
@@ -1250,14 +1347,20 @@ bool Encoder::Impl::finish(std::vector<Encoded>& output)
     if (state_==State::failed) return false;
     // Without a packet nothing about the encoder has been verified.
     if (!next_) return fail("no_frames");
-    if (bad("end_of_stream",transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,input_id_)) ||
-        bad("drain",transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)))
-        return fail("drain_rejected");
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(kDrainMs);
     const auto begin=GetTickCount64();
+    const auto expired=[&] { return std::chrono::steady_clock::now()>=deadline; };
+    if (bad("end_of_stream",transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,input_id_)))
+        return fail("drain_rejected");
+    if (expired()) return fail("drain_timeout");
+    if (bad("drain",transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)))
+        return fail("drain_rejected");
     auto progress=begin;
     for (;;) {
+        if (expired()) return fail("drain_timeout");
         const auto before=pending_.size();
         if (!collect(output)) return false;
+        if (expired()) return fail("drain_timeout");
         if (events_->drained()) break;
         if (pending_.size()!=before) progress=GetTickCount64();
         if (!wait(std::min(progress+kWaitMs,begin+kDrainMs)) &&
@@ -1265,7 +1368,15 @@ bool Encoder::Impl::finish(std::vector<Encoded>& output)
             return fail("drain_timeout");
     }
     if (!pending_.empty()) return fail("packet_missing");
-    static_cast<void>(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0));
+    if (diagnostics->fixed && !stream_checked_) return fail("inband_sps_missing");
+    // A format change without a packet after it has not been checked yet.
+    if (!header_checked_ || !signal_.verified())
+        if (const auto error=check_sequence_header()) return fail(error);
+    if (bad("end_streaming",transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0)))
+        return fail("end_streaming_failed");
+    if (bad("event",events_->error())) return fail("encoder_event_error");
+    if (device_lost()) return fail("device_removed");
+    if (expired()) return fail("drain_timeout");
     status_="ok";
     if (diagnostics) {
         diagnostics->status=status_;
@@ -1318,6 +1429,20 @@ void print_types(std::ostream& out,const Diagnostics& d)
     }
 }
 
+// AC-165. Verdicts are 1 same, 0 different, -1 unknown.
+void print_candidate(std::ostream& out,const Diagnostics& d)
+{
+    if (!d.fixed) return; // The report of the earlier commands stays as it was.
+    const auto& c=d.candidate;
+    print(out,"# mft_candidate\t%d\t%u\t%u\t%d\t%u\t%u\t%d\n",c.ordinal,c.first,c.second,
+          static_cast<int>(c.stable),c.same_pairs,c.unknown_pairs,static_cast<int>(c.inventory));
+    for (std::size_t i=0;i<c.compared;++i)
+        print(out,"# mft_candidate_relation\t%d\t%u\t%d\t%d\t%d\n",c.ordinal,static_cast<unsigned>(i),
+              static_cast<int>(c.others[i].component),static_cast<int>(c.others[i].url),
+              static_cast<int>(c.others[i].overall));
+    print(out,"# hevc_key_sets\t%u\t%u\t%u\t%u\n",d.keys,d.key_sets.vps,d.key_sets.sps,d.key_sets.pps);
+}
+
 // Returns the evidence: 1 from the stream, 2 from the sequence header, or -1 if
 // anything was rejected.
 int print_sps(std::ostream& out,const SpsLog& log)
@@ -1359,6 +1484,7 @@ bool write_hevc_diagnostics(std::ostream& out)
           d.nv12 ? 1 : d.p010 ? 2 : 4);
     print(out,"# hevc_status\t%s\n",d.status);
     print(out,"# mft_enumeration\t0x%08lX\t%u\n",hex(d.enumeration),d.found);
+    print_candidate(out,d);
     for (std::size_t n=0;n<d.attempts.size;++n) {
         const auto& attempt=d.attempts.items[n];
         const auto id=static_cast<unsigned>(n);
@@ -1407,11 +1533,11 @@ bool Encoder::poll(std::vector<Encoded>& output) {
     catch (...) { return impl_->fail("out_of_memory"); }
 }
 
-bool Encoder::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
+bool Encoder::open(ID3D11Device* device,bool hdr,bool p010,bool nv12,int candidate,PacketObserver observer)
 {
     if (!impl_) return false;
     bool good=false;
-    try { good=impl_->open(device,hdr,p010,nv12); }
+    try { good=impl_->open(device,hdr,p010,nv12,candidate,observer); }
     catch (...) { impl_->fail("out_of_memory"); }
     if (!good) impl_->close();
     return good;

@@ -17,6 +17,25 @@ int main() {
     CHECK(o.mode==Mode::Hevc422 && o.hdr && o.adapter==31 && !b.goodput_mbps);
     CHECK(parse_test(L"\t--compression-test hevc420 sdr 10 0 600 20 ",o,b));
     CHECK(!o.hdr && o.mode==Mode::Hevc420 && o.seconds==10 && b.bytes_per_us()==50);
+    // AC-165/166/168. No implicit switching, timing or fallback in a pixel check.
+    CHECK(parse_test(L"--compression-test hevc420 hdr 10 0 --mft 1 --pixels",o,b));
+    CHECK(o.pixels && o.candidate==1 && !b.goodput_mbps);
+    CHECK(parse_test(L"--compression-test hevc420-8 hdr 180 1 --mft 0 600 20",o,b));
+    CHECK(!o.pixels && o.candidate==0 && b.reserve_mbps==20);
+    CHECK(parse_test(L"--compression-test hevc420 hdr 10 0 --mft 31",o,b) && o.candidate==31);
+    CHECK(parse_test(L"--compression-test hevc420 hdr 10 0",o,b) && o.candidate==-1 && !o.pixels);
+    for(auto bad : {L"--compression-test hevc420 hdr 10 0 --mft",
+                    L"--compression-test hevc420 hdr 10 0 --mft 32",
+                    L"--compression-test hevc420 hdr 10 0 --mft -1",
+                    L"--compression-test hevc420 hdr 10 0 --pixels",
+                    L"--compression-test hevc420 sdr 10 0 --mft 0",
+                    L"--compression-test vpl420 hdr 10 0 --mft 0",
+                    L"--compression-test hevc422 hdr 10 0 --mft 1",
+                    L"--compression-test raw hdr 10 0 --mft 1",
+                    L"--compression-test hevc420 hdr 180 0 --mft 0 --pixels",
+                    L"--compression-test hevc420 hdr 10 0 --mft 0 --pixels 500 20",
+                    L"--compression-test hevc420 hdr 10 0 --mft 0 --mft 1"})
+        CHECK(!parse_test(bad,o,b));
     // AC-161..164: new modes need their exact name, PQ, and no rates for a query.
     for (auto bad : {L"--compression-test hevc420-8 sdr 10 0", L"--compression-test hevc420-10 hdr 10 0",
                      L"--compression-test hevc422-8 hdr 10 0", L"--compression-test hevc420 -8 hdr 10 0",

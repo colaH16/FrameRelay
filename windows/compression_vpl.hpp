@@ -17,4 +17,14 @@ const char* query_vpl(ID3D11Device* device,unsigned depth,bool is422);
 // Numeric "#" lines about the last query, bounded in number.
 void write_vpl_diagnostics(std::ostream& out);
 
+// AC-167. Writes one numeric line to stderr before it returns: sequence, stage,
+// status and performance counter. 1 to 9 are for the caller, query_vpl uses 10
+// and up. The status of a return must be the real one, never an assumed 0. Keeps
+// the last Windows error. One thread. See docs/vpl-trace.md.
+void vpl_mark(unsigned stage,int status=0) noexcept;
+
+// False if stderr is missing or any mark could not be written. No later mark is
+// written then, and the query itself goes on as before.
+bool vpl_trace_valid() noexcept;
+
 } // namespace fr41

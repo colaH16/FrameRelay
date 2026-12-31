@@ -51,7 +51,7 @@ bool append_diagnostics(std::ostream& out,Mode mode) {
 // AC-156/160. One numeric report after the timed section, no paths, names,
 // frame contents, hardware serial numbers, or free-form driver messages.
 bool report(const Options& o,const char* status,const std::vector<Row>& rows,
-            double cpu,unsigned vendor,unsigned deviceId) {
+            double cpu,unsigned vendor,unsigned deviceId,std::string_view sample) {
     if(emitted) return false;
     const Stats s=summarize(o,rows,limit);
     std::ostringstream out;
@@ -62,6 +62,21 @@ bool report(const Options& o,const char* status,const std::vector<Row>& rows,
         reason.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789.-")==reason.npos;
     out<<"# fr41\t1\n# status\t"<<(validReason?reason:"unknown")<<"\n# mode\t"<<modes[static_cast<unsigned>(o.mode)]
        <<"\n# hdr\t"<<o.hdr<<"\n# adapter\t"<<o.adapter<<"\n# vendor_device\t"<<vendor<<'\t'<<deviceId;
+    if(o.candidate>=0) out<<"\n# selected_candidate\t"<<o.candidate;
+    if(o.pixels) {
+        // AC-166. No rate, timing rows, or implication of visual equivalence.
+        std::string metrics(sample);
+        const bool valid=clean_diagnostics(metrics);
+        out<<"\n# pixel_probe\t1\n# timed_test\t0\n# quality_approved\t0"
+           <<"\n# input_bits\t"<<(is_8bit(o.mode)?8:10);
+        if(valid) out<<'\n'<<metrics;
+        const bool detailed=append_diagnostics(out,o.mode);
+        out<<'\n';
+        emitted=true;
+        const bool written=out.good() && write_result(out.str());
+        accepted=written && valid && detailed && rows.empty() && reason=="pixels_measured";
+        return written;
+    }
     if(is_query(o.mode)) {
         // A capability answer. No timing, count or rate that could read as a pass.
         out<<"\n# query_only\t1\n# timed_test\t0\n# requested_depth_chroma\t"<<(is_8bit(o.mode)?8:10)

@@ -8,6 +8,7 @@
 #include <memory>
 #include <new>
 #include <vector>
+#include <string_view>
 
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
@@ -41,6 +42,8 @@ struct Options {
     bool hdr;
     unsigned seconds;
     unsigned adapter;
+    int candidate = -1; // AC-165. No index preserves the original selection.
+    bool pixels = false; // AC-166. Separate untimed in-memory sample.
 };
 
 struct Row {
@@ -238,7 +241,7 @@ private:
 };
 
 bool report(const Options&, const char* status, const std::vector<Row>& rows,
-            double cpu_seconds, unsigned vendor, unsigned deviceId);
+            double cpu_seconds, unsigned vendor, unsigned deviceId, std::string_view sample = {});
 
 } // namespace fr41
 

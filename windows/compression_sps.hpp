@@ -297,31 +297,43 @@ inline SpsParse parse_sps(const std::uint8_t* nal,std::size_t size,Sps& sps)
 // Position of the next 00 00 01, or size if there is none.
 inline std::size_t find_start_code(const std::uint8_t* data,std::size_t size,std::size_t from)
 {
-    for (std::size_t i=from;size>=3 && i<=size-3;++i)
-        if (!data[i] && !data[i+1] && data[i+2]==1) return i;
+    for (std::size_t i=from;size>=3 && i<=size-3;) {
+        if (data[i+2]>1) i+=3; // No start code can contain this byte.
+        else if (!data[i] && !data[i+1] && data[i+2]==1) return i;
+        else ++i;
+    }
     return size;
 }
 
 enum class NalScan : std::uint8_t { ok, framing, malformed, rejected };
+struct NalCounts { unsigned vps=0, sps=0, pps=0; bool prefix_sps=false; };
 
-// Reads up to the first coded slice and passes every SPS before it to use,
-// which returns false to stop.
+// AC-165. Reads the whole packet and passes every SPS to use, also behind the
+// first coded slice. use returns false to stop. The first slice decides whether
+// the picture is a key.
 template <class Use>
-NalScan scan_nals(const std::uint8_t* data,std::size_t size,bool& picture,bool& key,Use&& use)
+NalScan scan_nals(const std::uint8_t* data,std::size_t size,bool& picture,bool& key,Use&& use,
+                  NalCounts* counts=nullptr)
 {
+    bool sliced=false;
     std::size_t zeros=0;
     while (zeros<size && !data[zeros]) ++zeros;
     if (zeros<2 || zeros>=size || data[zeros]!=1) return NalScan::framing;
     for (auto at=zeros+1;at<size;) {
         if (size-at<2 || (data[at]&0x80)) return NalScan::malformed;
         const unsigned type=(data[at]>>1)&0x3f;
-        if (type<32) {
-            picture=true;
+        if (type<32 && !sliced) {
+            sliced=picture=true;
             key=type>=16 && type<=21; // BLA, IDR and CRA.
-            return NalScan::ok;
         }
         const auto end=find_start_code(data,size,at);
         if (end-at<2) return NalScan::malformed;
+        if (counts) {
+            counts->vps+=type==32;
+            counts->sps+=type==33;
+            if (!sliced && type==33) counts->prefix_sps=true;
+            counts->pps+=type==34;
+        }
         if (type==33 && !use(data+at,end-at)) return NalScan::rejected;
         if (end==size) break;
         at=end+3;

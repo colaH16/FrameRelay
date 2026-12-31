@@ -43,3 +43,14 @@ Common columns:
 HDR needs 9/16/9, limited range, and the requested chroma format, bit depth and size. An 8-bit result is "8-bit PQ", not HDR10.
 
 SPS tokens, all of them failures: `sps_truncated`, `sps_malformed`, `sps_extension_unsupported`, `sps_missing`, `sps_{profile,chroma,depth,size,color}_mismatch`, `sps_color_invalid`, `sps_color_missing`, `sps_color_unspecified`, `color_unverified` (SDR only), `sps_signal_changed` (differs from an earlier SPS of the same source), `sps_source_conflict` (the stream and the sequence header disagree), `sequence_header_{framing,malformed,unreadable}`.
+
+## Fixed candidates and pixel evidence in build 43
+
+- `selected_candidate` gives the requested enumeration position. A pinned candidate can be entry 1 even when `mft_attempt` reports attempt 0.
+- `mft_candidate` gives the position, initial and repeated enumeration sizes, stability, number of duplicate pairs, number of unresolved pairs and inventory verdict. Comparison codes are 1 for equal, 0 for different, −1 for unknown. Inventory 1 permits a distinct count within this enumeration, 0 indicates duplicates and −1 means incomplete evidence. Positions can change between runs. They never identify separate physical encoders on their own.
+- `mft_candidate_relation` gives the selected and compared positions, then component, hardware URL and combined comparisons. Raw identifiers stay local to the process.
+- `hevc_key_sets` gives key packets and counts of key packets containing VPS, SPS and PPS respectively. Parameter sets can remain active across later pictures.
+- `pixel_probe` is 1 for the untimed sample. `pixel_status` describes the decoder check. `pixel_quality` stays −1 until visual evaluation, even when the sample succeeds.
+- `pixel_error_*` reports region, component (Y, Cb, Cr as 0, 1, 2), unit depth, sample count, changed count, signed sum, absolute sum, sum of squares, p99 absolute error, maximum and newly clipped count. Regions 0 through 4 cover dark steps, gray ramp, highlights, color edges and a pre-quantized staircase. Separate chroma subsampling and depth conversion from the compression delta against the actual planar input. These measure one synthetic sample. They cannot predict temporal quality or game performance.
+
+The synthetic reference starts from 10-bit 4:2:2 code values and uses co-sited 1–2–1 filtering and integer rounding. The timed RGB shaders use a 2×2 mean before quantization. Conversion counters describe the reference patch only. The codec delta uses the verified uploaded planes at their native depth. The independent decoder is an available synchronous Media Foundation decoder and is used only in the untimed check.

@@ -76,7 +76,21 @@ inline bool parse_test(std::wstring_view args, Options& opt, Budget& budget) {
     if (is_hdr_only(opt.mode) && !opt.hdr) return false;
     if (is_query(opt.mode) && opt.seconds!=10) return false;
     budget={};
+    opt.candidate=-1;
+    opt.pixels=false;
     auto speed=word();
+    // AC-165/166. These options are deliberately outside the legacy grammar.
+    if(speed==L"--mft") {
+        unsigned n;
+        if(!opt.hdr || (opt.mode!=Mode::Hevc420 && opt.mode!=Mode::Hevc420_8) ||
+           !number(word(),n) || n>31) return false;
+        opt.candidate=static_cast<int>(n);
+        speed=word();
+        if(speed==L"--pixels") {
+            opt.pixels=true;
+            return opt.seconds==10 && word().empty();
+        }
+    }
     if(speed.empty()) return true;
     if(is_query(opt.mode)) return false; // Nothing is encoded, so no rate applies.
     return number(speed,budget.goodput_mbps) && budget.goodput_mbps<=100000 &&

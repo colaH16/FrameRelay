@@ -7,6 +7,7 @@
 
 #include "compression_vpl.hpp"
 #include "vpl_decision.hpp"
+#include "vpl_trace.hpp"
 
 #include <windows.h>
 #include <cfgmgr32.h>
@@ -72,6 +73,7 @@ struct Pass {
 };
 
 struct State {
+    bool release_failed=false, unload_failed=false;
     std::size_t count=0;
     Value values[kMaxValues]{};
     Pass passes[2]{}; // The real request, then the same one without color.
@@ -83,6 +85,33 @@ void note(const char* name,long long value)
 {
     if (state.count<kMaxValues) state.values[state.count++]={name,value};
 }
+
+// AC-167. Straight to the handle, past any buffer of this process.
+struct Stderr {
+    HANDLE handle=nullptr;
+
+    bool open() noexcept {
+        handle=GetStdHandle(STD_ERROR_HANDLE);
+        return handle && handle!=INVALID_HANDLE_VALUE && GetFileType(handle)!=FILE_TYPE_UNKNOWN;
+    }
+    bool write(const char* text,std::size_t size) noexcept {
+        DWORD written=0;
+        return WriteFile(handle,text,static_cast<DWORD>(size),&written,nullptr) && written==size;
+    }
+    std::int64_t ticks() noexcept {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        return now.QuadPart;
+    }
+};
+
+constinit vpl::Trace<Stderr> trace{};
+
+struct Stage : vpl::Step {
+    explicit Stage(unsigned number) noexcept : Step(vpl_mark,number) {}
+};
+
+int last_error() { return vpl::fail_code(static_cast<int>(GetLastError())); }
 
 // --- Installed runtime ------------------------------------------------------
 
@@ -99,7 +128,19 @@ private:
 class Library {
 public:
     Library()=default;
-    ~Library() { if (handle && !keep) FreeLibrary(handle); }
+    ~Library() {
+        if (!handle) return;
+        if (!traced) {
+            FreeLibrary(handle);
+        } else if (keep) {
+            vpl_mark(vpl::stage::kept,keep);
+        } else {
+            Stage step(vpl::stage::unload);
+            const bool freed=FreeLibrary(handle)!=FALSE;
+            step.done(freed ? 0 : last_error());
+            if (!freed) state.unload_failed=true;
+        }
+    }
     Library(const Library&)=delete;
     Library& operator=(const Library&)=delete;
 
@@ -108,7 +149,8 @@ public:
         return function!=nullptr;
     }
     HMODULE handle=nullptr;
-    bool keep=false; // Its threads may still run.
+    bool traced=false; // The Intel runtime, not a Windows library.
+    int keep=0;        // Status of a failed close. Its threads may still run.
 };
 
 struct File {
@@ -206,15 +248,20 @@ const char* find_package(std::uint32_t device,wchar_t (&folder)[kPath])
 const char* load_runtime(std::uint32_t device,Library& library)
 {
     wchar_t path[kPath]{};
-    if (const auto failure=find_package(device,path)) return failure;
+    Stage folder(vpl::stage::folder);
+    const auto failure=find_package(device,path);
+    folder.done(failure ? -1 : 0);
+    if (failure) return failure;
     if (!append(path,kLibrary) || std::wcslen(path)>=MAX_PATH) return "vpl_runtime_path_rejected";
 
+    Stage check(vpl::stage::file);
     File file;
     file.handle=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                             FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     if (file.handle==INVALID_HANDLE_VALUE) {
         const auto error=GetLastError();
         note("file_error",error);
+        check.done(vpl::fail_code(static_cast<int>(error)));
         return error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND ?
             "vpl_runtime_not_installed" : "vpl_runtime_unreadable";
     }
@@ -225,19 +272,30 @@ const char* load_runtime(std::uint32_t device,Library& library)
                                                 FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
     if (GetFileType(file.handle)!=FILE_TYPE_DISK || !GetFileInformationByHandle(file.handle,&about) ||
         (about.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) ||
-        !length || length>=kPath || std::wcsncmp(actual,L"\\\\?\\",4) || !same_path(actual+4,path))
+        !length || length>=kPath || std::wcsncmp(actual,L"\\\\?\\",4) || !same_path(actual+4,path)) {
+        check.done(-1);
         return "vpl_runtime_path_rejected";
+    }
+    check.done(0);
 
     // Dependencies come from the same package or System32 only.
+    Stage load(vpl::stage::load);
+    library.traced=true;
     library.handle=LoadLibraryExW(path,nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!library.handle) {
-        note("load_error",GetLastError());
+        const auto error=GetLastError();
+        note("load_error",error);
+        load.done(vpl::fail_code(static_cast<int>(error)));
         return "vpl_runtime_load_failed";
     }
+    load.done(0);
+
+    Stage where(vpl::stage::module_path);
     wchar_t loaded[kPath]{};
     const auto loaded_length=GetModuleFileNameW(library.handle,loaded,static_cast<DWORD>(kPath));
-    if (!loaded_length || loaded_length>=kPath || !same_path(loaded,path)) return "vpl_runtime_path_rejected";
-    return nullptr;
+    const bool expected=loaded_length && loaded_length<kPath && same_path(loaded,path);
+    where.done(expected ? 0 : -1);
+    return expected ? nullptr : "vpl_runtime_path_rejected";
 }
 
 // --- Runtime interface ------------------------------------------------------
@@ -271,14 +329,36 @@ struct Api {
 
 class Descriptions {
 public:
-    Descriptions(const Api& api,mfxImplCapsDeliveryFormat format) : release_(api.release) {
+    Descriptions(const Api& api,mfxImplCapsDeliveryFormat format,const vpl::stage::List& stages)
+        : release_(api.release), stages_(stages) {
+        Stage step(stages_.enumerate);
         items_=api.describe(format,&count_);
+        step.done(items_ && count_ ? 0 : -1);
         if (!items_) count_=0;
     }
-    // The runtime frees the array together with its last entry.
+    // The runtime frees the array together with its last entry. An excessive
+    // count shares one pair of marks, which keeps the trace short.
     ~Descriptions() {
-        for (mfxU32 i=0;i<count_;++i)
-            if (const auto item=items_[i]) release_(item);
+        const mfxU32 single=count_<kMaxImplementations ? count_ : kMaxImplementations;
+        for (mfxU32 i=0;i<single;++i) {
+            const auto item=items_[i];
+            if (!item) continue;
+            Stage step(stages_.release);
+            const int status=release_(item);
+            step.done(status);
+            if (status) state.release_failed=true;
+        }
+        if (count_==single) return;
+        Stage step(stages_.rest);
+        int first=0; // The first failure.
+        for (mfxU32 i=single;i<count_;++i) {
+            const auto item=items_[i];
+            if (!item) continue;
+            const int status=release_(item);
+            if (!first) first=status;
+        }
+        step.done(first);
+        if (first) state.release_failed=true;
     }
     Descriptions(const Descriptions&)=delete;
     Descriptions& operator=(const Descriptions&)=delete;
@@ -287,6 +367,7 @@ public:
 
 private:
     ReleaseImpl release_;
+    vpl::stage::List stages_;
     mfxHDL* items_=nullptr;
     mfxU32 count_=0;
 };
@@ -303,10 +384,9 @@ bool offers_d3d11(const mfxImplDescription& about)
 
 // Finds the implementation on the very adapter of the device. The two lists are
 // parallel, which the device number in each entry has to confirm.
-const char* choose_implementation(const Api& api,const DXGI_ADAPTER_DESC1& adapter,mfxU32& id)
+const char* match_implementation(const Descriptions& general,const Descriptions& extended,
+                                 const DXGI_ADAPTER_DESC1& adapter,mfxU32& id)
 {
-    const Descriptions general(api,MFX_IMPLCAPS_IMPLDESCSTRUCTURE);
-    const Descriptions extended(api,MFX_IMPLCAPS_DEVICE_ID_EXTENDED);
     const auto count=general.count();
     note("implementations",count);
     note("identities",extended.count());
@@ -334,6 +414,16 @@ const char* choose_implementation(const Api& api,const DXGI_ADAPTER_DESC1& adapt
     if (chosen<0) return "vpl_adapter_not_matched";
     id=general.get<mfxImplDescription>(static_cast<mfxU32>(chosen))->VendorImplID;
     return nullptr;
+}
+
+const char* choose_implementation(const Api& api,const DXGI_ADAPTER_DESC1& adapter,mfxU32& id)
+{
+    const Descriptions general(api,MFX_IMPLCAPS_IMPLDESCSTRUCTURE,vpl::stage::general);
+    const Descriptions extended(api,MFX_IMPLCAPS_DEVICE_ID_EXTENDED,vpl::stage::extended);
+    Stage step(vpl::stage::read);
+    const auto failure=match_implementation(general,extended,adapter,id);
+    step.done(failure ? -1 : 0);
+    return failure; // Releases the extended list first, then the general one.
 }
 
 // --- Request ----------------------------------------------------------------
@@ -457,7 +547,9 @@ const char* ask(const Api& api,mfxSession session,const Format& format,bool with
     Parameters wanted(with_color), in(with_color), out(with_color);
     wanted.request(format);
     in.request(format);
+    Stage step(with_color ? vpl::stage::query_color : vpl::stage::query_plain);
     const auto status=api.query(session,&in.video,&out.video);
+    step.done(status);
     pass.ran=true;
     pass.status=status;
     if (!out.intact(with_color)) return "vpl_query_malformed";
@@ -465,39 +557,66 @@ const char* ask(const Api& api,mfxSession session,const Format& format,bool with
     return vpl::verdict(status,pass.changes());
 }
 
+// Runs one call between its marks.
+template <class Call> mfxStatus traced(unsigned stage,Call call)
+{
+    Stage step(stage);
+    const mfxStatus status=call();
+    step.done(status);
+    return status;
+}
+
+struct BoundDevice {
+    ComPtr<ID3D11Device> device;
+    BoundDevice()=default;
+    ~BoundDevice() {
+        if (!device) return;
+        Stage step(vpl::stage::release_device);
+        device.Reset();
+        step.done(0); // Release has no status.
+    }
+    BoundDevice(const BoundDevice&)=delete;
+    BoundDevice& operator=(const BoundDevice&)=delete;
+};
+
 const char* query_session(const Api& api,mfxSession session,ID3D11Device* device,
                           const DXGI_ADAPTER_DESC1& adapter,const Format& format)
 {
     mfxVersion version{};
-    auto status=api.version(session,&version);
+    auto status=traced(vpl::stage::version,[&] { return api.version(session,&version); });
     note("version_status",status);
     note("api_major",version.Major);
     note("api_minor",version.Minor);
     if (status!=MFX_ERR_NONE || version.Major!=2) return "vpl_version_unsupported";
 
-    status=api.set_handle(session,MFX_HANDLE_D3D11_DEVICE,device);
+    status=traced(vpl::stage::set_handle,
+                  [&] { return api.set_handle(session,MFX_HANDLE_D3D11_DEVICE,device); });
     note("bind_status",status);
     if (status!=MFX_ERR_NONE) return "vpl_device_not_bound";
 
     // Per mfxvideo.h the handle comes with a reference that the caller releases.
     mfxHDL handle=nullptr;
-    status=api.get_handle(session,MFX_HANDLE_D3D11_DEVICE,&handle);
-    ComPtr<ID3D11Device> bound;
-    if (status==MFX_ERR_NONE && handle) bound.Attach(static_cast<ID3D11Device*>(handle));
-    const bool same=bound.Get()==device;
+    BoundDevice bound;
+    {
+        Stage step(vpl::stage::get_handle);
+        status=api.get_handle(session,MFX_HANDLE_D3D11_DEVICE,&handle);
+        if (status==MFX_ERR_NONE && handle) bound.device.Attach(static_cast<ID3D11Device*>(handle));
+        step.done(status==MFX_ERR_NONE && bound.device.Get()!=device ? -1 : status);
+    }
+    const bool same=bound.device.Get()==device;
     note("get_handle_status",status);
     note("bound_same_device",same);
     if (!same) return "vpl_device_not_bound";
 
     mfxIMPL implementation=0;
-    status=api.implementation(session,&implementation);
+    status=traced(vpl::stage::implementation,[&] { return api.implementation(session,&implementation); });
     note("implementation_status",status);
     note("session_implementation",implementation);
     if (status!=MFX_ERR_NONE || !vpl::is_hardware_d3d11(implementation)) return "vpl_not_hardware_d3d11";
 
     mfxPlatform platform{};
     platform.MediaAdapterType=MFX_MEDIA_UNKNOWN; // Zero would read as integrated.
-    status=api.platform(session,&platform);
+    status=traced(vpl::stage::platform,[&] { return api.platform(session,&platform); });
     note("platform_status",status);
     note("platform_device",platform.DeviceId);
     note("platform_adapter_type",platform.MediaAdapterType);
@@ -517,20 +636,27 @@ const char* query_adapter(ID3D11Device* device,const Format& format)
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Multithread> threads;
     ComPtr<ID3D11VideoDevice> video;
+    Stage inspect(vpl::stage::adapter);
+    HRESULT hr=S_OK; // The failed call, if it was one.
     device->GetImmediateContext(context.GetAddressOf());
     if (!(device->GetCreationFlags()&D3D11_CREATE_DEVICE_VIDEO_SUPPORT) ||
-        FAILED(device->QueryInterface(IID_PPV_ARGS(video.GetAddressOf()))) ||
-        FAILED(context.As(&threads)) || !threads->GetMultithreadProtected())
+        FAILED(hr=device->QueryInterface(IID_PPV_ARGS(video.GetAddressOf()))) ||
+        FAILED(hr=context.As(&threads)) || !threads->GetMultithreadProtected()) {
+        inspect.done(vpl::fail_code(hr));
         return "vpl_device_not_prepared";
+    }
 
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> parent;
     ComPtr<IDXGIAdapter1> adapter;
     DXGI_ADAPTER_DESC1 about{};
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf()))) ||
-        FAILED(dxgi->GetAdapter(parent.GetAddressOf())) || FAILED(parent.As(&adapter)) ||
-        FAILED(adapter->GetDesc1(&about)))
+    if (FAILED(hr=device->QueryInterface(IID_PPV_ARGS(dxgi.GetAddressOf()))) ||
+        FAILED(hr=dxgi->GetAdapter(parent.GetAddressOf())) || FAILED(hr=parent.As(&adapter)) ||
+        FAILED(hr=adapter->GetDesc1(&about))) {
+        inspect.done(vpl::fail_code(hr));
         return "vpl_adapter_unknown";
+    }
+    inspect.done(0);
     note("adapter_vendor",about.VendorId);
     note("adapter_device",about.DeviceId);
     if (about.VendorId!=0x8086 || (about.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)) return "vpl_adapter_not_intel";
@@ -539,37 +665,68 @@ const char* query_adapter(ID3D11Device* device,const Format& format)
     Library library;
     if (const auto failure=load_runtime(about.DeviceId,library)) return failure;
     Api api;
-    if (!api.load(library)) return "vpl_runtime_incomplete";
+    {
+        Stage step(vpl::stage::functions);
+        const bool complete=api.load(library);
+        step.done(complete ? 0 : last_error());
+        if (!complete) return "vpl_runtime_incomplete";
+    }
 
     mfxInitializationParam start{};
     start.AccelerationMode=MFX_ACCEL_MODE_VIA_D3D11;
     if (const auto failure=choose_implementation(api,about,start.VendorImplID)) return failure;
+    if (state.release_failed) return "vpl_description_release_failed";
     mfxSession session=nullptr;
+    Stage open(vpl::stage::initialize);
     const auto opened=api.initialize(start,&session);
+    open.done(opened==MFX_ERR_NONE && !session ? -1 : opened);
     note("session_status",opened);
     const char* result="vpl_session_failed";
     if (opened==MFX_ERR_NONE && session) result=query_session(api,session,device,about,format);
     if (session) {
-        const auto closed=api.close(session);
+        const auto closed=traced(vpl::stage::close,[&] { return api.close(session); });
         note("close_status",closed);
         if (closed!=MFX_ERR_NONE) {
-            library.keep=true;
+            library.keep=closed;
             if (result==vpl::supported) result="vpl_close_failed";
         }
     }
+    Stage health(vpl::stage::removed);
     const auto removed=device->GetDeviceRemovedReason();
+    health.done(removed);
     note("device_removed_reason",removed);
     return FAILED(removed) ? "vpl_device_removed" : result;
 }
 
 } // namespace
 
+void vpl_mark(unsigned stage,int status) noexcept
+{
+    const auto error=GetLastError(); // Callers read it after the mark.
+    trace.mark(stage,status);
+    SetLastError(error);
+}
+
+bool vpl_trace_valid() noexcept
+{
+    const auto error=GetLastError();
+    const bool valid=trace.valid();
+    SetLastError(error);
+    return valid;
+}
+
 const char* query_vpl(ID3D11Device* device,unsigned depth,bool is422)
 {
+    Stage step(vpl::stage::query);
     state.count=0;
+    state.release_failed=state.unload_failed=false;
     for (auto& pass : state.passes) { pass.ran=false; pass.status=0; pass.count=0; }
-    if (!device || (depth!=8 && depth!=10) || (is422 && depth!=10)) return "vpl_invalid_request";
-    return query_adapter(device,is422 ? kY210 : depth==10 ? kP010 : kNv12);
+    const bool valid=device && (depth==8 || depth==10) && (!is422 || depth==10);
+    auto result=valid ? query_adapter(device,is422 ? kY210 : depth==10 ? kP010 : kNv12) :
+        "vpl_invalid_request";
+    if (state.unload_failed && result==vpl::supported) result="vpl_unload_failed";
+    step.done(result==vpl::supported ? 0 : -1); // The report has the reason.
+    return result;
 }
 
 void write_vpl_diagnostics(std::ostream& out)
