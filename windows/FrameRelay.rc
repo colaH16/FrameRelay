@@ -3,3 +3,5 @@
 IDI_FRAMERELAY ICON "FrameRelay.ico"
 // Preserve the BSD redistribution notice inside the standalone executable.
 411 RCDATA "../third_party/lz4/LICENSE"
+// MIT notice for the Intel VPL API headers used by the query-only probe.
+412 RCDATA "../third_party/vpl/LICENSE"

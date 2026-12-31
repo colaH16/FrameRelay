@@ -4,6 +4,8 @@
 #include <wrl/client.h>
 #include "compression_stats.hpp"
 #include "compression_run.hpp"
+#include "compression_hevc.hpp"
+#include "compression_vpl.hpp"
 #include "pack_shader.hpp"
 #include <iomanip>
 #include <locale>
@@ -26,6 +28,24 @@ bool write_result(const std::string& text) {
         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),static_cast<DWORD>(text.size()),&n,nullptr)
         && n==text.size();
 }
+// AC-161..163. Written for failed runs too, since they need the evidence most.
+bool append_diagnostics(std::ostream& out,Mode mode) {
+    std::string text;
+    bool complete=true;
+    try {
+        std::ostringstream lines;
+        lines.imbue(std::locale::classic());
+        if(is_query(mode)) write_vpl_diagnostics(lines);
+        else complete=write_hevc_diagnostics(lines);
+        if(lines.good()) text=lines.str();
+    } catch(...) { text.clear(); }
+    // Incomplete evidence cannot pass, but what there is stays in the report.
+    const bool clean=clean_diagnostics(text);
+    const bool good=clean && complete;
+    out<<"\n# diagnostics_valid\t"<<good;
+    if(clean) out<<'\n'<<text;
+    return good;
+}
 }
 
 // AC-156/160. One numeric report after the timed section, no paths, names,
@@ -41,8 +61,19 @@ bool report(const Options& o,const char* status,const std::vector<Row>& rows,
     const bool validReason=!reason.empty() && reason.size()<=80 &&
         reason.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789.-")==reason.npos;
     out<<"# fr41\t1\n# status\t"<<(validReason?reason:"unknown")<<"\n# mode\t"<<modes[static_cast<unsigned>(o.mode)]
-       <<"\n# hdr\t"<<o.hdr<<"\n# adapter\t"<<o.adapter<<"\n# vendor_device\t"<<vendor<<'\t'<<deviceId
-       <<"\n# seconds\t"<<o.seconds<<"\n# frames\t"<<rows.size()<<"\n# rows_valid\t"<<s.valid
+       <<"\n# hdr\t"<<o.hdr<<"\n# adapter\t"<<o.adapter<<"\n# vendor_device\t"<<vendor<<'\t'<<deviceId;
+    if(is_query(o.mode)) {
+        // A capability answer. No timing, count or rate that could read as a pass.
+        out<<"\n# query_only\t1\n# timed_test\t0\n# requested_depth_chroma\t"<<(is_8bit(o.mode)?8:10)
+           <<'\t'<<(o.mode==Mode::Vpl422?422:420);
+        const bool detailed=append_diagnostics(out,o.mode);
+        out<<"\nindex\tscene\tbytes\tkey\tdue_us\tbegin_us\tdone_us\n";
+        emitted=true;
+        const bool written=out.good() && write_result(out.str());
+        accepted=written && detailed && rows.empty() && reason=="query_supported";
+        return written;
+    }
+    out<<"\n# seconds\t"<<o.seconds<<"\n# frames\t"<<rows.size()<<"\n# rows_valid\t"<<s.valid
        <<"\n# full_count_within_deadline\t"<<s.complete<<"\n# cpu_seconds\t"<<cpu<<"\n# last_done_us\t"<<s.end_us;
     PROCESS_MEMORY_COUNTERS pm{};
     if(GetProcessMemoryInfo(GetCurrentProcess(),&pm,sizeof(pm)))
@@ -62,12 +93,20 @@ bool report(const Options& o,const char* status,const std::vector<Row>& rows,
                <<"\n# modeled_peak_tail_bytes_max_finish_us\t"<<s.maxQueue<<'\t'<<s.tailQueue<<'\t'<<s.worstFinishUs
                <<"\n# modeled_over_budget\t"<<(s.worstFinishUs>500000. || double(s.total)>limit.bytes_per_us()*1e6*o.seconds);
     }
+    bool detailed=true;
+    if(is_hevc(o.mode)) {
+        // What was asked for. The diagnostics tell what the encoder delivered.
+        out<<"\n# source_input_requested_output_bits\t"<<(o.hdr?16:8)<<'\t'<<(is_8bit(o.mode)?8:10)
+           <<'\t'<<(is_8bit(o.mode)?8:10);
+        if(is_8bit(o.mode)) out<<"\n# signal_label\tpq_8bit\n# hdr10\t0";
+        detailed=append_diagnostics(out,o.mode);
+    }
     out<<"\nindex\tscene\tbytes\tkey\tdue_us\tbegin_us\tdone_us\n";
     if(s.valid) for(const auto& r:rows)
         out<<r.index<<'\t'<<r.scene<<'\t'<<r.bytes<<'\t'<<r.key<<'\t'<<r.due_us<<'\t'<<r.begin_us<<'\t'<<r.done_us<<'\n';
     emitted=true;
     const bool written=out.good() && write_result(out.str());
-    accepted=written && s.complete && validReason && reason=="ok";
+    accepted=written && detailed && s.complete && validReason && reason=="ok";
     return written;
 }
 } // namespace fr41
@@ -88,7 +127,8 @@ int compression_main(const wchar_t* args) noexcept {
                     return SUCCEEDED(hr);
                 };
                 if(!compile(generator_shader,"main") || !compile(pack,"mainY210") ||
-                   !compile(pack,"mainP010") || !compile(pack,"mainP010Chroma")) return 4;
+                   !compile(pack,"mainP010") || !compile(pack,"mainP010Chroma") ||
+                   !compile(pack,"mainNV12") || !compile(pack,"mainNV12Chroma")) return 4;
             }
             return 0;
         }
@@ -96,7 +136,7 @@ int compression_main(const wchar_t* args) noexcept {
         if(!parse_test(args,o,limit)) return 2;
         HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);
         if(!h || h==INVALID_HANDLE_VALUE || GetFileType(h)==FILE_TYPE_UNKNOWN) return 3;
-        if(o.mode==Mode::Hevc422 || o.mode==Mode::Hevc420) {
+        if(is_hevc(o.mode)) {
             // Delay imports keep the sender functional on Windows N without MF.
             if(!LoadLibraryExW(L"mfplat.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32) ||
                !LoadLibraryExW(L"mf.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)) {

@@ -1,4 +1,4 @@
-// Build 41. Offline GPU harness of the compression test. It renders synthetic
+// Build 42. Offline GPU harness of the compression test. It renders synthetic
 // frames, never captures, never uses the network and passes only numbers on.
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -15,10 +15,12 @@
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <dxcore_interface.h>
 #include <wrl/client.h>
 
 #include "compression_run.hpp"
 #include "compression_hevc.hpp"
+#include "compression_vpl.hpp"
 #include "pack_shader.hpp"
 
 #include <algorithm>
@@ -172,6 +174,45 @@ struct Adapter {
     unsigned device = 0;
 };
 
+constexpr unsigned intel_vendor = 0x8086;
+
+template <class T>
+bool read_property(IDXCoreAdapter* adapter, DXCoreAdapterProperty property, T& value)
+{
+    return adapter->IsPropertySupported(property) &&
+           SUCCEEDED(adapter->GetProperty(property, sizeof(value), static_cast<void*>(&value)));
+}
+
+// AC-162. 8 bits are allowed on an integrated Intel GPU only. DXGI cannot tell,
+// so ask DXCore about the same LUID. Whatever stays unknown is a failure. The
+// library is loaded for the 8-bit modes alone and stays until process exit.
+void require_integrated_intel(const DXGI_ADAPTER_DESC1& about)
+{
+    using Create = HRESULT(STDAPICALLTYPE*)(REFIID, void**);
+    if (about.VendorId != intel_vendor) fail("adapter_not_intel");
+    const auto library = LoadLibraryExW(L"dxcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) fail("dxcore_unavailable");
+    const auto create = reinterpret_cast<Create>(GetProcAddress(library, "DXCoreCreateAdapterFactory"));
+    if (!create) fail("dxcore_unavailable");
+
+    ComPtr<IDXCoreAdapterFactory> factory;
+    ComPtr<IDXCoreAdapter> adapter;
+    check(create(IID_PPV_ARGS(factory.GetAddressOf())), "dxcore_unavailable");
+    check(factory->GetAdapterByLuid(about.AdapterLuid, IID_PPV_ARGS(adapter.GetAddressOf())),
+          "dxcore_adapter_not_found");
+
+    LUID luid{};
+    bool hardware = false, integrated = false;
+    if (!read_property(adapter.Get(), DXCoreAdapterProperty::InstanceLuid, luid) ||
+        !read_property(adapter.Get(), DXCoreAdapterProperty::IsHardware, hardware) ||
+        !read_property(adapter.Get(), DXCoreAdapterProperty::IsIntegrated, integrated))
+        fail("adapter_integrated_unknown");
+    if (luid.LowPart != about.AdapterLuid.LowPart || luid.HighPart != about.AdapterLuid.HighPart)
+        fail("dxcore_adapter_mismatch");
+    if (!hardware) fail("adapter_is_software");
+    if (!integrated) fail("adapter_not_integrated");
+}
+
 class Gpu {
 public:
     Gpu(const Options& options, Adapter& identity)
@@ -186,14 +227,17 @@ public:
         identity.device = about.DeviceId;
         if (about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) fail("adapter_is_software");
 
-        const bool video = options.mode == Mode::Hevc422 || options.mode == Mode::Hevc420;
+        if (is_query(options.mode) && about.VendorId != intel_vendor) fail("adapter_not_intel");
+        if (is_8bit(options.mode)) require_integrated_intel(about);
+
+        const bool video = is_hevc(options.mode) || is_query(options.mode);
         const D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                   video ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u, levels, ARRAYSIZE(levels),
                   D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr, context_.GetAddressOf()),
               video ? "video_device_unavailable" : "device_unavailable");
         if (video) {
-            // Media Foundation shares the immediate context with this thread.
+            // The encoder API shares the immediate context with this thread.
             ComPtr<ID3D11Multithread> threading;
             check(context_.As(&threading), "multithread_unsupported");
             threading->SetMultithreadProtected(TRUE);
@@ -440,20 +484,26 @@ private:
 // Writes the encoder input directly on the GPU through typed planar views.
 class Planar {
 public:
-    Planar(Gpu& gpu, bool hdr, bool p010) : context_(gpu.context()), p010_(p010)
+    // Takes one of the HEVC modes.
+    Planar(Gpu& gpu, bool hdr, Mode mode) : context_(gpu.context()), two_planes_(mode != Mode::Hevc422)
     {
         const auto device = gpu.device();
-        shader_ = compile(device, std::string(fr::capture::kShader) + planar_shader,
-                          p010 ? "mainP010" : "mainY210", hdr);
+        const bool nv12 = mode == Mode::Hevc420_8;
+        const auto source = std::string(fr::capture::kShader) + planar_shader;
+        shader_ = compile(device, source,
+                          nv12 ? "mainNV12" : two_planes_ ? "mainP010" : "mainY210", hdr);
         constants_ = make_constants(device, {frame_width, frame_height, 0u, 0u});
-        if (p010) {
-            chroma_ = compile(device, std::string(fr::capture::kShader) + planar_shader,
-                              "mainP010Chroma", hdr);
-            texture_ = make_texture(device, DXGI_FORMAT_P010, D3D11_BIND_UNORDERED_ACCESS,
-                                    "p010_texture_unsupported");
+        if (two_planes_) {
+            chroma_ = compile(device, source, nv12 ? "mainNV12Chroma" : "mainP010Chroma", hdr);
+            texture_ = make_texture(device, nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_P010,
+                                    D3D11_BIND_UNORDERED_ACCESS,
+                                    nv12 ? "nv12_texture_unsupported" : "p010_texture_unsupported");
             // The view format selects the plane.
-            first_ = make_view(device, texture_.Get(), DXGI_FORMAT_R16_UINT, "p010_view_unsupported");
-            second_ = make_view(device, texture_.Get(), DXGI_FORMAT_R16G16_UINT, "p010_view_unsupported");
+            const auto token = nv12 ? "nv12_view_unsupported" : "p010_view_unsupported";
+            first_ = make_view(device, texture_.Get(),
+                               nv12 ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R16_UINT, token);
+            second_ = make_view(device, texture_.Get(),
+                                nv12 ? DXGI_FORMAT_R8G8_UINT : DXGI_FORMAT_R16G16_UINT, token);
         } else {
             texture_ = make_texture(device, DXGI_FORMAT_Y210, D3D11_BIND_UNORDERED_ACCESS,
                                     "y210_texture_unsupported");
@@ -464,7 +514,7 @@ public:
     }
     void record(ID3D11ShaderResourceView* source)
     {
-        if (p010_) {
+        if (two_planes_) {
             dispatch<1>(context_, shader_.Get(), constants_.Get(), source, 2,
                         {first_.Get()}, frame_width / 2, frame_height / 2);
             dispatch<1>(context_, chroma_.Get(), constants_.Get(), source, 3,
@@ -478,7 +528,7 @@ public:
 
 private:
     ID3D11DeviceContext* context_;
-    bool p010_;
+    bool two_planes_;
     ComPtr<ID3D11ComputeShader> chroma_;
     ComPtr<ID3D11ComputeShader> shader_;
     ComPtr<ID3D11Buffer> constants_;
@@ -589,9 +639,8 @@ void run_readback(const Options& options, Gpu& gpu, std::vector<Row>& rows, doub
 void run_hevc(const Options& options, Gpu& gpu, std::vector<Row>& rows, double& cpu)
 {
     const Schedule schedule(options.seconds);
-    const bool p010 = options.mode == Mode::Hevc420;
     Source source(gpu, options.hdr);
-    Planar planar(gpu, options.hdr, p010);
+    Planar planar(gpu, options.hdr, options.mode);
     Timer timer;
 
     const auto record = [&](unsigned index) {
@@ -608,7 +657,9 @@ void run_hevc(const Options& options, Gpu& gpu, std::vector<Row>& rows, double& 
         const char* reason = encoder.status();
         fail(reason && *reason && std::strcmp(reason, "ok") != 0 ? reason : "encoder_failed");
     };
-    require(encoder.open(gpu.device(), options.hdr, p010));
+    // The second flag selects 4:2:0, the last one narrows it to 8-bit NV12.
+    require(encoder.open(gpu.device(), options.hdr, options.mode != Mode::Hevc422,
+                         options.mode == Mode::Hevc420_8));
 
     struct Frame {
         long long begin = 0;
@@ -676,6 +727,17 @@ void run_hevc(const Options& options, Gpu& gpu, std::vector<Row>& rows, double& 
     settle(encoder.finish(packets));
 }
 
+// AC-163. Asks the installed runtime only. No frame is generated or encoded.
+Failure run_query(const Options& options, Gpu& gpu)
+{
+    const Failure outcome(query_vpl(gpu.device(), is_8bit(options.mode) ? 8u : 10u,
+                                    options.mode == Mode::Vpl422));
+    if (FAILED(gpu.device()->GetDeviceRemovedReason())) fail("device_lost");
+    // "ok" belongs to timed tests. An empty token carries no evidence either.
+    if (!*outcome.token() || std::strcmp(outcome.token(), "ok") == 0) fail("query_unverified");
+    return outcome;
+}
+
 } // namespace
 
 int run(const Options& options)
@@ -687,20 +749,28 @@ int run(const Options& options)
     try {
         const bool known = options.mode == Mode::Generate || options.mode == Mode::Raw ||
                            options.mode == Mode::Exact || options.mode == Mode::Verify ||
-                           options.mode == Mode::Hevc422 || options.mode == Mode::Hevc420;
-        if (!known || (options.seconds != 10 && options.seconds != 180)) fail("invalid_options");
-        const auto total = Schedule(options.seconds).total;
-        rows.reserve(total);
-        {
-            const Apartment apartment; // Outlives every COM object of the run.
+                           is_hevc(options.mode) || is_query(options.mode);
+        if (!known || (options.seconds != 10 && options.seconds != 180) ||
+            (is_hdr_only(options.mode) && !options.hdr))
+            fail("invalid_options");
+        if (is_query(options.mode)) {
+            const Apartment apartment;
             Gpu gpu(options, adapter);
-            if (options.mode == Mode::Hevc422 || options.mode == Mode::Hevc420)
-                run_hevc(options, gpu, rows, cpu);
-            else
-                run_readback(options, gpu, rows, cpu);
+            status = run_query(options, gpu);
+        } else {
+            const auto total = Schedule(options.seconds).total;
+            rows.reserve(total);
+            {
+                const Apartment apartment; // Outlives every COM object of the run.
+                Gpu gpu(options, adapter);
+                if (is_hevc(options.mode))
+                    run_hevc(options, gpu, rows, cpu);
+                else
+                    run_readback(options, gpu, rows, cpu);
+            }
+            if (rows.size() != total) fail("missing_frames");
+            status = Failure("ok");
         }
-        if (rows.size() != total) fail("missing_frames");
-        status = Failure("ok");
     } catch (const Failure& failure) {
         status = failure;
     } catch (const std::bad_alloc&) {
@@ -711,7 +781,8 @@ int run(const Options& options)
 
     try {
         const bool written = report(options, status.token(), rows, cpu, adapter.vendor, adapter.device);
-        return written && std::strcmp(status.token(), "ok") == 0 ? 0 : 1;
+        const char* expected = is_query(options.mode) ? "query_supported" : "ok";
+        return written && std::strcmp(status.token(), expected) == 0 ? 0 : 1;
     } catch (...) {
         return 1;
     }

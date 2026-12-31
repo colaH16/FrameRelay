@@ -1,7 +1,7 @@
 #pragma once
 #include "compression_core.hpp"
 
-// Build 41. Synthetic GPU source for the offline compression test. Nothing here
+// Build 42. Synthetic GPU source for the offline compression test. Nothing here
 // captures a screen, opens a socket or keeps image data.
 namespace fr41 {
 
@@ -266,8 +266,9 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // Not self-contained: append to fr::capture::kShader (HDR = 0 or 1,
 // DRAW_POINTER = 0), so that color conversion, rounding and chroma filters are
-// those of the sender. Separate P010 plane passes avoid aliasing output views.
-// The 10-bit codes go to the high bits of each 16-bit component.
+// those of the sender. Separate P010 and NV12 plane passes avoid aliasing output
+// views. 10-bit codes go to the high bits of each 16-bit component, 8-bit NV12
+// codes fill their component.
 inline constexpr char planar_shader[] = R"hlsl(
 RWTexture2D<uint4> OutputY210 : register(u1);   // Y0 Cb Y1 Cr per pixel pair
 RWTexture2D<uint> OutputLuma : register(u2);
@@ -317,10 +318,51 @@ void mainP010Chroma(uint3 id : SV_DispatchThreadID)
     float3 m = 0.25 * (LoadRgb(x,y) + LoadRgb(x+1,y) + LoadRgb(x,y+1) + LoadRgb(x+1,y+1));
     OutputChroma[id.xy] = QuantC(m, m, m) << 6;
 }
+
+// 8-bit limited range, quantized once from the float signal. Rounding the
+// 10-bit codes again would move some values by a full step.
+uint QuantY8(float3 c)
+{
+    return (uint)clamp(floor(16.0 + 219.0 * Luma(c) + 0.5), 16.0, 235.0);
+}
+
+uint2 QuantC8(float3 m)
+{
+    float y = Luma(m);
+    float2 uv = float2((m.b - y) / ChromaScale.x, (m.r - y) / ChromaScale.y);
+    return (uint2)clamp(floor(128.0 + 224.0 * uv + 0.5), 16.0, 240.0);
+}
+
+[numthreads(8, 8, 1)]
+void mainNV12(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Width / 2 || id.y >= Height / 2)
+        return;
+    int x = (int)(id.x * 2);
+    int y = (int)(id.y * 2);
+    uint2 at = id.xy * 2;
+    OutputLuma[at] = QuantY8(LoadRgb(x, y));
+    OutputLuma[at + uint2(1, 0)] = QuantY8(LoadRgb(x + 1, y));
+    OutputLuma[at + uint2(0, 1)] = QuantY8(LoadRgb(x, y + 1));
+    OutputLuma[at + uint2(1, 1)] = QuantY8(LoadRgb(x + 1, y + 1));
+}
+
+// Same 2x2 mean chroma as mainP010Chroma().
+[numthreads(8, 8, 1)]
+void mainNV12Chroma(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= Width / 2 || id.y >= Height / 2)
+        return;
+    int x = (int)(id.x * 2);
+    int y = (int)(id.y * 2);
+    OutputChroma[id.xy] = QuantC8(
+        0.25 * (LoadRgb(x,y) + LoadRgb(x+1,y) + LoadRgb(x,y+1) + LoadRgb(x+1,y+1)));
+}
 )hlsl";
 
 // Runs one test and calls report() exactly once. Returns 0 only if every frame
-// completed and the report was written. No exception leaves this function.
+// completed, or a capability query found support, and the report was written.
+// No exception leaves this function.
 int run(const Options& options);
 
 } // namespace fr41

@@ -18,7 +18,23 @@
 
 namespace fr41 {
 
-enum class Mode { Generate, Raw, Exact, Verify, Hevc422, Hevc420 };
+enum class Mode {
+    Generate, Raw, Exact, Verify, Hevc422, Hevc420,
+    Hevc420_8,                // AC-162. 8-bit PQ, integrated Intel GPU only.
+    Vpl422, Vpl420, Vpl420_8  // AC-163. Capability query, never a timed test.
+};
+
+constexpr bool is_hevc(Mode mode) noexcept {
+    return mode == Mode::Hevc422 || mode == Mode::Hevc420 || mode == Mode::Hevc420_8;
+}
+constexpr bool is_query(Mode mode) noexcept {
+    return mode == Mode::Vpl422 || mode == Mode::Vpl420 || mode == Mode::Vpl420_8;
+}
+constexpr bool is_8bit(Mode mode) noexcept {
+    return mode == Mode::Hevc420_8 || mode == Mode::Vpl420_8;
+}
+// These modes exist for PQ only. There is no SDR variant to fall back to.
+constexpr bool is_hdr_only(Mode mode) noexcept { return is_8bit(mode) || is_query(mode); }
 
 struct Options {
     Mode mode;

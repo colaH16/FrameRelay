@@ -6,6 +6,7 @@
 #endif
 
 #include "compression_hevc.hpp"
+#include "compression_sps.hpp"
 
 #include <windows.h>
 #include <objbase.h>
@@ -26,9 +27,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
+#include <iterator>
 #include <mutex>
 #include <new>
+#include <ostream>
 #include <utility>
 
 #pragma comment(lib, "mfplat.lib")
@@ -50,7 +54,10 @@ constexpr UINT32 kGop=60;
 constexpr ULONGLONG kWaitMs=500;       // Longest wait without progress.
 constexpr ULONGLONG kDrainMs=500;      // Longest drain, even with progress.
 constexpr DWORD kPacketLimit=16u<<20;
-constexpr DWORD kHeaderLimit=1u<<20;
+constexpr UINT32 kHeaderLimit=static_cast<UINT32>(kSpsLimit);
+constexpr DWORD kTypeLimit=64;         // Media types read from one list.
+constexpr unsigned kMaxProbes=4;       // Diagnostic instances after a rejection.
+constexpr ULONGLONG kProbeMs=5000;     // No further diagnostic call after this.
 constexpr std::size_t kSurfaces=16;    // Private input copies.
 constexpr std::size_t kMaxPending=64;  // Submitted frames without a packet.
 constexpr unsigned kMaxFormatChanges=4;
@@ -60,197 +67,179 @@ constexpr LONGLONG kTimeTolerance=1000;
 constexpr LONGLONG frame_time(LONGLONG index) { return (index*kSecond+kRate/2)/kRate; }
 
 // ---------------------------------------------------------------------------
-// Bitstream checks. These read the compressed headers only, never pixels.
+// AC-161/162. What happened, in numbers. Exists only once an encoder is opened.
+// All storage is fixed, so taking a note cannot fail or change the outcome.
+// Only the thread that uses the encoder writes here.
 
-class BitReader {
-public:
-    BitReader(const uint8_t* data,std::size_t size) : data_(data), bits_(size*8) {}
-    bool good() const { return good_; }
-    uint32_t bits(unsigned count) {
-        if (!good_ || count>32 || count>bits_-at_) { good_=false; return 0; }
-        uint64_t value=0;
-        for (unsigned i=0;i<count;++i,++at_)
-            value=(value<<1)|((data_[at_/8]>>(7-at_%8))&1u);
-        return static_cast<uint32_t>(value);
+template <class T,std::size_t N> struct Bounded {
+    std::array<T,N> items{};
+    std::size_t size=0;
+    unsigned dropped=0;
+    T* add() {
+        if (size==N) { ++dropped; return nullptr; }
+        return &items[size++];
     }
-    bool flag() { return bits(1)!=0; }
-    void skip(std::size_t count) {
-        if (!good_ || count>bits_-at_) good_=false;
-        else at_+=count;
-    }
-    uint32_t ue() {
-        unsigned zeros=0;
-        while (good_ && !flag())
-            if (++zeros>31) good_=false;
-        if (!good_) return 0;
-        return ((1u<<zeros)-1u)+bits(zeros);
-    }
-    // For values that the specification limits. A larger value is malformed.
-    uint32_t ue(uint32_t limit) {
-        const auto value=ue();
-        if (value>limit) good_=false;
-        return good_ ? value : 0;
-    }
-
-private:
-    const uint8_t* data_;
-    std::size_t bits_, at_=0;
-    bool good_=true;
 };
 
-struct Sps {
-    uint32_t profile=0, compatible=0, chroma=0, luma_depth=0, chroma_depth=0;
-    uint64_t width=0, height=0;
-    bool full_range=false, described=false;
-    uint32_t primaries=2, transfer=2, matrix=2; // 2 is "unspecified".
+enum class Kind : uint8_t { number, pair, guid, blob };
+struct TypeField { const char* name; const GUID* key; Kind kind; };
+const TypeField kTypeFields[]={
+    {"subtype",&MF_MT_SUBTYPE,Kind::guid},
+    {"size",&MF_MT_FRAME_SIZE,Kind::pair},
+    {"rate",&MF_MT_FRAME_RATE,Kind::pair},
+    {"pixel_aspect",&MF_MT_PIXEL_ASPECT_RATIO,Kind::pair},
+    {"interlace",&MF_MT_INTERLACE_MODE,Kind::number},
+    {"primaries",&MF_MT_VIDEO_PRIMARIES,Kind::number},
+    {"transfer",&MF_MT_TRANSFER_FUNCTION,Kind::number},
+    {"matrix",&MF_MT_YUV_MATRIX,Kind::number},
+    {"range",&MF_MT_VIDEO_NOMINAL_RANGE,Kind::number},
+    {"bitrate",&MF_MT_AVG_BITRATE,Kind::number},
+    {"profile",&MF_MT_MPEG2_PROFILE,Kind::number},
+    {"level",&MF_MT_MPEG2_LEVEL,Kind::number},
+    {"header_bytes",&MF_MT_MPEG_SEQUENCE_HEADER,Kind::blob},
+};
+constexpr std::size_t kTypeFieldCount=std::size(kTypeFields);
+
+enum class TypeSource : uint8_t {
+    requested_output, requested_input, current_output, current_input, offered_output,
+    available_output, available_input
 };
 
-void skip_scaling_lists(BitReader& r)
+constexpr std::size_t kCodecCount=5;
+const char* const kCodecNames[kCodecCount]={"rate_control","bitrate","gop","b_frames","low_latency"};
+
+struct StepNote { int attempt=-1, phase=0; const char* name=""; HRESULT hr=S_OK; };
+struct ValueNote { HRESULT hr=S_OK; UINT64 value=0; };
+struct TypeNote {
+    int attempt=-1, phase=0;
+    TypeSource source=TypeSource::requested_output;
+    std::array<ValueNote,kTypeFieldCount> values{};
+};
+struct ListNote {
+    int attempt=-1, phase=0;
+    bool input=false, truncated=false;
+    HRESULT end=S_OK;
+    unsigned count=0, y210=0, p010=0, nv12=0, hevc=0;
+    std::array<uint32_t,32> subtypes{};
+};
+struct TestNote { int attempt=-1, phase=0; bool input=false; int omitted=-1; HRESULT hr=S_OK; };
+struct CodecNote { HRESULT set=E_NOTIMPL, get=E_NOTIMPL; UINT32 value=0; };
+struct AttemptNote {
+    const char* status="";
+    int luid=0;        // 0 not stated, 1 same adapter, -1 another one.
+    long vendor=-1;    // PCI number, -1 if not stated as a number.
+    bool codec_api=false;
+    std::array<CodecNote,kCodecCount> codec{};
+};
+
+struct Diagnostics {
+    bool hdr=false, p010=false, nv12=false;
+    const char* status="";
+    HRESULT enumeration=S_OK;
+    unsigned found=0, packets=0, keys=0, format_changes=0;
+    int attempt=-1, phase=0; // Phase 1 is the separate diagnostic instance.
+    // The capacities cover the worst case of 8 attempts, kMaxProbes probes and
+    // kMaxFormatChanges format changes. Anything dropped invalidates the run.
+    Bounded<AttemptNote,8> attempts;
+    Bounded<StepNote,320> steps;
+    Bounded<TypeNote,64> types;
+    Bounded<ListNote,24> lists;
+    Bounded<TestNote,64> tests;
+    SpsLog sps;
+
+    AttemptNote* current() {
+        return attempt<0 ? nullptr : &attempts.items[static_cast<std::size_t>(attempt)];
+    }
+    bool complete() const {
+        return !attempts.dropped && !steps.dropped && !types.dropped && !lists.dropped &&
+            !tests.dropped && !sps.dropped;
+    }
+};
+std::unique_ptr<Diagnostics> diagnostics;
+
+// Takes a note of every result.
+HRESULT step(const char* name,HRESULT hr)
 {
-    for (unsigned size=0;size<4;++size)
-        for (unsigned matrix=0;matrix<6 && r.good();matrix+=size==3 ? 3 : 1) {
-            if (!r.flag()) { r.ue(); continue; }
-            const unsigned count=std::min(64u,1u<<(4+(size<<1)));
-            if (size>1) r.ue(); // se(v) has the same length as ue(v).
-            for (unsigned i=0;i<count && r.good();++i) r.ue();
-        }
+    if (diagnostics)
+        if (const auto note=diagnostics->steps.add())
+            *note={diagnostics->attempt,diagnostics->phase,name,hr};
+    return hr;
 }
 
-// Short-term reference picture sets can be predicted from the previous set, so
-// their length is known only if the actual deltas are tracked.
-void skip_reference_sets(BitReader& r)
+// For calls that repeat with every frame.
+bool bad(const char* name,HRESULT hr)
 {
-    const auto sets=r.ue(64);
-    std::vector<int64_t> previous;
-    for (uint32_t set=0;set<sets && r.good();++set) {
-        std::vector<int64_t> current;
-        if (set && r.flag()) {
-            const bool negative=r.flag();
-            const int64_t magnitude=static_cast<int64_t>(r.ue(32767))+1;
-            const int64_t shift=negative ? -magnitude : magnitude;
-            for (std::size_t j=0;j<=previous.size() && r.good();++j) {
-                const bool used=r.flag();
-                const bool keep=used || r.flag();
-                const int64_t delta=(j<previous.size() ? previous[j] : 0)+shift;
-                if (keep && delta) current.push_back(delta);
-            }
-            // Past pictures first, each group by increasing distance.
-            std::sort(current.begin(),current.end(),[](int64_t a,int64_t b) {
-                if ((a<0)!=(b<0)) return a<0;
-                return a<0 ? a>b : a<b;
-            });
-        } else {
-            const auto past=r.ue(16), future=r.ue(16);
-            int64_t delta=0;
-            for (uint32_t i=0;i<past && r.good();++i) {
-                delta-=static_cast<int64_t>(r.ue(32767))+1;
-                r.skip(1);
-                current.push_back(delta);
-            }
-            delta=0;
-            for (uint32_t i=0;i<future && r.good();++i) {
-                delta+=static_cast<int64_t>(r.ue(32767))+1;
-                r.skip(1);
-                current.push_back(delta);
-            }
-        }
-        if (current.size()>16) { r.skip(SIZE_MAX); return; }
-        previous=std::move(current);
-    }
+    if (FAILED(hr)) step(name,hr);
+    return FAILED(hr);
 }
 
-// nal includes the two byte NAL header.
-bool parse_sps(const uint8_t* nal,std::size_t size,Sps& sps)
+// Media Foundation derives a subtype from its FOURCC. 0 for any other GUID.
+uint32_t fourcc(const GUID& subtype)
 {
-    if (size<3 || size>kHeaderLimit) return false;
-    std::vector<uint8_t> rbsp;
-    rbsp.reserve(size-2);
-    unsigned zeros=0;
-    for (std::size_t i=2;i<size;++i) {
-        if (zeros>=2 && nal[i]==3) { zeros=0; continue; }
-        zeros=nal[i] ? 0 : zeros+1;
-        rbsp.push_back(nal[i]);
-    }
+    GUID derived=MFVideoFormat_HEVC;
+    derived.Data1=subtype.Data1;
+    return subtype==derived ? static_cast<uint32_t>(subtype.Data1) : 0;
+}
 
-    BitReader r(rbsp.data(),rbsp.size());
-    r.skip(4);
-    const auto layers=r.bits(3); // sps_max_sub_layers_minus1
-    r.skip(1);
-    if (layers>6) return false;
-
-    r.skip(3);
-    sps.profile=r.bits(5);
-    sps.compatible=r.bits(32);
-    r.skip(48+8); // Constraint flags and level.
-    std::array<bool,8> layer_profile{}, layer_level{};
-    for (uint32_t i=0;i<layers;++i) {
-        layer_profile[i]=r.flag();
-        layer_level[i]=r.flag();
-    }
-    if (layers) r.skip(std::size_t{2}*(8-layers));
-    for (uint32_t i=0;i<layers;++i) {
-        if (layer_profile[i]) r.skip(88);
-        if (layer_level[i]) r.skip(8);
-    }
-
-    r.ue(15);
-    sps.chroma=r.ue(3);
-    if (sps.chroma==3) r.skip(1);
-    sps.width=r.ue(65535);
-    sps.height=r.ue(65535);
-    if (r.flag()) {
-        const uint64_t unit_x=sps.chroma==1 || sps.chroma==2 ? 2 : 1;
-        const uint64_t unit_y=sps.chroma==1 ? 2 : 1;
-        const uint64_t left=r.ue(65535), right=r.ue(65535), top=r.ue(65535), bottom=r.ue(65535);
-        const auto crop_x=unit_x*(left+right), crop_y=unit_y*(top+bottom);
-        if (crop_x>=sps.width || crop_y>=sps.height) return false;
-        sps.width-=crop_x;
-        sps.height-=crop_y;
-    }
-    sps.luma_depth=r.ue(8)+8;
-    sps.chroma_depth=r.ue(8)+8;
-    const auto poc_bits=r.ue(12)+4;
-    for (uint32_t i=r.flag() ? 0 : layers;i<=layers && r.good();++i) { r.ue(); r.ue(); r.ue(); }
-    for (int i=0;i<6;++i) r.ue();
-    if (r.flag() && r.flag()) skip_scaling_lists(r);
-    r.skip(2);
-    if (r.flag()) { r.skip(8); r.ue(); r.ue(); r.skip(1); }
-    skip_reference_sets(r);
-    if (r.flag()) {
-        const auto count=r.ue(32);
-        r.skip(std::size_t{count}*(poc_bits+1));
-    }
-    r.skip(2);
-    if (r.flag()) { // VUI, up to the colour description.
-        if (r.flag() && r.bits(8)==255) r.skip(32);
-        if (r.flag()) r.skip(1);
-        if (r.flag()) {
-            r.skip(3);
-            sps.full_range=r.flag();
-            sps.described=r.flag();
-            if (sps.described) {
-                sps.primaries=r.bits(8);
-                sps.transfer=r.bits(8);
-                sps.matrix=r.bits(8);
-            }
+void note_type(IMFMediaType* type,TypeSource source)
+{
+    if (!diagnostics) return;
+    const auto note=diagnostics->types.add();
+    if (!note) return;
+    note->attempt=diagnostics->attempt;
+    note->phase=diagnostics->phase;
+    note->source=source;
+    for (std::size_t i=0;i<kTypeFieldCount;++i) {
+        const auto& field=kTypeFields[i];
+        auto& value=note->values[i];
+        UINT32 number=0;
+        GUID guid{};
+        switch (field.kind) {
+        case Kind::number: value.hr=type->GetUINT32(*field.key,&number); value.value=number; break;
+        case Kind::pair:   value.hr=type->GetUINT64(*field.key,&value.value); break;
+        case Kind::guid:   value.hr=type->GetGUID(*field.key,&guid); value.value=fourcc(guid); break;
+        case Kind::blob:   value.hr=type->GetBlobSize(*field.key,&number); value.value=number; break;
         }
     }
-    return r.good();
 }
 
-// Position after the next 00 00 01, or size if there is none.
-std::size_t after_start_code(const uint8_t* data,std::size_t size,std::size_t from)
+// The HEVC code of a Media Foundation colour value, -1 if there is no known one.
+int hevc_code(const GUID& key,UINT64 value)
 {
-    for (std::size_t i=from;size>=3 && i<=size-3;++i)
-        if (!data[i] && !data[i+1] && data[i+2]==1) return i+3;
-    return size;
-}
-
-bool starts_with_start_code(const uint8_t* data,std::size_t size)
-{
-    std::size_t zeros=0;
-    while (zeros<size && !data[zeros]) ++zeros;
-    return zeros>=2 && zeros<size && data[zeros]==1;
+    if (key==MF_MT_VIDEO_PRIMARIES) switch (value) {
+        case MFVideoPrimaries_BT709: return 1;
+        case MFVideoPrimaries_BT470_2_SysM: return 4;
+        case MFVideoPrimaries_BT470_2_SysBG: return 5;
+        case MFVideoPrimaries_SMPTE170M: return 6;
+        case MFVideoPrimaries_SMPTE240M: return 7;
+        case MFVideoPrimaries_BT2020: return 9;
+        default: return -1;
+    }
+    if (key==MF_MT_TRANSFER_FUNCTION) switch (value) {
+        case MFVideoTransFunc_709: return 1;
+        case MFVideoTransFunc_22: return 4;
+        case MFVideoTransFunc_28: return 5;
+        case MFVideoTransFunc_240M: return 7;
+        case MFVideoTransFunc_10: return 8;
+        case MFVideoTransFunc_sRGB: return 13;
+        case MFVideoTransFunc_2084: return 16;
+        case MFVideoTransFunc_HLG: return 18;
+        default: return -1;
+    }
+    if (key==MF_MT_YUV_MATRIX) switch (value) {
+        case MFVideoTransferMatrix_BT709: return 1;
+        case MFVideoTransferMatrix_BT601: return 6;
+        case MFVideoTransferMatrix_SMPTE240M: return 7;
+        case MFVideoTransferMatrix_BT2020_10:
+        case MFVideoTransferMatrix_BT2020_12: return 9;
+        default: return -1;
+    }
+    if (key==MF_MT_VIDEO_NOMINAL_RANGE) switch (value) { // The full range flag.
+        case MFNominalRange_0_255: return 1;
+        case MFNominalRange_16_235: return 0;
+        default: return -1;
+    }
+    return -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +272,7 @@ public:
         std::lock_guard lock(mutex_);
         released.Swap(generator_);
     }
-    bool failed() { std::lock_guard lock(mutex_); return FAILED(error_); }
+    HRESULT error() { std::lock_guard lock(mutex_); return error_; }
     bool drained() { std::lock_guard lock(mutex_); return drained_ && !outputs_; }
     bool wants_input() { std::lock_guard lock(mutex_); return inputs_!=0; }
     bool take_input() { return take(inputs_); }
@@ -402,30 +391,79 @@ bool same_object(IUnknown* a,IUnknown* b)
 // description contradicts the filter.
 bool contradicts_adapter(IMFActivate* activate,const DXGI_ADAPTER_DESC1& adapter)
 {
+    const auto note=diagnostics ? diagnostics->current() : nullptr;
     LUID luid{};
     UINT32 size=0;
     if (SUCCEEDED(activate->GetBlob(MFT_ENUM_ADAPTER_LUID,reinterpret_cast<UINT8*>(&luid),
-                                    sizeof(luid),&size)) &&
-        (size!=sizeof(luid) || luid.LowPart!=adapter.AdapterLuid.LowPart ||
-         luid.HighPart!=adapter.AdapterLuid.HighPart))
-        return true;
+                                    sizeof(luid),&size))) {
+        const bool same=size==sizeof(luid) && luid.LowPart==adapter.AdapterLuid.LowPart &&
+            luid.HighPart==adapter.AdapterLuid.HighPart;
+        if (note) note->luid=same ? 1 : -1;
+        if (!same) return true;
+    }
     wchar_t vendor[64]{};
     if (SUCCEEDED(activate->GetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,vendor,64,nullptr)) &&
         !_wcsnicmp(vendor,L"VEN_",4)) {
         wchar_t* end=nullptr;
         const auto id=std::wcstoul(vendor+4,&end,16);
         // Some vendors use a name instead of a PCI number. That proves nothing.
-        if (end==vendor+8 && !*end && id!=adapter.VendorId) return true;
+        if (end==vendor+8 && !*end) {
+            if (note) note->vendor=static_cast<long>(id);
+            if (id!=adapter.VendorId) return true;
+        }
     }
     return false;
 }
 
-void prefer(ICodecAPI* codec,const GUID& key,UINT32 value)
+// All hardware HEVC encoders of the adapter. The flags and the filter must not
+// differ between the measured and the diagnostic instance.
+HRESULT enumerate(const DXGI_ADAPTER_DESC1& adapter,ActivateList& list)
+{
+    ComPtr<IMFAttributes> filter;
+    HRESULT hr=MFCreateAttributes(filter.GetAddressOf(),1);
+    if (SUCCEEDED(hr))
+        hr=filter->SetBlob(MFT_ENUM_ADAPTER_LUID,reinterpret_cast<const UINT8*>(&adapter.AdapterLuid),
+                           sizeof(adapter.AdapterLuid));
+    const MFT_REGISTER_TYPE_INFO wanted{MFMediaType_Video,MFVideoFormat_HEVC};
+    if (SUCCEEDED(hr))
+        hr=MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,
+                    nullptr,&wanted,filter.Get(),&list.items,&list.count);
+    return hr;
+}
+
+// Preferences. They change size and delay, but not the validity of a packet, so
+// an encoder that lacks one of them can still be measured. index follows
+// kCodecNames.
+void prefer(ICodecAPI* codec,std::size_t index,const GUID& key,UINT32 value,bool is_flag=false)
 {
     VARIANT v{};
-    v.vt=VT_UI4;
-    v.ulVal=value;
-    static_cast<void>(codec->SetValue(&key,&v));
+    if (is_flag) {
+        v.vt=VT_BOOL;
+        v.boolVal=value ? VARIANT_TRUE : VARIANT_FALSE;
+    } else {
+        v.vt=VT_UI4;
+        v.ulVal=value;
+    }
+    const auto hr=codec->SetValue(&key,&v);
+    if (diagnostics && !diagnostics->phase)
+        if (const auto note=diagnostics->current()) {
+            note->codec_api=true;
+            note->codec[index].set=hr;
+        }
+}
+
+// What the encoder reports afterwards. Acceptance alone does not prove it.
+void read_back(ICodecAPI* codec,std::size_t index,const GUID& key)
+{
+    const auto attempt=diagnostics ? diagnostics->current() : nullptr;
+    if (!attempt) return;
+    auto& note=attempt->codec[index];
+    VARIANT v{};
+    note.get=codec->GetValue(&key,&v);
+    if (FAILED(note.get)) return;
+    if (v.vt==VT_UI4) note.value=v.ulVal;
+    else if (v.vt==VT_BOOL) note.value=v.boolVal!=VARIANT_FALSE;
+    else note.get=DISP_E_TYPEMISMATCH;
 }
 
 } // namespace
@@ -436,19 +474,30 @@ class Encoder::Impl {
 public:
     ~Impl() { close(); }
     const char* status() const { return status_; }
-    bool open(ID3D11Device* device,bool hdr,bool p010);
+    bool open(ID3D11Device* device,bool hdr,bool p010,bool nv12);
     bool push(ID3D11Texture2D* input,unsigned index,std::vector<Encoded>& output);
     bool finish(std::vector<Encoded>& output);
     void start_timing(std::chrono::steady_clock::time_point origin) { origin_=origin; }
-    void* wake_event() const { return wake_->handle; }
-    bool poll(std::vector<Encoded>& output) { return collect(output); }
+    void* wake_event() const { return wake_ ? wake_->handle : nullptr; }
+    bool poll(std::vector<Encoded>& output) {
+        if (state_==State::closed) return fail("not_open");
+        return state_==State::streaming && collect(output);
+    }
     bool fail(const char* token);
     void close();
 
 private:
     enum class State { closed, streaming, failed };
+    enum class Rejected { none, output, input };
 
+    bool device_lost() const { return device_ && FAILED(device_->GetDeviceRemovedReason()); }
+    const char* prepare(IMFActivate* activate);
+    HRESULT make_types(ComPtr<IMFMediaType>& output,ComPtr<IMFMediaType>& input) const;
     bool start(IMFActivate* activate,const DXGI_ADAPTER_DESC1& adapter);
+    bool probe_over(ULONGLONG deadline) const { return device_lost() || GetTickCount64()>=deadline; }
+    void list_types(bool input,ULONGLONG deadline=0) const;
+    void test_type(bool input,IMFMediaType* exact,int omitted) const;
+    void probe(UINT32 index,UINT32 count,const GUID& id,const DXGI_ADAPTER_DESC1& adapter,Rejected rejected);
     void stop_transform();
     HRESULT describe(IMFMediaType* type,const GUID& subtype) const;
     const char* mismatch(IMFMediaType* type,const GUID& subtype,bool& complete) const;
@@ -460,8 +509,7 @@ private:
     bool collect(std::vector<Encoded>& output);
     bool change_format();
     bool accept(IMFSample* sample,std::vector<Encoded>& output);
-    const char* check_sps(const uint8_t* nal,std::size_t size);
-    const char* scan(const uint8_t* data,std::size_t size,bool& picture,bool& key);
+    const char* scan(SpsSource source,const uint8_t* data,std::size_t size,bool& picture,bool& key);
     const char* check_sequence_header();
     bool wait(ULONGLONG deadline) const;
     std::chrono::steady_clock::time_point origin_{};
@@ -472,8 +520,27 @@ private:
                 std::chrono::steady_clock::now()-origin_).count();
     }
 
-    const GUID& input_subtype() const { return p010_ ? MFVideoFormat_P010 : MFVideoFormat_Y210; }
-    DXGI_FORMAT input_format() const { return p010_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_Y210; }
+    const GUID& input_subtype() const {
+        return nv12_ ? MFVideoFormat_NV12 : p010_ ? MFVideoFormat_P010 : MFVideoFormat_Y210;
+    }
+    DXGI_FORMAT input_format() const {
+        return nv12_ ? DXGI_FORMAT_NV12 : p010_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_Y210;
+    }
+    UINT32 profile() const {
+        return static_cast<UINT32>(nv12_ ? eAVEncH265VProfile_Main_420_8
+            : p010_ ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_422_10);
+    }
+    SpsExpect expected_sps() const {
+        SpsExpect want;
+        want.profile=nv12_ ? 1 : p010_ ? 2 : 4; // Main, Main 10, or range extensions.
+        want.exact_profile=nv12_;
+        want.chroma=p010_ ? 1 : 2;
+        want.depth=nv12_ ? 8 : 10;
+        want.width=kWidth;
+        want.height=kHeight;
+        want.hdr=hdr_;
+        return want;
+    }
     std::array<std::pair<GUID,UINT32>,4> colors() const {
         return {{
             {MF_MT_VIDEO_PRIMARIES,static_cast<UINT32>(hdr_ ? MFVideoPrimaries_BT2020 : MFVideoPrimaries_BT709)},
@@ -486,8 +553,11 @@ private:
 
     const char* status_="not_open";
     State state_=State::closed;
-    bool started_=false, hdr_=false, p010_=false;
-    bool own_samples_=false, sps_valid_=false, color_negotiated_=false, received_=false;
+    bool started_=false, hdr_=false, p010_=false, nv12_=false;
+    bool own_samples_=false, received_=false;
+    bool header_checked_=false, profile_conflict_=false;
+    Rejected rejected_=Rejected::none;
+    SpsSignal signal_;
     DWORD input_id_=0, output_id_=0, output_size_=0, output_alignment_=0;
     UINT bind_=0;
     unsigned next_=0, format_changes_=0;
@@ -505,8 +575,13 @@ private:
 
 bool Encoder::Impl::fail(const char* token)
 {
-    status_=device_ && FAILED(device_->GetDeviceRemovedReason()) ? "device_removed" : token;
+    const bool lost=device_ && bad("device_removed_reason",device_->GetDeviceRemovedReason());
+    status_=lost ? "device_removed" : token;
     state_=State::failed;
+    if (diagnostics) {
+        diagnostics->status=status_;
+        if (const auto note=diagnostics->current()) note->status=status_;
+    }
     return false;
 }
 
@@ -549,20 +624,31 @@ void Encoder::Impl::close()
     if (state_==State::streaming) state_=State::closed;
 }
 
-bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010)
+bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
 {
     close();
     state_=State::closed;
     status_="not_open";
     hdr_=hdr;
     p010_=p010;
+    nv12_=nv12;
     next_=0;
+    if (!diagnostics) diagnostics.reset(new(std::nothrow) Diagnostics);
+    if (!diagnostics) return fail("diagnostics_out_of_memory"); // No run without evidence.
+    diagnostics->hdr=hdr;
+    diagnostics->p010=p010;
+    diagnostics->nv12=nv12;
+    diagnostics->attempt=-1;
+    diagnostics->phase=0;
+    // D-287. 8 bits exist only as an explicit 4:2:0 PQ trial on Intel graphics.
+    if (nv12 && !p010) return fail("nv12_requires_420");
+    if (nv12 && !hdr) return fail("nv12_requires_pq");
     if (!device) return fail("device_missing");
     device_=device;
     device_->GetImmediateContext(context_.GetAddressOf());
 
     UINT support=0;
-    if (FAILED(device_->CheckFormatSupport(input_format(),&support)) ||
+    if (FAILED(step("format_support",device_->CheckFormatSupport(input_format(),&support))) ||
         !(support&D3D11_FORMAT_SUPPORT_TEXTURE2D))
         return fail("surface_format_unsupported");
 
@@ -574,6 +660,7 @@ bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010)
         FAILED(parent.As(&adapter)) || FAILED(adapter->GetDesc1(&description)))
         return fail("adapter_unknown");
     if (description.Flags&DXGI_ADAPTER_FLAG_SOFTWARE) return fail("adapter_is_software");
+    if (nv12_ && description.VendorId!=0x8086) return fail("nv12_adapter_not_intel");
 
     // The transform uses the device from its own threads.
     ComPtr<ID3D11Multithread> threads;
@@ -586,42 +673,148 @@ bool Encoder::Impl::open(ID3D11Device* device,bool hdr,bool p010)
     // module stays loaded because its worker threads may still be running.
     static const HMODULE platform=LoadLibraryExW(L"mfplat.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!platform) return fail("media_foundation_missing");
-    if (FAILED(MFStartup(MF_VERSION,MFSTARTUP_LITE))) return fail("media_foundation_startup");
+    if (FAILED(step("startup",MFStartup(MF_VERSION,MFSTARTUP_LITE)))) return fail("media_foundation_startup");
     started_=true;
 
     wake_=std::make_shared<Wake>();
     if (!wake_->handle) return fail("event_creation");
 
     UINT token=0;
-    if (FAILED(MFCreateDXGIDeviceManager(&token,manager_.GetAddressOf())) ||
-        FAILED(manager_->ResetDevice(device_.Get(),token)))
+    if (bad("create_device_manager",MFCreateDXGIDeviceManager(&token,manager_.GetAddressOf())) ||
+        bad("reset_device_manager",manager_->ResetDevice(device_.Get(),token)))
         return fail("device_manager");
 
-    ComPtr<IMFAttributes> filter;
-    if (FAILED(MFCreateAttributes(filter.GetAddressOf(),1)) ||
-        FAILED(filter->SetBlob(MFT_ENUM_ADAPTER_LUID,
-            reinterpret_cast<const UINT8*>(&description.AdapterLuid),sizeof(description.AdapterLuid))))
-        return fail("encoder_enumeration");
-    const MFT_REGISTER_TYPE_INFO wanted{MFMediaType_Video,MFVideoFormat_HEVC};
     ActivateList list;
-    if (FAILED(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,
-                        nullptr,&wanted,filter.Get(),&list.items,&list.count)))
-        return fail("encoder_enumeration");
+    const auto enumerated=enumerate(description,list);
+    if (diagnostics) {
+        diagnostics->enumeration=enumerated;
+        diagnostics->found=list.count;
+    }
+    if (FAILED(enumerated)) return fail("encoder_enumeration");
 
     // More than one is unusual, but all of them are hardware on this adapter
     // and each must accept the exact same configuration.
     fail("no_hardware_encoder");
+    unsigned probes=0;
     for (UINT32 i=0;i<list.count;++i) {
         if (!list.items[i]) continue;
+        // Without a record the run could not pass. Count the transform as
+        // dropped, do not try it, and keep the last recorded reason.
+        if (!diagnostics->attempts.add()) continue;
+        diagnostics->attempt=static_cast<int>(diagnostics->attempts.size)-1;
+        GUID id{};
+        static_cast<void>(list.items[i]->GetGUID(MFT_TRANSFORM_CLSID_Attribute,&id));
         if (start(list.items[i],description)) {
             state_=State::streaming;
             status_="ok";
+            if (diagnostics) {
+                diagnostics->status="opened";
+                if (const auto note=diagnostics->current()) note->status="opened";
+            }
             return true;
         }
         stop_transform();
         surfaces_.clear();
+        if (device_lost()) break;
+        // The outcome is settled by now. This only looks for its cause.
+        if (rejected_!=Rejected::none && probes<kMaxProbes) {
+            ++probes;
+            diagnostics->phase=1;
+            probe(i,list.count,id,description,rejected_);
+            stop_transform();
+            diagnostics->phase=0;
+            if (device_lost()) return fail("device_removed");
+        }
     }
     return false;
+}
+
+// AC-161. A clean instance of the transform that was rejected. Media types are
+// only tested or, in their exact form, set. No variant is ever set and nothing
+// is encoded.
+void Encoder::Impl::probe(UINT32 index,UINT32 count,const GUID& id,const DXGI_ADAPTER_DESC1& adapter,
+                          Rejected rejected)
+{
+    const auto deadline=GetTickCount64()+kProbeMs;
+    const auto stop=[&] { return probe_over(deadline); };
+    // An activation object may refuse to be used again after its shutdown.
+    ActivateList list;
+    if (FAILED(step("enumerate",enumerate(adapter,list)))) return;
+    GUID same{};
+    if (list.count!=count || !list.items[index] ||
+        FAILED(list.items[index]->GetGUID(MFT_TRANSFORM_CLSID_Attribute,&same)) || same!=id) {
+        step("same_transform",MF_E_NOT_FOUND);
+        return;
+    }
+    ComPtr<IMFMediaType> output, input;
+    if (stop() || prepare(list.items[index]) || FAILED(step("make_types",make_types(output,input)))) return;
+
+    const bool for_input=rejected==Rejected::input;
+    if (stop()) return;
+    list_types(false,deadline);
+    if (for_input) {
+        if (stop() || FAILED(step("set_output",transform_->SetOutputType(output_id_,output.Get(),0)))) return;
+        if (stop()) return;
+        list_types(true,deadline);
+    }
+    const auto exact=for_input ? input.Get() : output.Get();
+    if (stop()) return;
+    test_type(for_input,exact,-1);
+    if (stop()) return;
+    // The same request once more. A different answer means it is not stable.
+    const auto again=for_input ? step("set_input",transform_->SetInputType(input_id_,exact,0))
+                               : step("set_output",transform_->SetOutputType(output_id_,exact,0));
+    if (SUCCEEDED(again)) return;
+    for (int omitted=0;omitted<static_cast<int>(colors().size()) && !stop();++omitted)
+        test_type(for_input,exact,omitted);
+}
+
+// Media types offered in the current state. An absent format is not proof that
+// the encoder lacks it. A probe passes its deadline, which also ends the list.
+void Encoder::Impl::list_types(bool input,ULONGLONG deadline) const
+{
+    if (!diagnostics) return;
+    const auto note=diagnostics->lists.add();
+    if (!note) return;
+    note->attempt=diagnostics->attempt;
+    note->phase=diagnostics->phase;
+    note->input=input;
+    note->truncated=true;
+    bool found=false;
+    for (DWORD i=0;i<kTypeLimit;++i) {
+        if (deadline && probe_over(deadline)) break; // Stays marked as truncated.
+        ComPtr<IMFMediaType> type;
+        note->end=input ? transform_->GetInputAvailableType(input_id_,i,type.GetAddressOf())
+                        : transform_->GetOutputAvailableType(output_id_,i,type.GetAddressOf());
+        if (FAILED(note->end) || !type) { note->truncated=false; break; }
+        GUID subtype{};
+        static_cast<void>(type->GetGUID(MF_MT_SUBTYPE,&subtype));
+        if (note->count<note->subtypes.size()) note->subtypes[note->count]=fourcc(subtype);
+        ++note->count;
+        if (subtype==MFVideoFormat_Y210) ++note->y210;
+        if (subtype==MFVideoFormat_P010) ++note->p010;
+        if (subtype==MFVideoFormat_NV12) ++note->nv12;
+        if (subtype==MFVideoFormat_HEVC) ++note->hevc;
+        if (!found && subtype==(input ? input_subtype() : MFVideoFormat_HEVC)) {
+            found=true;
+            note_type(type.Get(),input ? TypeSource::available_input : TypeSource::available_output);
+        }
+    }
+}
+
+// omitted is an index into colors(), or -1 for the exact request.
+void Encoder::Impl::test_type(bool input,IMFMediaType* exact,int omitted) const
+{
+    if (!diagnostics) return;
+    ComPtr<IMFMediaType> type;
+    HRESULT hr=MFCreateMediaType(type.GetAddressOf());
+    if (SUCCEEDED(hr)) hr=exact->CopyAllItems(type.Get());
+    if (SUCCEEDED(hr) && omitted>=0) hr=type->DeleteItem(colors()[static_cast<std::size_t>(omitted)].first);
+    if (FAILED(hr)) { step("test_type_creation",hr); return; }
+    hr=input ? transform_->SetInputType(input_id_,type.Get(),MFT_SET_TYPE_TEST_ONLY)
+             : transform_->SetOutputType(output_id_,type.Get(),MFT_SET_TYPE_TEST_ONLY);
+    if (const auto note=diagnostics->tests.add())
+        *note={diagnostics->attempt,diagnostics->phase,input,omitted,hr};
 }
 
 HRESULT Encoder::Impl::describe(IMFMediaType* type,const GUID& subtype) const
@@ -660,16 +853,27 @@ const char* Encoder::Impl::mismatch(IMFMediaType* type,const GUID& subtype,bool&
 bool Encoder::Impl::verify_types()
 {
     ComPtr<IMFMediaType> input, output;
-    if (FAILED(transform_->GetInputCurrentType(input_id_,input.GetAddressOf())) ||
-        FAILED(transform_->GetOutputCurrentType(output_id_,output.GetAddressOf())))
+    const auto got_input=step("get_current_input",
+        transform_->GetInputCurrentType(input_id_,input.GetAddressOf()));
+    const auto got_output=step("get_current_output",
+        transform_->GetOutputCurrentType(output_id_,output.GetAddressOf()));
+    if (SUCCEEDED(got_input) && input) note_type(input.Get(),TypeSource::current_input);
+    if (SUCCEEDED(got_output) && output) note_type(output.Get(),TypeSource::current_output);
+    if (FAILED(got_input) || FAILED(got_output) || !input || !output)
         return fail("negotiated_type_unavailable");
     bool input_color=false, output_color=false;
     if (const auto error=mismatch(input.Get(),input_subtype(),input_color)) return fail(error);
     if (const auto error=mismatch(output.Get(),MFVideoFormat_HEVC,output_color)) return fail(error);
-    color_negotiated_=output_color;
+    signal_.negotiated(output_color);
+    // A contradiction here is held back until the first packet, so that the
+    // stream's own statement is on record as well. It never passes.
+    UINT32 stated=0;
+    profile_conflict_=SUCCEEDED(output->GetUINT32(MF_MT_MPEG2_PROFILE,&stated)) &&
+        stated && stated!=profile(); // 0 is "unknown".
 
     MFT_OUTPUT_STREAM_INFO info{};
-    if (FAILED(transform_->GetOutputStreamInfo(output_id_,&info))) return fail("output_stream_info");
+    if (FAILED(step("output_stream_info",transform_->GetOutputStreamInfo(output_id_,&info))))
+        return fail("output_stream_info");
     own_samples_=!(info.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES));
     output_size_=info.cbSize;
     output_alignment_=info.cbAlignment;
@@ -679,72 +883,100 @@ bool Encoder::Impl::verify_types()
     return true;
 }
 
-bool Encoder::Impl::start(IMFActivate* activate,const DXGI_ADAPTER_DESC1& adapter)
+// Everything before the media types. Null, or the reason why it failed.
+const char* Encoder::Impl::prepare(IMFActivate* activate)
 {
-    sps_valid_=color_negotiated_=received_=false;
-    format_changes_=0;
-    if (contradicts_adapter(activate,adapter)) return fail("encoder_adapter_mismatch");
     activate_=activate;
-    if (FAILED(activate_->ActivateObject(IID_PPV_ARGS(transform_.GetAddressOf()))))
-        return fail("encoder_activation");
+    if (FAILED(step("activate",activate_->ActivateObject(IID_PPV_ARGS(transform_.GetAddressOf())))))
+        return "encoder_activation";
 
     ComPtr<IMFAttributes> attributes;
-    if (FAILED(transform_->GetAttributes(attributes.GetAddressOf())) || !attributes)
-        return fail("encoder_attributes");
+    if (FAILED(step("attributes",transform_->GetAttributes(attributes.GetAddressOf()))) || !attributes)
+        return "encoder_attributes";
     UINT32 value=0;
     if (FAILED(activate_->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute,&value)) &&
-        FAILED(attributes->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute,&value)))
-        return fail("encoder_not_hardware");
+        bad("hardware_url",attributes->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute,&value)))
+        return "encoder_not_hardware";
     value=0;
-    if (FAILED(attributes->GetUINT32(MF_TRANSFORM_ASYNC,&value)) || !value) return fail("encoder_not_async");
-    if (FAILED(attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK,TRUE))) return fail("encoder_unlock");
+    if (bad("async",attributes->GetUINT32(MF_TRANSFORM_ASYNC,&value)) || !value) return "encoder_not_async";
+    if (bad("async_unlock",attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK,TRUE))) return "encoder_unlock";
     value=0;
-    if (FAILED(attributes->GetUINT32(MF_SA_D3D11_AWARE,&value)) || !value) return fail("encoder_not_d3d11");
+    if (bad("d3d11_aware",attributes->GetUINT32(MF_SA_D3D11_AWARE,&value)) || !value) return "encoder_not_d3d11";
 
     const auto ids=transform_->GetStreamIDs(1,&input_id_,1,&output_id_);
     if (ids==E_NOTIMPL) input_id_=output_id_=0;
-    else if (FAILED(ids)) return fail("encoder_streams");
+    else if (bad("stream_ids",ids)) return "encoder_streams";
 
-    if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
-                                         reinterpret_cast<ULONG_PTR>(manager_.Get()))))
-        return fail("encoder_device_rejected");
+    if (FAILED(step("set_device_manager",transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                                    reinterpret_cast<ULONG_PTR>(manager_.Get())))))
+        return "encoder_device_rejected";
 
-    // Preferences. They change size and delay, but not the validity of a
-    // packet, so an encoder that lacks one of them can still be measured.
     ComPtr<ICodecAPI> codec;
     if (SUCCEEDED(transform_.As(&codec))) {
-        prefer(codec.Get(),CODECAPI_AVEncCommonRateControlMode,eAVEncCommonRateControlMode_CBR);
-        prefer(codec.Get(),CODECAPI_AVEncCommonMeanBitRate,kBitrate);
-        prefer(codec.Get(),CODECAPI_AVEncMPVGOPSize,kGop);
-        prefer(codec.Get(),CODECAPI_AVEncMPVDefaultBPictureCount,0);
-        VARIANT low{};
-        low.vt=VT_BOOL;
-        low.boolVal=VARIANT_TRUE;
-        static_cast<void>(codec->SetValue(&CODECAPI_AVLowLatencyMode,&low));
+        prefer(codec.Get(),0,CODECAPI_AVEncCommonRateControlMode,eAVEncCommonRateControlMode_CBR);
+        prefer(codec.Get(),1,CODECAPI_AVEncCommonMeanBitRate,kBitrate);
+        prefer(codec.Get(),2,CODECAPI_AVEncMPVGOPSize,kGop);
+        prefer(codec.Get(),3,CODECAPI_AVEncMPVDefaultBPictureCount,0);
+        prefer(codec.Get(),4,CODECAPI_AVLowLatencyMode,1,true);
     }
+    return nullptr;
+}
 
-    // An encoder needs its output type first.
+HRESULT Encoder::Impl::make_types(ComPtr<IMFMediaType>& output,ComPtr<IMFMediaType>& input) const
+{
+    HRESULT hr=MFCreateMediaType(output.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) hr=MFCreateMediaType(input.ReleaseAndGetAddressOf());
+    if (SUCCEEDED(hr)) hr=describe(output.Get(),MFVideoFormat_HEVC);
+    if (SUCCEEDED(hr)) hr=describe(input.Get(),input_subtype());
+    if (SUCCEEDED(hr)) hr=output->SetUINT32(MF_MT_AVG_BITRATE,kBitrate);
+    if (SUCCEEDED(hr)) hr=output->SetUINT32(MF_MT_MPEG2_PROFILE,profile());
+    return hr;
+}
+
+bool Encoder::Impl::start(IMFActivate* activate,const DXGI_ADAPTER_DESC1& adapter)
+{
+    received_=header_checked_=profile_conflict_=false;
+    rejected_=Rejected::none;
+    format_changes_=0;
+    signal_.reset(expected_sps(),diagnostics ? &diagnostics->sps : nullptr,
+                  diagnostics ? diagnostics->attempt : -1);
+    if (contradicts_adapter(activate,adapter)) return fail("encoder_adapter_mismatch");
+    if (const auto error=prepare(activate)) return fail(error);
+
+    // An encoder needs its output type first. Up to both results this is the
+    // sequence of build 41. Diagnostic calls only follow it.
     ComPtr<IMFMediaType> output, input;
-    const auto profile=static_cast<UINT32>(p010_ ? eAVEncH265VProfile_Main_420_10
-                                                 : eAVEncH265VProfile_Main_422_10);
-    if (FAILED(MFCreateMediaType(output.GetAddressOf())) || FAILED(MFCreateMediaType(input.GetAddressOf())) ||
-        FAILED(describe(output.Get(),MFVideoFormat_HEVC)) || FAILED(describe(input.Get(),input_subtype())) ||
-        FAILED(output->SetUINT32(MF_MT_AVG_BITRATE,kBitrate)) ||
-        FAILED(output->SetUINT32(MF_MT_MPEG2_PROFILE,profile)))
-        return fail("media_type_creation");
-    if (FAILED(transform_->SetOutputType(output_id_,output.Get(),0)))
-        return fail(p010_ ? "main10_unsupported" : "main422_10_unsupported");
-    if (FAILED(transform_->SetInputType(input_id_,input.Get(),0)))
-        return fail(p010_ ? "p010_input_unsupported" : "y210_input_unsupported");
+    if (bad("make_types",make_types(output,input))) return fail("media_type_creation");
+    note_type(output.Get(),TypeSource::requested_output);
+    note_type(input.Get(),TypeSource::requested_input);
+    if (FAILED(step("set_output",transform_->SetOutputType(output_id_,output.Get(),0)))) {
+        rejected_=Rejected::output;
+        return fail(nv12_ ? "main8_unsupported" : p010_ ? "main10_unsupported" : "main422_10_unsupported");
+    }
+    if (FAILED(step("set_input",transform_->SetInputType(input_id_,input.Get(),0)))) {
+        rejected_=Rejected::input;
+        return fail(nv12_ ? "nv12_input_unsupported" : p010_ ? "p010_input_unsupported"
+                                                             : "y210_input_unsupported");
+    }
+    list_types(true);
+    test_type(true,input.Get(),-1);
+    ComPtr<ICodecAPI> codec;
+    if (SUCCEEDED(transform_.As(&codec))) {
+        read_back(codec.Get(),0,CODECAPI_AVEncCommonRateControlMode);
+        read_back(codec.Get(),1,CODECAPI_AVEncCommonMeanBitRate);
+        read_back(codec.Get(),2,CODECAPI_AVEncMPVGOPSize);
+        read_back(codec.Get(),3,CODECAPI_AVEncMPVDefaultBPictureCount);
+        read_back(codec.Get(),4,CODECAPI_AVLowLatencyMode);
+    }
     if (!verify_types() || !choose_binding()) return false;
 
     ComPtr<IMFMediaEventGenerator> generator;
-    if (FAILED(transform_.As(&generator))) return fail("encoder_events");
+    if (bad("event_generator",transform_.As(&generator))) return fail("encoder_events");
     events_=Make<Events>(wake_);
     if (!events_) return fail("out_of_memory");
-    if (FAILED(events_->start(generator.Get()))) return fail("encoder_events");
-    if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)) ||
-        FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)))
+    if (bad("begin_events",events_->start(generator.Get()))) return fail("encoder_events");
+    if (FAILED(step("begin_streaming",transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0))) ||
+        FAILED(step("start_of_stream",transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0))))
         return fail("encoder_start");
     return true;
 }
@@ -862,14 +1094,14 @@ bool Encoder::Impl::submit(Surface& surface,ID3D11Texture2D* input,unsigned inde
         return fail("sample_tracking");
     }
     if (!events_->take_input()) return fail("input_protocol");
-    if (FAILED(transform_->ProcessInput(input_id_,sample.Get(),0))) return fail("input_rejected");
+    if (bad("process_input",transform_->ProcessInput(input_id_,sample.Get(),0))) return fail("input_rejected");
     ++next_;
     return true;
 }
 
 bool Encoder::Impl::collect(std::vector<Encoded>& output)
 {
-    if (events_->failed()) return fail("encoder_event_error");
+    if (bad("event",events_->error())) return fail("encoder_event_error");
     const auto until=GetTickCount64()+kWaitMs;
     while (events_->take_output()) {
         if (GetTickCount64()>=until || remaining_us()<=0) return fail("output_timeout");
@@ -898,7 +1130,7 @@ bool Encoder::Impl::collect(std::vector<Encoded>& output)
         }
         // A spurious announcement. A packet that is really lost shows up in finish.
         if (hr==MF_E_TRANSFORM_NEED_MORE_INPUT) continue;
-        if (FAILED(hr)) return fail("output_failed");
+        if (bad("process_output",hr)) return fail("output_failed");
         if (!sample) return fail("output_sample_missing");
         if (!accept(sample.Get(),output)) return false;
     }
@@ -909,82 +1141,63 @@ bool Encoder::Impl::collect(std::vector<Encoded>& output)
 // only if the new type still is what was requested.
 bool Encoder::Impl::change_format()
 {
+    if (diagnostics) ++diagnostics->format_changes;
     if (++format_changes_>kMaxFormatChanges) return fail("format_change_limit");
     ComPtr<IMFMediaType> type;
-    if (FAILED(transform_->GetOutputAvailableType(output_id_,0,type.GetAddressOf())))
+    if (FAILED(step("get_offered_output",transform_->GetOutputAvailableType(output_id_,0,type.GetAddressOf()))) ||
+        !type)
         return fail("format_change_unavailable");
+    note_type(type.Get(),TypeSource::offered_output); // Before anything is filled in.
     bool complete=false;
     if (const auto error=mismatch(type.Get(),MFVideoFormat_HEVC,complete)) return fail(error);
     if (!complete)
         for (const auto& [key,value] : colors())
             if (FAILED(type->SetUINT32(key,value))) return fail("format_change_rejected");
-    if (FAILED(transform_->SetOutputType(output_id_,type.Get(),0))) return fail("format_change_rejected");
-    sps_valid_=false;
+    if (FAILED(step("set_offered_output",transform_->SetOutputType(output_id_,type.Get(),0))))
+        return fail("format_change_rejected");
+    signal_.renew();
+    header_checked_=false;
     return verify_types();
 }
 
-const char* Encoder::Impl::check_sps(const uint8_t* nal,std::size_t size)
-{
-    Sps sps;
-    if (!parse_sps(nal,size,sps)) return "sps_malformed";
-    const uint32_t profile=p010_ ? 2 : 4; // Main 10, or format range extensions.
-    if (sps.profile!=profile && !((sps.compatible>>(31-profile))&1u)) return "sps_profile_mismatch";
-    if (sps.chroma!=(p010_ ? 1u : 2u)) return "sps_chroma_mismatch";
-    if (sps.luma_depth!=10 || sps.chroma_depth!=10) return "sps_depth_mismatch";
-    if (sps.width!=kWidth || sps.height!=kHeight) return "sps_size_mismatch";
-
-    if (sps.full_range) return "sps_color_mismatch";
-    const uint32_t gamut=hdr_ ? 9 : 1;
-    // 6, 14 and 15 are the same curve as BT.709 under other names.
-    const bool transfer=hdr_ ? sps.transfer==16
-        : sps.transfer==1 || sps.transfer==6 || sps.transfer==14 || sps.transfer==15;
-    const bool unspecified=sps.primaries==2 || sps.transfer==2 || sps.matrix==2;
-    if ((sps.primaries!=2 && sps.primaries!=gamut) || (sps.transfer!=2 && !transfer) ||
-        (sps.matrix!=2 && sps.matrix!=gamut))
-        return "sps_color_mismatch";
-    // Without a complete description in the stream, the negotiated output type
-    // is the only statement of the colour space.
-    if (unspecified && (hdr_ || !color_negotiated_)) return "color_unverified";
-    sps_valid_=true;
-    return nullptr;
-}
-
 // Reads up to the first coded slice and checks every SPS before it.
-const char* Encoder::Impl::scan(const uint8_t* data,std::size_t size,bool& picture,bool& key)
+const char* Encoder::Impl::scan(SpsSource source,const uint8_t* data,std::size_t size,bool& picture,bool& key)
 {
-    if (!starts_with_start_code(data,size)) return "packet_framing";
-    for (auto at=after_start_code(data,size,0);at<size;) {
-        if (size-at<2 || (data[at]&0x80)) return "packet_malformed";
-        const unsigned type=(data[at]>>1)&0x3f;
-        if (type<32) {
-            picture=true;
-            key=type>=16 && type<=21; // BLA, IDR and CRA.
-            return nullptr;
-        }
-        const auto next=after_start_code(data,size,at);
-        if (type==33) {
-            // Up to four trailing bytes can belong to the next start code. They
-            // follow the stop bit and are not read by the parser.
-            if (const auto error=check_sps(data+at,next-at)) return error;
-        }
-        at=next;
+    const char* error=nullptr;
+    const auto result=scan_nals(data,size,picture,key,[&](const uint8_t* nal,std::size_t length) {
+        error=signal_.add(source,nal,length);
+        return !error;
+    });
+    const bool stream=source==SpsSource::stream;
+    switch (result) {
+    case NalScan::ok: return nullptr;
+    case NalScan::framing: return stream ? "packet_framing" : "sequence_header_framing";
+    case NalScan::malformed: return stream ? "packet_malformed" : "sequence_header_malformed";
+    case NalScan::rejected: break;
     }
-    return nullptr;
+    return error;
 }
 
+// The header of the media type is optional next to an SPS in the stream, but if
+// there is one it must not say anything else.
 const char* Encoder::Impl::check_sequence_header()
 {
+    header_checked_=true;
     ComPtr<IMFMediaType> type;
+    if (FAILED(step("header_type",transform_->GetOutputCurrentType(output_id_,type.GetAddressOf()))) || !type)
+        return "negotiated_type_unavailable";
     UINT8* blob=nullptr;
     UINT32 size=0;
-    if (FAILED(transform_->GetOutputCurrentType(output_id_,type.GetAddressOf())) ||
-        FAILED(type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size)) || size>kHeaderLimit ||
-        FAILED(type->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER,&blob,&size)))
-        return "sps_missing";
+    const auto found=step("header_size",type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size));
+    if (found==MF_E_ATTRIBUTENOTFOUND || (SUCCEEDED(found) && !size))
+        return signal_.verified() ? nullptr : "sps_missing";
+    if (FAILED(found) || size>kHeaderLimit ||
+        FAILED(step("header_read",type->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER,&blob,&size))))
+        return "sequence_header_unreadable";
     const std::unique_ptr<UINT8,decltype(&CoTaskMemFree)> owned(blob,CoTaskMemFree);
     bool picture=false, key=false;
-    if (const auto error=scan(blob,size,picture,key)) return error;
-    return sps_valid_ ? nullptr : "sps_missing";
+    if (const auto error=scan(SpsSource::header,blob,size,picture,key)) return error;
+    return signal_.verified() ? nullptr : "sps_missing";
 }
 
 bool Encoder::Impl::accept(IMFSample* sample,std::vector<Encoded>& output)
@@ -1008,14 +1221,23 @@ bool Encoder::Impl::accept(IMFSample* sample,std::vector<Encoded>& output)
         if (!lock.good()) return fail("packet_buffer");
         if (!lock.size) return fail("packet_empty");
         bool picture=false;
-        if (const auto error=scan(lock.data,lock.size,picture,packet.key)) return fail(error);
+        if (const auto error=scan(SpsSource::stream,lock.data,lock.size,picture,packet.key)) {
+            // Put the other source on record too. It cannot change the result.
+            if (!header_checked_) static_cast<void>(check_sequence_header());
+            return fail(error);
+        }
         if (!picture) return fail("packet_without_picture");
         packet.bytes=lock.size;
     }
-    if (!sps_valid_)
+    if (!header_checked_ || !signal_.verified())
         if (const auto error=check_sequence_header()) return fail(error);
+    if (profile_conflict_) return fail("negotiated_profile_mismatch");
     if (!received_ && !packet.key) return fail("first_packet_not_key");
     received_=true;
+    if (diagnostics) {
+        ++diagnostics->packets;
+        diagnostics->keys+=packet.key;
+    }
     packet.observed=std::chrono::steady_clock::now();
     output.push_back(packet);
     pending_.erase(found);
@@ -1028,8 +1250,8 @@ bool Encoder::Impl::finish(std::vector<Encoded>& output)
     if (state_==State::failed) return false;
     // Without a packet nothing about the encoder has been verified.
     if (!next_) return fail("no_frames");
-    if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,input_id_)) ||
-        FAILED(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)))
+    if (bad("end_of_stream",transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,input_id_)) ||
+        bad("drain",transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)))
         return fail("drain_rejected");
     const auto begin=GetTickCount64();
     auto progress=begin;
@@ -1045,7 +1267,127 @@ bool Encoder::Impl::finish(std::vector<Encoded>& output)
     if (!pending_.empty()) return fail("packet_missing");
     static_cast<void>(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0));
     status_="ok";
+    if (diagnostics) {
+        diagnostics->status=status_;
+        if (const auto note=diagnostics->current()) note->status=status_;
+    }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Fixed keys, numbers and our own tokens. No names, paths, identifiers of a
+// device instance, header bytes or driver messages. See docs/hevc-fields.md.
+
+namespace {
+
+template <class... Values> void print(std::ostream& out,const char* format,Values... values)
+{
+    std::array<char,256> text{};
+    const int size=std::snprintf(text.data(),text.size(),format,values...);
+    if (size>0 && static_cast<std::size_t>(size)<text.size()) out.write(text.data(),size);
+}
+
+unsigned long hex(HRESULT hr) { return static_cast<unsigned long>(hr); }
+
+void print_types(std::ostream& out,const Diagnostics& d)
+{
+    for (std::size_t n=0;n<d.types.size;++n) {
+        const auto& type=d.types.items[n];
+        for (std::size_t i=0;i<kTypeFieldCount;++i) {
+            const auto& field=kTypeFields[i];
+            const auto& value=type.values[i];
+            print(out,"# mft_type_%s\t%u\t%d\t%d\t%d\t0x%08lX",field.name,static_cast<unsigned>(n),
+                  type.attempt,type.phase,static_cast<int>(type.source),hex(value.hr));
+            const bool known=SUCCEEDED(value.hr);
+            const auto high=static_cast<unsigned long>(value.value>>32);
+            const auto low=static_cast<unsigned long>(value.value&0xffffffffu);
+            if (!known) print(out,"\t-1\t-1\n");
+            else if (field.kind==Kind::pair) print(out,"\t%lu\t%lu\n",high,low);
+            else if (field.kind==Kind::guid) print(out,"\t0x%08lX\t-1\n",low);
+            else print(out,"\t%lu\t%d\n",low,hevc_code(*field.key,value.value));
+        }
+    }
+    for (std::size_t n=0;n<d.lists.size;++n) {
+        const auto& list=d.lists.items[n];
+        print(out,"# mft_available\t%d\t%d\t%d\t%u\t%d\t0x%08lX\t%u\t%u\t%u\t%u\n",list.attempt,list.phase,
+              int{list.input},list.count,int{list.truncated},hex(list.end),list.y210,list.p010,list.nv12,list.hevc);
+        print(out,"# mft_available_subtypes\t%d\t%d\t%d",list.attempt,list.phase,int{list.input});
+        for (std::size_t i=0;i<list.count && i<list.subtypes.size();++i)
+            print(out,"\t0x%08lX",static_cast<unsigned long>(list.subtypes[i]));
+        print(out,"\n");
+    }
+}
+
+// Returns the evidence: 1 from the stream, 2 from the sequence header, or -1 if
+// anything was rejected.
+int print_sps(std::ostream& out,const SpsLog& log)
+{
+    int evidence=0;
+    bool rejected=log.dropped!=0;
+    for (std::size_t n=0;n<log.size;++n) {
+        const auto& record=log.records[n];
+        const auto& s=record.sps;
+        const auto id=static_cast<unsigned>(n);
+        const bool profile=s.stage>=SpsStage::profile, picture=s.stage>=SpsStage::picture,
+                   color=s.stage>=SpsStage::color, signal=color && s.signal, described=color && s.described;
+        const auto number=[](bool known,uint64_t value) { return known ? static_cast<long long>(value) : -1LL; };
+        if (record.token) rejected=true;
+        else evidence|=record.source==SpsSource::stream ? 1 : 2;
+        print(out,"# hevc_sps\t%u\t%d\t%d\t%u\t%d\t%d\t%s\n",id,record.attempt,static_cast<int>(record.source),
+              record.count,static_cast<int>(record.parse),static_cast<int>(s.stage),record.token ? record.token : "ok");
+        print(out,"# hevc_sps_format\t%u\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",id,number(profile,s.profile),
+              number(profile,s.compatible),number(picture,s.chroma),number(picture,s.width),number(picture,s.height),
+              number(picture,s.luma_depth),number(picture,s.chroma_depth));
+        print(out,"# hevc_sps_color\t%u\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",id,number(color,s.vui),
+              number(color,s.signal),number(color,s.described),number(signal,s.full_range),
+              number(described,s.primaries),number(described,s.transfer),number(described,s.matrix));
+        const auto verdict=[&](ColorField field) { return color ? static_cast<int>(field) : -1; };
+        print(out,"# hevc_sps_verdict\t%u\t%d\t%d\t%d\t%d\n",id,verdict(record.color.range),
+              verdict(record.color.primaries),verdict(record.color.transfer),verdict(record.color.matrix));
+    }
+    return rejected ? -1 : evidence;
+}
+
+} // namespace
+
+bool write_hevc_diagnostics(std::ostream& out)
+{
+    print(out,"# hevc_diagnostics\t1\t%d\n",int{diagnostics!=nullptr});
+    if (!diagnostics) return false;
+    const auto& d=*diagnostics;
+    print(out,"# hevc_request\t%d\t%d\t%d\t%d\n",int{d.hdr},d.p010 ? 420 : 422,d.nv12 ? 8 : 10,
+          d.nv12 ? 1 : d.p010 ? 2 : 4);
+    print(out,"# hevc_status\t%s\n",d.status);
+    print(out,"# mft_enumeration\t0x%08lX\t%u\n",hex(d.enumeration),d.found);
+    for (std::size_t n=0;n<d.attempts.size;++n) {
+        const auto& attempt=d.attempts.items[n];
+        const auto id=static_cast<unsigned>(n);
+        print(out,"# mft_attempt\t%u\t%d\t%ld\t%d\t%s\n",id,attempt.luid,attempt.vendor,
+              int{attempt.codec_api},attempt.status);
+        if (attempt.codec_api)
+            for (std::size_t i=0;i<kCodecCount;++i) {
+                const auto& codec=attempt.codec[i];
+                print(out,"# mft_codec_%s\t%u\t0x%08lX\t0x%08lX\t%lld\n",kCodecNames[i],id,hex(codec.set),
+                      hex(codec.get),SUCCEEDED(codec.get) ? static_cast<long long>(codec.value) : -1LL);
+            }
+    }
+    for (std::size_t n=0;n<d.steps.size;++n) {
+        const auto& note=d.steps.items[n];
+        print(out,"# mft_step_%s\t%u\t%d\t%d\t0x%08lX\n",note.name,static_cast<unsigned>(n),note.attempt,
+              note.phase,hex(note.hr));
+    }
+    for (std::size_t n=0;n<d.tests.size;++n) {
+        const auto& test=d.tests.items[n];
+        print(out,"# mft_test\t%d\t%d\t%d\t%d\t0x%08lX\n",test.attempt,test.phase,int{test.input},test.omitted,
+              hex(test.hr));
+    }
+    print_types(out,d);
+    const int evidence=print_sps(out,d.sps);
+    print(out,"# hevc_signal_evidence\t%d\n",evidence);
+    print(out,"# hevc_packets\t%u\t%u\t%u\n",d.packets,d.keys,d.format_changes);
+    print(out,"# hevc_dropped\t%u\t%u\t%u\t%u\t%u\t%u\n",d.attempts.dropped,d.steps.dropped,d.types.dropped,
+          d.lists.dropped,d.tests.dropped,d.sps.dropped);
+    return d.complete();
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,18 +1397,21 @@ bool Encoder::Impl::finish(std::vector<Encoded>& output)
 Encoder::Encoder() : impl_(new(std::nothrow) Impl) {}
 Encoder::~Encoder()=default;
 
-void Encoder::start_timing(std::chrono::steady_clock::time_point origin) { impl_->start_timing(origin); }
-void* Encoder::wake_event() const { return impl_->wake_event(); }
+void Encoder::start_timing(std::chrono::steady_clock::time_point origin) {
+    if (impl_) impl_->start_timing(origin);
+}
+void* Encoder::wake_event() const { return impl_ ? impl_->wake_event() : nullptr; }
 bool Encoder::poll(std::vector<Encoded>& output) {
+    if (!impl_) return false;
     try { return impl_->poll(output); }
     catch (...) { return impl_->fail("out_of_memory"); }
 }
 
-bool Encoder::open(ID3D11Device* device,bool hdr,bool p010)
+bool Encoder::open(ID3D11Device* device,bool hdr,bool p010,bool nv12)
 {
     if (!impl_) return false;
     bool good=false;
-    try { good=impl_->open(device,hdr,p010); }
+    try { good=impl_->open(device,hdr,p010,nv12); }
     catch (...) { impl_->fail("out_of_memory"); }
     if (!good) impl_->close();
     return good;

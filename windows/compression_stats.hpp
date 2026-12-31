@@ -4,8 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace fr41 {
@@ -14,7 +17,30 @@ struct Budget {
     double bytes_per_us() const { return (0.70 * goodput_mbps - reserve_mbps) / 8; }
 };
 
-inline constexpr std::array<const char*,6> modes{"generate","raw","exact","verify","hevc422","hevc420"};
+// In the order of Mode.
+inline constexpr std::array<const char*,10> modes{"generate","raw","exact","verify","hevc422","hevc420",
+                                                  "hevc420-8","vpl422","vpl420","vpl420-8"};
+static_assert(modes.size()==static_cast<std::size_t>(Mode::Vpl420_8)+1);
+
+// AC-161..163. Encoder and query details become report lines. Drops empty lines
+// and accepts only a bounded set of printable "#" lines without a final newline.
+inline constexpr std::size_t diagnostics_limit=256*1024;
+inline bool clean_diagnostics(std::string& text) {
+    std::string clean;
+    bool good=text.size()<=diagnostics_limit, start=true;
+    for(std::size_t i=0;good && i<text.size();++i) {
+        const char c=text[i];
+        if(c=='\n') { start=true; continue; }
+        good=(c=='\t' || (c>=' ' && c<='~')) && (!start || c=='#');
+        if(start && !clean.empty()) clean+='\n';
+        start=false;
+        clean+=c;
+    }
+    good=good && !clean.empty();
+    if(good) text=std::move(clean); else text.clear();
+    return good;
+}
+
 inline bool parse_test(std::wstring_view args, Options& opt, Budget& budget) {
     auto word = [&]() {
         auto start = args.find_first_not_of(L" \t");
@@ -34,7 +60,9 @@ inline bool parse_test(std::wstring_view args, Options& opt, Budget& budget) {
         return true;
     };
     if (word()!=L"--compression-test") return false;
-    constexpr std::wstring_view names[]{L"generate",L"raw",L"exact",L"verify",L"hevc422",L"hevc420"};
+    constexpr std::array<std::wstring_view,modes.size()> names{
+        L"generate",L"raw",L"exact",L"verify",L"hevc422",L"hevc420",
+        L"hevc420-8",L"vpl422",L"vpl420",L"vpl420-8"};
     auto mode=word();
     unsigned i=0;
     while(i<modes.size() && names[i]!=mode) ++i;
@@ -45,9 +73,12 @@ inline bool parse_test(std::wstring_view args, Options& opt, Budget& budget) {
     if (!opt.hdr && color!=L"sdr") return false;
     if (!number(word(),opt.seconds) || (opt.seconds!=10 && opt.seconds!=180) ||
         !number(word(),opt.adapter) || opt.adapter>31) return false;
+    if (is_hdr_only(opt.mode) && !opt.hdr) return false;
+    if (is_query(opt.mode) && opt.seconds!=10) return false;
     budget={};
     auto speed=word();
     if(speed.empty()) return true;
+    if(is_query(opt.mode)) return false; // Nothing is encoded, so no rate applies.
     return number(speed,budget.goodput_mbps) && budget.goodput_mbps<=100000 &&
            number(word(),budget.reserve_mbps) && budget.reserve_mbps>0 &&
            budget.bytes_per_us()>0 && word().empty();
@@ -67,7 +98,7 @@ struct Stats {
 inline Stats summarize(const Options& opt, const std::vector<Row>& rows, Budget budget) {
     Stats s{};
     const auto count=opt.seconds*60u;
-    if((opt.seconds!=180 && opt.seconds!=10) || rows.size()>count) return s;
+    if(is_query(opt.mode) || (opt.seconds!=180 && opt.seconds!=10) || rows.size()>count) return s;
     std::vector<bool> seen(count);
     std::vector<long long> latencies;
     std::size_t left1=0,left10=0;

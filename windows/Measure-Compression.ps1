@@ -1,8 +1,8 @@
-# Optional AC-160 sampler. Starts exactly one local synthetic run.
+# Optional AC-160..164 runner. Starts exactly one local synthetic run or query.
 # Counters are per process. A hardware driver can charge work to another PID.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('generate','raw','exact','verify','hevc422','hevc420')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('generate','raw','exact','verify','hevc422','hevc420','hevc420-8','vpl422','vpl420','vpl420-8')][string]$Mode,
     [ValidateSet('hdr','sdr')][string]$Color = 'hdr',
     [ValidateSet(10,180)][int]$Seconds = 10,
     [ValidateRange(0,31)][int]$Adapter = 0,
@@ -11,8 +11,13 @@ param(
     [switch]$SampleGpu
 )
 $ErrorActionPreference = 'Stop'
+$query = $Mode -like 'vpl*'
+if (($query -or $Mode -eq 'hevc420-8') -and $Color -ne 'hdr') { throw 'This mode supports hdr only.' }
+if ($query -and ($Seconds -ne 10 -or $GoodputMbps -or $ReserveMbps -or $SampleGpu)) {
+    throw 'A capability query has no timed section. Use 10 seconds without rates or GPU sampling.'
+}
 $exe = Join-Path $PSScriptRoot 'FrameRelay.exe'
-if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Place this script beside the build 41 sender.' }
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Place this script beside the build 42 sender.' }
 $arguments = @('--compression-test', $Mode.ToLowerInvariant(), $Color.ToLowerInvariant(), $Seconds, $Adapter)
 if ($GoodputMbps -or $ReserveMbps) {
     if (!$ReserveMbps -or $ReserveMbps -ge $GoodputMbps * 0.70) { throw 'Supply a measured rate and a positive reserve under 70% of it.' }
@@ -66,6 +71,15 @@ $proc.Dispose()
 [IO.File]::WriteAllText($report,$text,[Text.Encoding]::ASCII)
 if ($SampleGpu) { [IO.File]::WriteAllLines($metrics,$lines,[Text.Encoding]::ASCII) }
 Write-Output $report
-Get-Content -LiteralPath $report -TotalCount 24
-if ($code -ne 0) { throw ('Probe unsuccessful. Exit code ' + $code) }
+if ($query -or $Mode -like 'hevc*') {
+    # The number of diagnostic lines varies. Show every header line, no frame rows.
+    $text.Split([char]10) | Where-Object { $_.StartsWith('#') }
+} else {
+    Get-Content -LiteralPath $report -TotalCount 24
+}
+if ($code -ne 0) {
+    if ($query) { throw ('Support not established. Read the status line. Exit code ' + $code) }
+    throw ('Probe unsuccessful. Exit code ' + $code)
+}
 if (!$text.StartsWith("# fr41" + [char]9)) { throw 'Missing probe report.' }
+if ($query) { Write-Warning 'Capability query only. Nothing was encoded, timed or checked for HDR output.' }

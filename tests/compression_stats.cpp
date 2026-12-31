@@ -17,6 +17,54 @@ int main() {
     CHECK(o.mode==Mode::Hevc422 && o.hdr && o.adapter==31 && !b.goodput_mbps);
     CHECK(parse_test(L"\t--compression-test hevc420 sdr 10 0 600 20 ",o,b));
     CHECK(!o.hdr && o.mode==Mode::Hevc420 && o.seconds==10 && b.bytes_per_us()==50);
+    // AC-161..164: new modes need their exact name, PQ, and no rates for a query.
+    for (auto bad : {L"--compression-test hevc420-8 sdr 10 0", L"--compression-test hevc420-10 hdr 10 0",
+                     L"--compression-test hevc422-8 hdr 10 0", L"--compression-test hevc420 -8 hdr 10 0",
+                     L"--compression-test HEVC420-8 hdr 10 0", L"--compression-test hevc420-8 hdr 60 0",
+                     L"--compression-test hevc420-8 hdr 10 32", L"--compression-test hevc420-8 hdr 10 0 100",
+                     L"--compression-test vpl hdr 10 0", L"--compression-test vpl422-8 hdr 10 0",
+                     L"--compression-test vpl422 sdr 10 0", L"--compression-test vpl420 sdr 10 0",
+                     L"--compression-test vpl420-8 sdr 10 0", L"--compression-test vpl422 hdr 180 0",
+                     L"--compression-test vpl420-8 hdr 180 0", L"--compression-test vpl422 hdr 10",
+                     L"--compression-test vpl422 hdr 10 32", L"--compression-test vpl420 hdr 10 0 600 20",
+                     L"--compression-test vpl420-8 hdr 10 0 0", L"--compression-test vpl422 hdr 10 0 --profile"})
+        CHECK(!parse_test(bad,o,b));
+    CHECK(parse_test(L"--compression-test hevc420-8 hdr 180 1 600 20",o,b));
+    CHECK(o.mode==Mode::Hevc420_8 && o.hdr && o.seconds==180 && o.adapter==1 && b.bytes_per_us()==50);
+    CHECK(is_hevc(o.mode) && is_8bit(o.mode) && !is_query(o.mode));
+    const struct { const wchar_t* args; Mode mode; const char* name; bool eight; } queries[]{
+        {L"--compression-test vpl422 hdr 10 0",Mode::Vpl422,"vpl422",false},
+        {L"--compression-test vpl420 hdr 10 31",Mode::Vpl420,"vpl420",false},
+        {L"--compression-test vpl420-8 hdr 10 2 ",Mode::Vpl420_8,"vpl420-8",true}};
+    for (const auto& q : queries) {
+        CHECK(parse_test(q.args,o,b) && o.mode==q.mode && o.hdr && !b.goodput_mbps);
+        CHECK(std::string_view(modes[static_cast<unsigned>(o.mode)])==q.name);
+        CHECK(is_query(o.mode) && !is_hevc(o.mode) && is_8bit(o.mode)==q.eight);
+        // A query never yields a valid or complete timed result.
+        const auto none=summarize(o,{},b);
+        CHECK(!none.valid && !none.complete);
+    }
+    CHECK(!is_8bit(Mode::Hevc420) && !is_hdr_only(Mode::Hevc422) && !is_hdr_only(Mode::Hevc420));
+    // Every name in the report is also the name on the command line.
+    for (unsigned i=0;i<modes.size();++i) {
+        const std::string name=modes[i];
+        const std::wstring args=L"--compression-test "+std::wstring(name.begin(),name.end())+L" hdr 10 0";
+        CHECK(parse_test(args,o,b) && o.mode==static_cast<Mode>(i));
+    }
+    // Diagnostics keep the report parsable whatever newline convention is used.
+    std::string text="\n# a\t1\n\n# b\t-2147024809\n";
+    CHECK(clean_diagnostics(text) && text=="# a\t1\n# b\t-2147024809");
+    CHECK(clean_diagnostics(text) && text=="# a\t1\n# b\t-2147024809");
+    for (const char* bad : {"","\n\n","index\t1","# a\n0\t0\t1","# a\r\n# b","# \x01","# \xC3\xA9"}) {
+        text=bad;
+        CHECK(!clean_diagnostics(text) && text.empty());
+    }
+    text="#"+std::string(diagnostics_limit,'x');
+    CHECK(!clean_diagnostics(text));
+    text.assign(diagnostics_limit,'#');
+    CHECK(clean_diagnostics(text) && text.size()==diagnostics_limit);
+
+    CHECK(parse_test(L"--compression-test hevc420 sdr 10 0 600 20",o,b));
     // AC-159/160: exact sliding windows, finite queue, and interleaved output.
     std::vector<Row> rows;
     for(unsigned i=0;i<600;i++) {
