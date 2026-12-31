@@ -37,7 +37,7 @@ function Start-Bounded([string]$File, [string[]]$Arguments, [int]$TimeoutMs, [st
                 if ($left) { $survived = $true; $left.Dispose() }
             }
         }
-        Check $ended ('process exceeded its test limit: ' + $File)
+        Check $ended ('process exceeded its test limit: ' + [IO.Path]::GetFileName($File))
         Check ([Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($out,$err),20000)) 'test pipes did not close'
         return [pscustomobject]@{ Code = $run.ExitCode; Out = $out.Result; Err = $err.Result; Survived = $survived }
     } finally { $run.Dispose() }
@@ -55,7 +55,7 @@ case "$scenario" in
   ok|cutpixels) cat "$home/output.txt"; exit 0 ;;
   short) head ok; exit 0 ;;
   long) flood >&2; cat "$home/output.txt"; exit 0 ;;
-  longhang) head ok; flood; exec sleep 60 ;;
+  longhang) head ok; flood; exec sleep 16 ;;
   hang) head partial; exec sleep 16 ;;
   failed) head encoder_failed; exit 7 ;;
   empty) exit 0 ;;
@@ -73,7 +73,8 @@ using System.Threading;
 static class Child {
     static void Head(string status) { Console.Out.Write("# fr41\t1\n# status\t" + status + "\n"); }
     static void Flood(TextWriter to) {
-        for (int i = 0; i < 20000; i++) to.Write(i + "\tabcdefghijklmnopqrstuvwxyz0123456789\n");
+        string chunk = new string('x', 8191) + "\n";
+        for (int i = 0; i < 100; i++) to.Write(chunk);
     }
     static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "hold") { Thread.Sleep(12000); return 0; }
@@ -84,7 +85,7 @@ static class Child {
             case "short": Head("ok"); return 0;
             case "cutpixels": case "ok": Console.Out.Write(File.ReadAllText(Path.Combine(home, "output.txt"))); return 0;
             case "long": Flood(Console.Error); Console.Out.Write(File.ReadAllText(Path.Combine(home, "output.txt"))); return 0;
-            case "longhang": Head("ok"); Flood(Console.Out); Thread.Sleep(60000); return 0;
+            case "longhang": Head("ok"); Flood(Console.Out); Thread.Sleep(16000); return 0;
             case "hang": Head("partial"); Thread.Sleep(16000); return 0;
             case "failed": Head("encoder_failed"); return 7;
             case "empty": return 0;
@@ -124,6 +125,8 @@ function Write-Runner([string]$Folder, [hashtable]$Edits) {
     [IO.File]::WriteAllText((Join-Path $Folder 'runner.ps1'),$body)
 }
 function Invoke-Case([string]$Engine, [string]$Folder, [string[]]$Options, [hashtable]$Edits = @{}) {
+    $scenario = [IO.File]::ReadAllText((Join-Path $Folder 'scenario.txt')).Trim()
+    [Console]::WriteLine(("{0} case {1} {2} {3}" -f [IO.Path]::GetFileName($Engine),$script:number,$scenario,($Options -join ' ')))
     Write-Runner $Folder $Edits
     $modeName = $Options[1]
     $base = "# fr41`t1`n# mode`t$modeName`n# hdr`t1`n# adapter`t0`n"
@@ -230,11 +233,12 @@ function Test-Engine([string]$Engine) {
         Check ($case.Code -ne 0 -and $case.All.Contains('query_disabled') -and $case.Launches -eq 0 -and !$case.Probe) 'disabled before any child'
     }
 
-    # Start failure. The file exists but is not a program.
+    # A sender disappearing after preflight fails in the real Process.Start.
+    # Avoid opening an invalid image, which can trigger an interactive OS dialog.
     $folder = New-Case 'ok'
-    [IO.File]::Delete((Join-Path $folder 'FrameRelay.exe'))
-    [IO.File]::WriteAllText((Join-Path $folder 'FrameRelay.exe'),'not a program')
-    $case = Invoke-Case $Engine $folder @('-Mode','raw')
+    $case = Invoke-Case $Engine $folder @('-Mode','raw') @{
+        '$proc.StartInfo.FileName = $exe' = '$proc.StartInfo.FileName = $exe + ".missing"'
+    }
     Check-Failed $case 'start_failed'
     Check ($case.State['exit_code'] -eq 'unknown' -and $case.Launches -eq 0) 'no child after a start failure'
 
