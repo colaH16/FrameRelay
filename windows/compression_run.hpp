@@ -361,8 +361,8 @@ void mainNV12Chroma(uint3 id : SV_DispatchThreadID)
 )hlsl";
 
 // Runs one test and calls report() exactly once. Returns 0 only if every frame
-// completed, or a capability query found support, and the report was written.
-// No exception leaves this function.
+// completed, or the pixel sample was measured, and the report was written.
+// Capability queries always fail here. No exception leaves this function.
 int run(const Options& options);
 
 } // namespace fr41

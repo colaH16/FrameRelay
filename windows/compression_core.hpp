@@ -22,7 +22,7 @@ namespace fr41 {
 enum class Mode {
     Generate, Raw, Exact, Verify, Hevc422, Hevc420,
     Hevc420_8,                // AC-162. 8-bit PQ, integrated Intel GPU only.
-    Vpl422, Vpl420, Vpl420_8  // AC-163. Capability query, never a timed test.
+    Vpl422, Vpl420, Vpl420_8  // AC-169. Recognized, but refused before any GPU work.
 };
 
 constexpr bool is_hevc(Mode mode) noexcept {

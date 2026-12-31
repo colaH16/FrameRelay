@@ -8,8 +8,11 @@ A Beam-based alternative to NDI Screen Capture for streaming HDR video and 7.1 s
 
 **Experimental build.** This project pairs a Windows tray application with an Apple Silicon OBS input source. The Windows sender captures the primary desktop and the default playback device. It does not require OBS on Windows. The pair uses a dedicated TCP protocol and cannot connect to stock NDI or Beam receivers.
 
-Windows build 42 includes an [offline synthetic compression probe](docs/compression-test.md) with HEVC signal checks and Intel oneVPL capability queries.
-It runs only on explicit request. The usual sender continues to send uncompressed media.
+Windows 0.1.38 build 44 includes an [offline synthetic compression probe](docs/compression-test.md) with HEVC signal checks.
+Its Intel oneVPL queries are [disabled in this build](docs/vpl-query.md) and leave support unknown.
+The probe runs only on explicit request. The usual sender continues to send uncompressed media.
+
+See [Windows build verification](docs/windows-artifacts.md) and [private symbols](docs/private-symbols.md).
 
 ## Before you start
 

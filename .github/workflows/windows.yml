@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Configure MSVC x64 and read Windows sender version
@@ -30,6 +30,7 @@ jobs:
       - name: Test packet bounds, budget and shader compilation
         run: ctest --test-dir build -C Release --output-on-failure -V
       - name: Check runtime imports and app identity
+        id: binary
         env:
           APP_VERSION: ${{ steps.app.outputs.version }}
           APP_BUILD: ${{ steps.app.outputs.build }}
@@ -44,11 +45,27 @@ jobs:
           $binary = [System.IO.File]::ReadAllBytes((Resolve-Path 'build\Release\FrameRelay.exe').Path)
           $label = [Text.Encoding]::Unicode.GetString($binary)
           if (!$label.Contains("FrameRelay  $env:APP_VERSION  ·  Build $env:APP_BUILD  ·  Protocol 7/6/5/4/3")) { throw 'Sender build label mismatch' }
-          Get-FileHash build\Release\FrameRelay.exe
-      - uses: actions/upload-artifact@v6
-        if: github.event_name != 'pull_request'
+          "sha=$((Get-FileHash build/Release/FrameRelay.exe -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "size=$($binary.Length)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: archive
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
-          name: FrameRelay-Windows-x64-v${{ steps.app.outputs.version }}-build${{ steps.app.outputs.build }}-run${{ github.run_number }}
+          name: FrameRelay-Windows-x64-v${{ steps.app.outputs.version }}-build${{ steps.app.outputs.build }}-run${{ github.run_number }}-attempt${{ github.run_attempt }}
           path: build/Release/FrameRelay.exe
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record artifact identity
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.app.outputs.version }}
+          BUILD: ${{ steps.app.outputs.build }}
+          SIZE: ${{ steps.binary.outputs.size }}
+          EXE_HASH: ${{ steps.binary.outputs.sha }}
+          ARTIFACT: ${{ steps.archive.outputs.artifact-id }}
+          ZIP_HASH: ${{ steps.archive.outputs.artifact-digest }}
+        run: |
+          if ($env:ARTIFACT -notmatch '^\d+$' -or $env:ZIP_HASH -notmatch '^[0-9a-f]{64}$') { throw 'Missing upload identity' }
+          Write-Output "FR-ARTIFACT $env:GITHUB_REPOSITORY $env:GITHUB_SHA $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT $env:ARTIFACT $env:VERSION $env:BUILD $env:SIZE $env:EXE_HASH $env:ZIP_HASH symbols=unretained"

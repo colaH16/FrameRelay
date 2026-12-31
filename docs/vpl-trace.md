@@ -1,6 +1,8 @@
-# Windows build 43 · oneVPL stage trace
+# oneVPL stage trace (Windows build 43 only)
 
-The modes `vpl422`, `vpl420` and `vpl420-8` write numeric marks to stderr while they run. If the process ends abnormally, the marks show how far it got. The [query](vpl-query.md) and its report on stdout are unchanged. Other modes write no marks.
+**Windows 0.1.38 build 44 writes no marks.** Its [query modes](vpl-query.md) stop before the first stage and leave stderr empty. An empty trace from build 44 is expected and is not evidence of a crash. The rest of this page helps to read traces saved with build 43.
+
+In build 43 the modes `vpl422`, `vpl420` and `vpl420-8` write numeric marks to stderr while they run. If the process ends abnormally, the marks show how far it got. Other modes write no marks.
 
 ~~~text
 SEQUENCE  STAGE  STATUS  TICKS

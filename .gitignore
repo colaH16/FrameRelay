@@ -6,3 +6,8 @@ docs/sdd
 .vs/
 *.user
 *.local
+
+# Private MSVC symbols and local build intermediates
+*.pdb
+*.ipdb
+*.iobj

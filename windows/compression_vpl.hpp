@@ -1,4 +1,5 @@
 #pragma once
+// AC-169. Not part of build 44. Kept for reference, do not include or link it.
 // Build 42, AC-163. Asks an installed Intel runtime about HEVC support. Never
 // initializes an encoder, encodes, installs or searches for a library.
 #include <iosfwd>

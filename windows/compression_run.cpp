@@ -20,7 +20,6 @@
 
 #include "compression_run.hpp"
 #include "compression_hevc.hpp"
-#include "compression_vpl.hpp"
 #include "compression_pixels.hpp"
 #include <sstream>
 #include <locale>
@@ -230,10 +229,10 @@ public:
         identity.device = about.DeviceId;
         if (about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) fail("adapter_is_software");
 
-        if ((is_query(options.mode) || options.candidate >= 0) && about.VendorId != intel_vendor) fail("adapter_not_intel");
+        if (options.candidate >= 0 && about.VendorId != intel_vendor) fail("adapter_not_intel");
         if (is_8bit(options.mode)) require_integrated_intel(about);
 
-        const bool video = is_hevc(options.mode) || is_query(options.mode);
+        const bool video = is_hevc(options.mode);
         const D3D_FEATURE_LEVEL levels[]{D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                   video ? D3D11_CREATE_DEVICE_VIDEO_SUPPORT : 0u, levels, ARRAYSIZE(levels),
@@ -775,17 +774,6 @@ void run_hevc(const Options& options, Gpu& gpu, std::vector<Row>& rows, double& 
     settle(encoder.finish(packets));
 }
 
-// AC-163. Asks the installed runtime only. No frame is generated or encoded.
-Failure run_query(const Options& options, Gpu& gpu)
-{
-    const Failure outcome(query_vpl(gpu.device(), is_8bit(options.mode) ? 8u : 10u,
-                                    options.mode == Mode::Vpl422));
-    if (FAILED(gpu.device()->GetDeviceRemovedReason())) fail("device_lost");
-    // "ok" belongs to timed tests. An empty token carries no evidence either.
-    if (!*outcome.token() || std::strcmp(outcome.token(), "ok") == 0) fail("query_unverified");
-    return outcome;
-}
-
 } // namespace
 
 int run(const Options& options)
@@ -796,28 +784,15 @@ int run(const Options& options)
     std::string sample;
     double cpu = -1;
     try {
+        // AC-169. compression_main refuses these first. Keep this entry closed too.
+        if (is_query(options.mode)) fail("query_disabled");
         const bool known = options.mode == Mode::Generate || options.mode == Mode::Raw ||
                            options.mode == Mode::Exact || options.mode == Mode::Verify ||
-                           is_hevc(options.mode) || is_query(options.mode);
+                           is_hevc(options.mode);
         if (!known || (options.seconds != 10 && options.seconds != 180) ||
             (is_hdr_only(options.mode) && !options.hdr))
             fail("invalid_options");
-        if (is_query(options.mode)) {
-            // AC-167. Pairs around construction, query, GPU and COM teardown.
-            vpl_mark(1);
-            {
-                const Apartment apartment;
-                vpl_mark(2);
-                {
-                    Gpu gpu(options, adapter);
-                    vpl_mark(3);
-                    status = run_query(options, gpu);
-                    vpl_mark(4);
-                }
-                vpl_mark(5);
-            }
-            vpl_mark(6);
-        } else if (options.pixels) {
+        if (options.pixels) {
             const Apartment apartment;
             Gpu gpu(options, adapter);
             run_sample(options, gpu, sample);
@@ -847,14 +822,8 @@ int run(const Options& options)
     }
 
     try {
-        if (is_query(options.mode)) vpl_mark(7);
         const bool written = report(options, status.token(), rows, cpu, adapter.vendor, adapter.device, sample);
-        if (is_query(options.mode)) {
-            vpl_mark(8, written ? 0 : -1);
-            if (!vpl_trace_valid()) return 1;
-        }
-        const char* expected = is_query(options.mode) ? "query_supported" :
-                               options.pixels ? "pixels_measured" : "ok";
+        const char* expected = options.pixels ? "pixels_measured" : "ok";
         return written && std::strcmp(status.token(), expected) == 0 ? 0 : 1;
     } catch (...) {
         return 1;

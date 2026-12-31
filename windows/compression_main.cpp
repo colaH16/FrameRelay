@@ -5,7 +5,6 @@
 #include "compression_stats.hpp"
 #include "compression_run.hpp"
 #include "compression_hevc.hpp"
-#include "compression_vpl.hpp"
 #include "pack_shader.hpp"
 #include <iomanip>
 #include <locale>
@@ -28,15 +27,14 @@ bool write_result(const std::string& text) {
         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),static_cast<DWORD>(text.size()),&n,nullptr)
         && n==text.size();
 }
-// AC-161..163. Written for failed runs too, since they need the evidence most.
-bool append_diagnostics(std::ostream& out,Mode mode) {
+// AC-161/162. Written for failed runs too, since they need the evidence most.
+bool append_diagnostics(std::ostream& out) {
     std::string text;
     bool complete=true;
     try {
         std::ostringstream lines;
         lines.imbue(std::locale::classic());
-        if(is_query(mode)) write_vpl_diagnostics(lines);
-        else complete=write_hevc_diagnostics(lines);
+        complete=write_hevc_diagnostics(lines);
         if(lines.good()) text=lines.str();
     } catch(...) { text.clear(); }
     // Incomplete evidence cannot pass, but what there is stays in the report.
@@ -70,7 +68,7 @@ bool report(const Options& o,const char* status,const std::vector<Row>& rows,
         out<<"\n# pixel_probe\t1\n# timed_test\t0\n# quality_approved\t0"
            <<"\n# input_bits\t"<<(is_8bit(o.mode)?8:10);
         if(valid) out<<'\n'<<metrics;
-        const bool detailed=append_diagnostics(out,o.mode);
+        const bool detailed=append_diagnostics(out);
         out<<'\n';
         emitted=true;
         const bool written=out.good() && write_result(out.str());
@@ -78,15 +76,13 @@ bool report(const Options& o,const char* status,const std::vector<Row>& rows,
         return written;
     }
     if(is_query(o.mode)) {
-        // A capability answer. No timing, count or rate that could read as a pass.
+        // AC-169. Nothing was asked, so support stays unknown and no report passes.
         out<<"\n# query_only\t1\n# timed_test\t0\n# requested_depth_chroma\t"<<(is_8bit(o.mode)?8:10)
-           <<'\t'<<(o.mode==Mode::Vpl422?422:420);
-        const bool detailed=append_diagnostics(out,o.mode);
-        out<<"\nindex\tscene\tbytes\tkey\tdue_us\tbegin_us\tdone_us\n";
+           <<'\t'<<(o.mode==Mode::Vpl422?422:420)
+           <<"\n# query_attempted\t0\n# query_support\tunknown\n# diagnostics_valid\t0"
+           <<"\nindex\tscene\tbytes\tkey\tdue_us\tbegin_us\tdone_us\n";
         emitted=true;
-        const bool written=out.good() && write_result(out.str());
-        accepted=written && detailed && rows.empty() && reason=="query_supported";
-        return written;
+        return out.good() && write_result(out.str());
     }
     out<<"\n# seconds\t"<<o.seconds<<"\n# frames\t"<<rows.size()<<"\n# rows_valid\t"<<s.valid
        <<"\n# full_count_within_deadline\t"<<s.complete<<"\n# cpu_seconds\t"<<cpu<<"\n# last_done_us\t"<<s.end_us;
@@ -114,7 +110,7 @@ bool report(const Options& o,const char* status,const std::vector<Row>& rows,
         out<<"\n# source_input_requested_output_bits\t"<<(o.hdr?16:8)<<'\t'<<(is_8bit(o.mode)?8:10)
            <<'\t'<<(is_8bit(o.mode)?8:10);
         if(is_8bit(o.mode)) out<<"\n# signal_label\tpq_8bit\n# hdr10\t0";
-        detailed=append_diagnostics(out,o.mode);
+        detailed=append_diagnostics(out);
     }
     out<<"\nindex\tscene\tbytes\tkey\tdue_us\tbegin_us\tdone_us\n";
     if(s.valid) for(const auto& r:rows)
@@ -151,6 +147,8 @@ int compression_main(const wchar_t* args) noexcept {
         if(!parse_test(args,o,limit)) return 2;
         HANDLE h=GetStdHandle(STD_OUTPUT_HANDLE);
         if(!h || h==INVALID_HANDLE_VALUE || GetFileType(h)==FILE_TYPE_UNKNOWN) return 3;
+        // AC-169. Refuse before any GPU, COM or library work. No fallback or retry.
+        if(is_query(o.mode)) return report(o,"query_disabled",{},0,0,0)?1:6;
         if(is_hevc(o.mode)) {
             // Delay imports keep the sender functional on Windows N without MF.
             if(!LoadLibraryExW(L"mfplat.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32) ||

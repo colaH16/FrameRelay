@@ -1,6 +1,6 @@
-# HEVC diagnostic fields (Windows build 42)
+# HEVC diagnostic fields (Windows 0.1.38 build 44)
 
-`write_hevc_diagnostics` writes tab separated lines after a synthetic HEVC trial, also after a failure. AC-161, AC-162.
+`write_hevc_diagnostics` writes tab separated lines after a synthetic HEVC trial, also after a failure. AC-161, AC-162. Build 44 keeps the fields of build 43. The disabled [oneVPL query modes](vpl-query.md) write none of them.
 
 They describe one run on one device. A rejected call or an absent list entry does not prove that the GPU lacks a format. A valid signal says nothing about picture quality, HDR10 static metadata or playback. Header bytes, device names and instance identifiers are not written.
 
@@ -44,7 +44,7 @@ HDR needs 9/16/9, limited range, and the requested chroma format, bit depth and 
 
 SPS tokens, all of them failures: `sps_truncated`, `sps_malformed`, `sps_extension_unsupported`, `sps_missing`, `sps_{profile,chroma,depth,size,color}_mismatch`, `sps_color_invalid`, `sps_color_missing`, `sps_color_unspecified`, `color_unverified` (SDR only), `sps_signal_changed` (differs from an earlier SPS of the same source), `sps_source_conflict` (the stream and the sequence header disagree), `sequence_header_{framing,malformed,unreadable}`.
 
-## Fixed candidates and pixel evidence in build 43
+## Fixed candidates and pixel evidence (build 43 and later)
 
 - `selected_candidate` gives the requested enumeration position. A pinned candidate can be entry 1 even when `mft_attempt` reports attempt 0.
 - `mft_candidate` gives the position, initial and repeated enumeration sizes, stability, number of duplicate pairs, number of unresolved pairs and inventory verdict. Comparison codes are 1 for equal, 0 for different, −1 for unknown. Inventory 1 permits a distinct count within this enumeration, 0 indicates duplicates and −1 means incomplete evidence. Positions can change between runs. They never identify separate physical encoders on their own.
