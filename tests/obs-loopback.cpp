@@ -85,8 +85,14 @@ unsigned reconnects=0;
 std::vector<fr::Header> sent;
 bool unread_supported{};
 const bool v6=control && !build7 && !getenv("FR_BUILD9");
-const bool v7=v6 && !build17 && !getenv("FR_BUILD18");
-const int wire_version=v7?7:v6?6:5;
+const bool v7=v6 && !build17 && !getenv("FR_BUILD18"); // Protocol 7 or later.
+// AC-174..177. FR_CONTROL=1 alone keeps the complete protocol 7 regression.
+const bool reconnect_test=getenv("FR_RECONNECT") && !std::strcmp(getenv("FR_RECONNECT"),"1");
+const bool v8=v7 && reconnect_test;
+const int wire_version=v8?8:v7?7:v6?6:5;
+// The simulated Windows input. Every v8 report carries the current values.
+enum InputState : uint32_t { Opening=0, Ready=1, Unavailable=2, Unsupported=3, InputError=4 };
+uint32_t input_state=Ready, input_epoch=1;
 const bool sdr_output=!hdr || mismatch;
 const unsigned channels=getenv("FR_CHANNELS")?std::atoi(getenv("FR_CHANNELS")):8;
 const bool wider=getenv("FR_OBS71")!=nullptr;
@@ -107,7 +113,7 @@ void check_log(int level,const char *format,va_list args,void *) {
     if(std::strstr(text,"PrivateMonitor") || std::strstr(text,"PrivateSpeakers"))device_logged=true;
     original_log(level,format,args,log_context);
 }
-int peaks[8]{};
+std::array<std::atomic_int,8> peaks{};
 void video(void*, video_data *frame) {
     if (!frame->data[0]) return;
     auto luma=[&](unsigned x,unsigned y) -> int {
@@ -126,8 +132,10 @@ void video(void*, video_data *frame) {
 void audio(void*,size_t,audio_data *frame) {
     for(unsigned i=0;i<outputs;i++){
         auto *ch=reinterpret_cast<float*>(frame->data[i]);
-        if(ch) for(unsigned j=0;j<frame->frames;j++)
-            peaks[i]=std::max(peaks[i],int(std::abs(ch[j])*10000));
+        if(ch) for(unsigned j=0;j<frame->frames;j++) {
+            const int value=int(std::abs(ch[j])*10000);
+            if(value>peaks[i].load())peaks[i]=value;
+        }
     }
 }
 void write_all(int fd,const void *data,size_t bytes) {
@@ -138,8 +146,7 @@ void write_all(int fd,const void *data,size_t bytes) {
         bytes-=n;p+=n;
     }
 }
-void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_t *arm=nullptr,
-            PropertyUpdates *updates=nullptr) {
+std::vector<uint32_t> picture() {
     std::vector<uint32_t> frame(fr::stride(width)/4*height);
     for(unsigned row=0;row<height;row++){
         auto p=frame.data()+row*fr::stride(width)/4;
@@ -149,6 +156,50 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_
             *p++=512|(y<<10)|(512<<20); *p++=y|(512<<10)|(y<<20);
         }
     }
+    return frame;
+}
+std::vector<float> tone(unsigned mix,bool silent) {
+    std::vector<float> samples(800*mix);
+    for(unsigned i=0;i<mix;i++)for(int j=0;j<800;j++)
+        samples[j*mix+i]=silent ? 0 : .02*(i+1)*sin(2*M_PI*(120+60*i)*j/48000.);
+    return samples;
+}
+// AC-176. One connection with a single clock and continuous sequences, where
+// pictures and sound can stop separately and the input mix can change.
+enum Parts : unsigned { Pictures=1, Sound=2, Both=3 };
+struct Sender {
+    int fd;
+    uint64_t picture_tick=0, sound_tick=0;
+    unsigned mix=8;
+    bool recorded=true; // Only the primary source is traced.
+    std::vector<uint32_t> frame=picture();
+    void packet(const fr::Header &h,const void *data) {
+        if(recorded && trace && !trace_fail)sent.push_back(h);
+        write_all(fd,&h,sizeof h);
+        write_all(fd,data,h.size);
+    }
+    void play(unsigned frames,unsigned parts=Both,bool silent=true) {
+        const auto samples=tone(mix,silent);
+        const auto profile=fr::profile(hdr,mix);
+        const uint64_t start=os_gettime_ns();
+        for(unsigned k=0;k<frames;++k) {
+            const uint64_t stamp=start+uint64_t(k)*1000000000/60;
+            os_sleepto_ns(stamp);
+            if(parts & Pictures) {
+                const auto mark=128+(hdr?2u:4u)*unsigned(picture_tick%count);
+                frame[720*fr::stride(width)/4]=512|(mark<<10)|(512<<20);
+                packet({fr::signature,fr::Video,fr::bytes(fr::Video,width,height),width,height,1,
+                        stamp,picture_tick++,60,profile},frame.data());
+            }
+            if((parts & Sound) && mix)
+                packet({fr::signature,fr::Audio,uint32_t(800*mix*sizeof(float)),0,0,800,
+                        stamp,sound_tick++,0,profile},samples.data());
+        }
+    }
+};
+void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_t *arm=nullptr,
+            PropertyUpdates *updates=nullptr) {
+    auto frame=picture();
     std::vector<uint8_t> compact(fr::bytes(fr::Packed,width,height));
     auto set=[](uint8_t *p,unsigned i,unsigned val){
         for(unsigned b=0;b<10;b++){
@@ -165,9 +216,7 @@ void inject(int fd, bool packed, unsigned frames, bool silent=false, obs_source_
         size_t row=((width+15)/16)*60;
         for(unsigned j=1;j<height/2;j++) memcpy(compact.data()+row*j,compact.data(),row);
     }
-    std::vector<float> tones(800*channels);
-    for(unsigned i=0;i<channels;i++)for(int j=0;j<800;j++)
-        tones[j*channels+i]=silent ? 0 : .02*(i+1)*sin(2*M_PI*(120+60*i)*j/48000.);
+    const auto tones=tone(channels,silent);
     const bool gap = getenv("FR_ERRORS") && !silent;
     uint64_t start=os_gettime_ns();
     for(unsigned k=0;k<frames;k++){
@@ -217,6 +266,66 @@ static bool enabled(obs_properties_t *p,const char *name) {
 static bool switches_off(obs_properties_t *p) {
     return !enabled(p,"rx_switch") && !enabled(p,"rx_qos_switch") && !enabled(p,"rx_large_switch");
 }
+static std::string prop(obs_properties_t *,const char *);
+// AC-175/177. Both buttons stay visible and explain why they are disabled.
+constexpr const char *reconnect_keys[]={"reconnect_audio","reconnect_video"};
+static bool reconnect_off(obs_properties_t *p) {
+    for(auto key:reconnect_keys) {
+        auto *item=obs_properties_get(p,key);
+        if(!item || obs_property_get_type(item)!=OBS_PROPERTY_BUTTON || obs_property_enabled(item))return false;
+    }
+    return !prop(p,"reconnect_status").empty();
+}
+static bool controls_off(obs_properties_t *p) { return switches_off(p) && reconnect_off(p); }
+static bool pressed(obs_source_t *src,obs_properties_t *p,const char *key) {
+    return obs_property_button_clicked(obs_properties_get(p,key),src);
+}
+// A disabled or outdated button must be rejected by its handler as well.
+static bool reconnect_rejected(obs_source_t *src,obs_properties_t *p) {
+    return !pressed(src,p,"reconnect_audio") && !pressed(src,p,"reconnect_video");
+}
+static void collect(obs_properties_t *props,std::vector<std::string> &keys) {
+    auto *item=obs_properties_first(props);
+    while(item) {
+        keys.emplace_back(obs_property_name(item));
+        if(obs_property_get_type(item)==OBS_PROPERTY_GROUP)collect(obs_property_group_content(item),keys);
+        if(!obs_property_next(&item))break;
+    }
+}
+// AC-096/175. Reception, both buttons, Windows settings, connection and
+// receiver options, then statistics, diagnostics and the speed test.
+static void require_order(obs_properties_t *props) {
+    struct Key { const char *name; bool always; };
+    const std::vector<std::vector<Key>> groups{
+        {{"status",true}},
+        {{"reconnect_audio",true}},
+        {{"reconnect_video",true}},
+        {{"remote_edit",false},{"remote_refresh",false},{"remote_devices",false},{"remote_apply",false}},
+        {{"local",true},{"sender",true},{"port",true},{"rx_switch",true},
+         {"rx_qos_switch",false},{"rx_large_switch",false}},
+        {{"stats_refresh",true},{"rx_start",false},{"rx_stop",false},{"rx_status",true},
+         {"speed",true},{"speed_confirm",false}}};
+    std::vector<std::string> keys;
+    collect(props,keys);
+    const auto position=[&](const char *name) {
+        const auto found=std::find(keys.begin(),keys.end(),name);
+        return found==keys.end() ? -1 : int(found-keys.begin());
+    };
+    int previous=-1;
+    for(const auto &group:groups) {
+        int last=previous;
+        for(const auto &key:group) {
+            const int at=position(key.name);
+            if(at<0 && !key.always)continue;
+            if(at<=previous)std::fprintf(stderr,"Property %s is missing or out of order\n",key.name);
+            require(at>previous,"AC-096 property order");
+            last=std::max(last,at);
+        }
+        previous=last;
+    }
+    const int result=position("reconnect_status");
+    require(result>=0 && result<position("local"),"AC-175 reconnect status placement");
+}
 // AC-097. Repeated clicks on Prepare must not send a single byte.
 static bool click(obs_source_t *src,int fd) {
     auto *p=obs_source_properties(src);
@@ -253,7 +362,6 @@ static bool click(obs_source_t *src,int fd) {
     obs_properties_destroy(p);
     return ok;
 }
-static std::string prop(obs_properties_t *,const char *);
 static bool benchmark(obs_source_t *src,int fd,bool cancel) {
     if(!identity(src) || !click(src,fd)) return false;
     char cmd{};
@@ -272,7 +380,7 @@ static bool benchmark(obs_source_t *src,int fd,bool cancel) {
             bool paused=rate && std::string(obs_property_description(rate))=="Media statistics unavailable";
             auto *mode=obs_properties_get(props,"capture_mode");
             paused &= mode && std::string(obs_property_description(mode)).ends_with("Unavailable");
-            paused &= switches_off(props); // AC-047. Speed test interlock.
+            paused &= controls_off(props) && reconnect_rejected(src,props); // AC-047/177.
             if(raise_qos && !ends_inline && !apply_fail && !restore_fail) paused &= prop(props,"rx_qos").find("Waiting for media")!=std::string::npos;
             if(control) paused &= !enabled(props,"remote_apply") && !enabled(props,"remote_refresh");
             obs_properties_destroy(props);
@@ -328,7 +436,10 @@ static int downgrade(int srv,int fd,const char *expected) {
     return handshake(srv,expected);
 }
 static int connect_client(int srv) {
-    int fd=handshake(srv,fr::hello7);
+    input_state=channels?Ready:Unavailable; // A new connection starts a new epoch.
+    input_epoch=1;
+    int fd=handshake(srv,fr::hello8);
+    if(!v8)fd=downgrade(srv,fd,fr::hello7);
     if(!v7)fd=downgrade(srv,fd,fr::hello6);
     if(!v6)fd=downgrade(srv,fd,fr::hello5);
     if(!control)fd=downgrade(srv,fd,fr::hello4);
@@ -338,7 +449,7 @@ static int connect_client(int srv) {
         unread_supported=ioctl(fd,FIONREAD,&unread)==0;
     }
     if(getenv("FR_LEGACY"))return downgrade(srv,fd,fr::hello);
-    auto id=v7 ? fr::identity("0.1.31","37") : v6 ? (build17 ? fr::identity("0.1.12","17") : fr::identity("0.1.13","18")) : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
+    auto id=v8 ? fr::identity("0.1.39","45") : v7 ? fr::identity("0.1.31","37") : v6 ? (build17 ? fr::identity("0.1.12","17") : fr::identity("0.1.13","18")) : control ? (build7 ? fr::identity("0.1.2","7") : fr::identity("0.1.4","9")) : fr::identity("0.1.1","5");
     write_all(fd,id.data(),5);
     usleep(10000);
     write_all(fd,id.data()+5,id.size()-5);
@@ -403,7 +514,7 @@ static void expect_pending_defaults(obs_source_t *src) {
     expect_label(src,"rx_qos","Raise requested · Waiting for media");
     expect_label(src,"rx_large","Requested · Queue pending · Receive buffer pending, 8388608 bytes requested");
     auto *p=obs_source_properties(src);
-    require(switches_off(p),"receiver switches enabled without a connection");
+    require(controls_off(p) && reconnect_rejected(src,p),"receiver controls enabled without a connection");
     obs_properties_destroy(p);
 }
 
@@ -579,7 +690,8 @@ static void reject_bad_endpoints(int srv) {
         obs_source_inc_active(src);
         expect_label(src,"status","Enter the two private IPv4 addresses");
         auto *props=obs_source_properties(src);
-        require(switches_off(props) && !enabled(props,"speed"),"invalid endpoint controls");
+        require(controls_off(props) && reconnect_rejected(src,props) && !enabled(props,"speed"),
+                "invalid endpoint controls");
         obs_properties_destroy(props);
         pollfd waiting{srv,POLLIN,0};
         require(poll(&waiting,1,150)==0,"invalid endpoints connected to the loopback peer");
@@ -612,9 +724,10 @@ static void trace_click(obs_source_t *src,bool start) {
             obs_property_text_type(status)==OBS_TEXT_INFO,"trace status property");
     const char *key=start?"rx_start":"rx_stop";
     auto *button=obs_properties_get(props,key);
-    auto *first=obs_properties_first(props);
-    require(first==button && obs_property_next(&first) && first==status,"AC-096 diagnostics first");
-    require(button && obs_property_get_type(button)==OBS_PROPERTY_BUTTON && enabled(props,key) &&
+    require_order(props);
+    auto *next=button;
+    require(button && obs_property_next(&next) && next==status,"AC-096 diagnostics state beside its button");
+    require(obs_property_get_type(button)==OBS_PROPERTY_BUTTON && enabled(props,key) &&
             !enabled(props,start?"rx_stop":"rx_start"),"trace button interlock");
     require(obs_property_button_clicked(button,src),"trace button rejected");
     obs_properties_destroy(props);
@@ -816,6 +929,10 @@ static void verify_trace(const fs::path &dir,bool reconnect) {
 }
 static void report(int fd,fr::Report r) {
     if (v6 && !r.capture) r.capture=2;
+    if (v8) {
+        r.audio_state=input_state;
+        r.audio_epoch=input_epoch;
+    }
     auto header=fr::control_header(wire_version);
     write_all(fd,&header,sizeof header);
     write_all(fd,&r,header.size);
@@ -834,7 +951,7 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
     require(!enabled(props,"remote_apply") && enabled(props,"remote_edit"),"initial editor state");
     require(obs_property_button_clicked(obs_properties_get(props,"remote_edit"),src),"begin edit");
     require(!enabled(props,"speed") && !enabled(props,"remote_refresh"),"protect rate edits");
-    require(switches_off(props),"mode switch enabled during remote edit");
+    require(controls_off(props) && reconnect_rejected(src,props),"receiver controls enabled during remote edit");
     auto *draft=obs_data_create();
     obs_data_set_string(draft,"local","127.0.0.1");
     obs_data_set_string(draft,"sender","127.0.0.1");
@@ -854,7 +971,8 @@ static void apply(obs_source_t *src,unsigned mbps,unsigned fps,const char *previ
         obs_property_button_clicked(obs_properties_get(props,"speed"),src);
         auto *pending=obs_source_properties(src);
         require(!enabled(pending,"speed") && !enabled(pending,"remote_apply"),"pending interlock");
-        require(switches_off(pending),"mode switch enabled during a pending remote write");
+        require(controls_off(pending) && reconnect_rejected(src,pending),
+                "receiver controls enabled during a pending remote write");
         obs_properties_destroy(pending);
     }
     obs_properties_destroy(props);
@@ -912,9 +1030,10 @@ static void exercise_cursors(obs_source_t *src,int fd) {
     obs_data_release(saved);
 }
 
-static void restored_report(int fd) {
-    report(fd,{fr::Snapshot,0,v7?32u:v6?29u:27u,9000,60,width,height,{},{},0,0,v7?2u:0u});
+static fr::Report restored() {
+    return {fr::Snapshot,0,v7?32u:v6?29u:27u,9000,60,width,height,{},{},0,0,v7?2u:0u};
 }
+static void restored_report(int fd) { report(fd,restored()); }
 static int exercise_control(obs_source_t *src,int srv,int fd) {
     fr::Report r{fr::Snapshot,0,23,4000,120,width,height,{},{}};
     report(fd,r);
@@ -1080,6 +1199,393 @@ static int exercise_control(obs_source_t *src,int srv,int fd) {
     require(!poll(&unexpected,1,100),"automatic replay or stale click");
     return fd;
 }
+
+// Short samples of the real OBS mixer and renderer, not just the status text.
+static void clear_peaks() { for(auto &peak:peaks)peak=0; }
+static void expect_sound(const char *what) {
+    for(int i=0;i<100;++i) {
+        if(peaks[0]>0)return;
+        usleep(10000);
+    }
+    require(false,what);
+}
+static void clear_frames() {
+    for(auto &flag:seen)flag=false;
+    good=visible=0;
+}
+static void expect_frames(int wanted,const char *what) {
+    for(int i=0;i<100;++i) {
+        if((mismatch?visible:good).load()>=wanted)return;
+        usleep(10000);
+    }
+    std::fprintf(stderr,"Expected %d frames, got %d\n",wanted,(mismatch?visible:good).load());
+    require(false,what);
+}
+static std::string reconnect_text(obs_source_t *src) {
+    auto *props=obs_source_properties(src);
+    auto text=prop(props,"reconnect_status");
+    obs_properties_destroy(props);
+    return text;
+}
+static std::string next_text(obs_source_t *src,const std::string &before,const char *what) {
+    for(int i=0;i<150;++i) {
+        auto text=reconnect_text(src);
+        if(!text.empty() && text!=before) {
+            std::printf("Reconnect status, %s: %s\n",what,text.c_str());
+            return text;
+        }
+        usleep(10000);
+    }
+    std::fprintf(stderr,"Reconnect status stayed at %s\n",before.c_str());
+    require(false,what);
+    return {};
+}
+// Neither an unsolicited request nor a replacement connection is allowed.
+static void expect_attached(int srv,int fd) {
+    pollfd idle[]={{srv,POLLIN,0},{fd,POLLIN,0}};
+    require(!poll(idle,2,50),"AC-176 connection replaced or unexpected request");
+}
+static void expect_ready(obs_source_t *src) {
+    for(int i=0;i<150;++i) {
+        auto *props=obs_source_properties(src);
+        const bool ready=enabled(props,"reconnect_audio") && enabled(props,"reconnect_video") &&
+                         enabled(props,"speed") && enabled(props,"remote_refresh");
+        obs_properties_destroy(props);
+        if(ready)return;
+        usleep(10000);
+    }
+    require(false,"AC-177 reconnect buttons did not become available");
+}
+static void expect_busy(obs_source_t *src,int fd) {
+    auto *props=obs_source_properties(src);
+    require(controls_off(props) && !enabled(props,"speed") && !enabled(props,"remote_refresh") &&
+            !enabled(props,"remote_apply") && reconnect_rejected(src,props),"AC-177 busy interlock");
+    obs_properties_destroy(props);
+    pollfd pending{fd,POLLIN,0};
+    require(!poll(&pending,1,50),"AC-177 request sent while busy");
+}
+// Returns the status shown before Windows has answered. Every further click
+// in this dialog, or in one that was already open, must be rejected.
+static std::string request_reconnect(obs_source_t *src,int fd,bool audio,uint32_t id) {
+    const char *key=reconnect_keys[audio?0:1];
+    expect_ready(src);
+    auto *dialog=obs_source_properties(src);
+    auto *other=obs_source_properties(src);
+    const auto before=prop(dialog,"reconnect_status");
+    require(pressed(src,dialog,key),key);
+    for(auto *open:{dialog,other})
+        require(reconnect_rejected(src,open) && !pressed(src,open,"remote_refresh") &&
+                !pressed(src,open,"speed"),"AC-177 duplicate or conflicting click");
+    obs_properties_destroy(other);
+    obs_properties_destroy(dialog);
+    expect_request(fd,{audio?uint32_t('U'):uint32_t('V'),id,restored().revision,0,0});
+    expect_busy(src,fd);
+    return next_text(src,before,audio?"audio requested":"video requested");
+}
+
+// AC-174..177. Starts on a fresh protocol 8 connection after the settings
+// checks, so request IDs start at 1. Returns another fresh connection.
+static int exercise_reconnect(obs_source_t *src,int srv,int fd) {
+    Sender tx{fd,8,8}; // Continue after the eight frames already sent.
+    auto live=restored();
+    live.active=fr::DesktopFrames;
+    uint32_t serial=0;
+    auto reply=[&](uint32_t result,uint32_t id) {
+        auto answer=live;
+        answer.result=result;
+        answer.id=id;
+        report(fd,answer);
+    };
+    // A state or epoch change is always announced before its media.
+    auto input=[&](InputState state,bool reopened=false) {
+        input_state=state;
+        if(reopened)++input_epoch;
+        report(fd,live);
+    };
+    auto accepted=[&](uint32_t id,const std::string &requested) {
+        reply(fr::RestartAccepted,id);
+        auto text=next_text(src,requested,"accepted");
+        expect_busy(src,fd);
+        return text;
+    };
+    auto finish=[&](uint32_t result,uint32_t id) {
+        usleep(100000); // Settle earlier snapshots before comparing text.
+        const auto before=reconnect_text(src);
+        PropertyUpdates updates(src);
+        reply(result,id);
+        auto text=next_text(src,before,result==fr::Restarted?"restarted":"failed");
+        expect_ready(src);
+        usleep(100000);
+        require(updates.value()>0,"AC-175 result did not update an open form");
+        expect_attached(srv,fd);
+        return text;
+    };
+    // Receiver deadline 8 s. Media keeps the socket alive throughout.
+    auto expire=[&](uint64_t clicked) {
+        for(;;) {
+            tx.play(1);
+            const auto elapsed=os_gettime_ns()-clicked;
+            auto *props=obs_source_properties(src);
+            const bool off=reconnect_off(props);
+            obs_properties_destroy(props);
+            if(elapsed<7000000000ULL)require(off,"AC-177 request expired early");
+            else if(!off)break;
+            require(elapsed<10500000000ULL,"AC-177 request never expired");
+            usleep(250000);
+        }
+        expect_ready(src);
+        expect_attached(srv,fd); // No disconnect and no automatic retry.
+        auto text=reconnect_text(src);
+        std::printf("Reconnect status, unconfirmed: %s\n",text.c_str());
+        return text;
+    };
+
+    input(Ready,input_state!=Ready); // Also covers a run without base audio.
+    tx.play(12);
+    expect_label(src,"status","7.1");
+    expect_ready(src);
+    {
+        auto *props=obs_source_properties(src);
+        require_order(props);
+        require(prop(props,"reconnect_audio").find("Reconnect audio")!=std::string::npos &&
+                prop(props,"reconnect_video").find("Reconnect video")!=std::string::npos,"reconnect button names");
+        obs_properties_destroy(props);
+    }
+
+    // AC-176. Reopen audio in the same format. Pictures never stop.
+    const auto audio_requested=request_reconnect(src,fd,true,++serial);
+    const auto audio_accepted=accepted(serial,audio_requested);
+    clear_frames();
+    input(Opening);
+    tx.play(30,Pictures);
+    expect_frames(15,"AC-176 video stopped during an audio restart");
+    usleep(150000);
+    clear_peaks();
+    input(Ready,true);
+    tx.play(20,Both,false);
+    expect_sound("AC-176 no audio after its restart");
+    const auto succeeded=finish(fr::Restarted,serial);
+    require(succeeded!=audio_requested && succeeded!=audio_accepted,"AC-177 success looks like a pending request");
+    expect_label(src,"status","7.1");
+
+    // AC-176. Video startup outlasts the 100 ms audio buffer by far.
+    tx.play(12);
+    usleep(250000);
+    const auto video_requested=request_reconnect(src,fd,false,++serial);
+    accepted(serial,video_requested);
+    live.active=fr::Waiting;
+    report(fd,live);
+    clear_peaks();
+    tx.play(30,Sound,false);
+    expect_sound("AC-176 audio stopped during a slow video restart");
+    live.active=fr::DesktopFrames;
+    report(fd,live);
+    clear_frames();
+    tx.play(40);
+    expect_frames(15,"AC-176 no video after its restart");
+    finish(fr::Restarted,serial);
+    expect_label(src,"status","Receiving");
+
+    // Failure after acceptance, then an immediate failure.
+    auto requested=request_reconnect(src,fd,false,++serial);
+    accepted(serial,requested);
+    const auto failed=finish(fr::RestartFailed,serial);
+    require(failed!=succeeded,"AC-177 failure looks like success");
+    requested=request_reconnect(src,fd,true,++serial);
+    require(finish(fr::RestartFailed,serial)!=succeeded,"AC-177 immediate failure looks like success");
+    tx.play(6);
+    expect_label(src,"status","Receiving");
+
+    // AC-174/175. The Windows mix changes first. The received layout only
+    // changes with its media. Nothing here was requested from OBS.
+    std::strcpy(live.playback,"PrivateSpeakers / Stereo mix");
+    input(Opening);
+    expect_label(src,"remote_devices","Stereo mix");
+    expect_label(src,"status","7.1");
+    for(const auto &[mix,label]:{std::pair{2u,"Stereo 2.0"},std::pair{6u,"5.1"},std::pair{8u,"7.1"},
+                                 std::pair{8u,"7.1"}}) { // The last one reopens the same format.
+        usleep(250000);
+        clear_peaks();
+        input(Opening);
+        tx.play(4,Pictures);
+        input(Ready,true);
+        tx.mix=mix;
+        tx.play(20,Both,false);
+        expect_label(src,"status",label);
+        expect_sound("AC-174 no audio after an input change");
+        tx.play(6);
+        expect_attached(srv,fd);
+        expect_ready(src);
+    }
+    // Missing or unsupported audio must leave the picture running.
+    for(auto state:{Unavailable,Unsupported,InputError}) {
+        input(state);
+        tx.mix=0;
+        clear_frames();
+        tx.play(30,Pictures);
+        expect_frames(15,"AC-174 video stopped without audio");
+        expect_label(src,"status","No audio");
+        expect_attached(srv,fd);
+    }
+    input(Ready,true);
+    tx.mix=8;
+    clear_peaks();
+    tx.play(20,Both,false);
+    expect_label(src,"status","7.1");
+    expect_sound("AC-174 audio did not recover");
+
+    // AC-175. An epoch change must not rebuild a form with a draft.
+    expect_ready(src);
+    {
+        auto *editor=obs_source_properties(src);
+        auto *other=obs_source_properties(src);
+        require(pressed(src,editor,"remote_edit"),"begin edit before input change");
+        auto *draft=obs_data_create();
+        obs_data_set_string(draft,"local","127.0.0.1");
+        obs_data_set_string(draft,"sender","127.0.0.1");
+        obs_data_set_int(draft,"remote_mbps",7000);
+        obs_data_set_int(draft,"remote_fps",60);
+        obs_data_set_bool(draft,"remote_capture",true);
+        obs_properties_apply_settings(editor,draft);
+        obs_data_release(draft);
+        require(controls_off(editor) && reconnect_rejected(src,editor) && reconnect_rejected(src,other) &&
+                enabled(editor,"remote_apply"),"AC-175 reconnect during a Windows draft");
+        usleep(100000);
+        PropertyUpdates updates(src);
+        input(Opening);
+        input(Ready,true);
+        tx.play(8);
+        usleep(100000);
+        require(updates.value()==0 && pressed(src,editor,"stats_refresh") && controls_off(editor) &&
+                enabled(editor,"remote_apply") &&
+                prop(editor,"remote_preview").find("4:2:2")!=std::string::npos,
+                "AC-175 input change disturbed a Windows draft");
+        require(pressed(src,editor,"remote_edit"),"discard edit after input change");
+        obs_properties_destroy(other);
+        obs_properties_destroy(editor);
+    }
+    expect_ready(src);
+    for(const char *key:{"local","sender","port"}) {
+        auto *editor=obs_source_properties(src);
+        auto *other=obs_source_properties(src);
+        auto *draft=obs_data_create();
+        obs_data_set_string(draft,"local","127.0.0.1");
+        obs_data_set_string(draft,"sender","127.0.0.1");
+        obs_data_set_string(draft,key,"1");
+        obs_property_modified(obs_properties_get(editor,key),draft);
+        obs_data_release(draft);
+        require(controls_off(editor) && reconnect_rejected(src,editor) && reconnect_rejected(src,other),
+                "AC-177 reconnect during an endpoint draft");
+        obs_properties_destroy(other);
+        obs_properties_destroy(editor);
+    }
+    expect_ready(src);
+    expect_attached(srv,fd);
+
+    // A pending refresh uses the same ID sequence and blocks both buttons.
+    {
+        auto *dialog=obs_source_properties(src);
+        require(pressed(src,dialog,"remote_refresh"),"refresh between reconnects");
+        require(reconnect_rejected(src,dialog),"AC-177 reconnect during refresh");
+        obs_properties_destroy(dialog);
+        expect_request(fd,{'R',++serial,0,0,0});
+        expect_busy(src,fd);
+        reply(fr::Snapshot,serial);
+        expect_ready(src);
+    }
+
+    // No answer at all. Late answers must not complete the next request.
+    auto clicked=os_gettime_ns();
+    requested=request_reconnect(src,fd,true,++serial);
+    const auto expired=serial;
+    auto unconfirmed=expire(clicked);
+    require(unconfirmed!=requested && unconfirmed!=succeeded && unconfirmed!=failed,
+            "AC-177 unconfirmed result is not distinguished");
+    requested=request_reconnect(src,fd,false,++serial);
+    reply(fr::RestartAccepted,expired);
+    reply(fr::Restarted,expired);
+    tx.play(6);
+    expect_busy(src,fd);
+    require(reconnect_text(src)==requested,"AC-177 late answer changed the next request");
+    accepted(serial,requested);
+    finish(fr::Restarted,serial);
+
+    // Accepted, but the final result arrives only after the deadline.
+    clicked=os_gettime_ns();
+    requested=request_reconnect(src,fd,true,++serial);
+    const auto last_accepted=accepted(serial,requested);
+    unconfirmed=expire(clicked);
+    require(unconfirmed!=requested && unconfirmed!=last_accepted && unconfirmed!=succeeded && unconfirmed!=failed,
+            "AC-177 accepted request reported a result without confirmation");
+    reply(fr::RestartFailed,serial);
+    tx.play(6);
+    expect_ready(src);
+    expect_attached(srv,fd);
+    expect_label(src,"status","Receiving");
+
+    // Requests belong to one source. Removing it while busy affects no other.
+    {
+        const auto state=input_state, epoch=input_epoch;
+        auto *settings=obs_data_create();
+        obs_data_set_string(settings,"local","127.0.0.1");
+        obs_data_set_string(settings,"sender","127.0.0.1");
+        auto *other=obs_source_create("framerelay","Second reconnect",settings,nullptr);
+        obs_data_release(settings);
+        require(other,"create second reconnect source");
+        obs_source_inc_showing(other);
+        obs_source_inc_active(other);
+        const int peer=connect_client(srv);
+        require(peer>=0,"connect second reconnect source");
+        report(peer,live);
+        Sender second{peer};
+        second.recorded=false;
+        second.play(3);
+        expect_label(other,"status","Receiving");
+        request_reconnect(other,peer,true,1);
+        expect_ready(src);
+        expect_attached(srv,fd);
+        obs_source_dec_active(other);
+        obs_source_dec_showing(other);
+        obs_source_release(other);
+        expect_disconnect(peer,1500);
+        input_state=state;
+        input_epoch=epoch;
+        tx.play(6);
+        expect_ready(src);
+        expect_attached(srv,fd);
+    }
+
+    // Losing the connection leaves the result unknown and never replays it.
+    auto *old=obs_source_properties(src);
+    requested=request_reconnect(src,fd,false,++serial);
+    const auto lost=accepted(serial,requested);
+    close(fd);
+    const auto interrupted=next_text(src,lost,"connection lost");
+    require(interrupted!=requested && interrupted!=succeeded,"AC-177 lost request reported as pending or complete");
+    fd=connect_client(srv);
+    require(fd>=0,"reconnect after a lost restart");
+    ++reconnects;
+    input_state=Opening;
+    input_epoch=0; // Unknown until the first device opens.
+    restored_report(fd);
+    input_state=Ready;
+    input_epoch=1;
+    restored_report(fd);
+    Sender{fd}.play(12);
+    expect_label(src,"status","Receiving");
+    expect_ready(src);
+    require(reconnect_rejected(src,old),"AC-177 button from an earlier connection");
+    obs_properties_destroy(old);
+    expect_attached(srv,fd);
+    request_reconnect(src,fd,true,1); // IDs start again with the connection.
+    live=restored();
+    reply(fr::RestartAccepted,1);
+    ++input_epoch;
+    report(fd,live);
+    finish(fr::Restarted,1);
+    std::puts("Separate audio and video reconnects, input changes and unconfirmed results passed.");
+    return fd;
+}
 // AC-123/124. A legacy scene lacks a port. Test its new default alongside
 // an independent source with offline edits, reload and live port changes.
 static int loopback_socket(uint16_t port) {
@@ -1093,7 +1599,7 @@ static int loopback_socket(uint16_t port) {
     return fd;
 }
 static void exercise_ports(int standard) {
-    require(v6 && !getenv("FR_LEGACY"),"FR_PORTS needs protocol 6 or 7 (FR_CONTROL=1)");
+    require(v6 && !getenv("FR_LEGACY"),"FR_PORTS needs protocol 6, 7 or 8 (FR_CONTROL=1)");
     const int custom=loopback_socket(42111),legacy=loopback_socket(fr::legacy_port);
     require(!listen(legacy,1),"listen on legacy port");
     auto activate=[](obs_source_t *src) {
@@ -1168,6 +1674,7 @@ static void exercise_ports(int standard) {
         expect_label(src,"remote_rates","4000 Mbps");
     };
     ready();
+    if(v8)expect_ready(src);
     auto *edit=obs_source_properties(src);
     auto *field=obs_properties_get(edit,"port");
     require(field && obs_property_text_type(field)==OBS_TEXT_DEFAULT &&
@@ -1180,7 +1687,8 @@ static void exercise_ports(int standard) {
     obs_property_modified(field,draft);
     require(!enabled(edit,"remote_refresh") && !enabled(edit,"speed_confirm") &&
             !obs_property_button_clicked(obs_properties_get(edit,"speed_confirm"),src) &&
-            !enabled(edit,"rx_start") && switches_off(edit),"draft port interlocks");
+            !enabled(edit,"rx_start") && controls_off(edit) && reconnect_rejected(src,edit),
+            "draft port interlocks");
     expect_label(src,"status","Configured TCP port 42111");
     pollfd pending[]={{legacy,POLLIN,0},{fd,POLLIN,0}};
     require(!poll(pending,2,100),"draft port affected live session");
@@ -1198,8 +1706,8 @@ static void exercise_ports(int standard) {
     obs_properties_destroy(fresh);
     ready(); // Same settings, different session. Old callbacks must still fail.
     require(!obs_property_button_clicked(obs_properties_get(edit,"remote_refresh"),src) &&
-            !obs_property_button_clicked(obs_properties_get(edit,"speed_confirm"),src),
-            "stale control after port change");
+            !obs_property_button_clicked(obs_properties_get(edit,"speed_confirm"),src) &&
+            reconnect_rejected(src,edit),"stale control after port change");
     obs_properties_destroy(edit);
     commit(src,"");
     expect_disconnect(fd,1500);
@@ -1230,7 +1738,10 @@ int main(int argc,char **argv) {
     require(!fallback || (split && !trace),"run split failures with FR_SPLIT=1 and recording disabled");
     require(!(qos_stall || large_stall) || (!trace && !control && !speed && !cancel),
             "run delivery stalls separately");
-    alarm((speed?210:25)+(getenv("FR_ERRORS")?36:0)+15);
+    require(!reconnect_test || (v8 && !getenv("FR_LEGACY")),
+            "FR_RECONNECT=1 needs FR_CONTROL=1 without an older sender build");
+    // Protocol 8 waits out two eight-second receiver deadlines.
+    alarm((speed?210:25)+(getenv("FR_ERRORS")?46:0)+(v8?60:0)+15);
     probe_receive_buffer();
     if(control) {
         base_get_log_handler(&original_log,&log_context);
@@ -1258,6 +1769,9 @@ int main(int argc,char **argv) {
     require(generic && !obs_property_button_clicked(obs_properties_get(generic,"speed"),src) &&
             !obs_property_button_clicked(obs_properties_get(generic,"speed_confirm"),src),
             "AC-097 type-only properties cannot authorize speed tests");
+    require(reconnect_off(generic) && reconnect_rejected(src,generic),
+            "AC-177 type-only properties cannot authorize reconnects");
+    require_order(generic);
     obs_properties_destroy(generic);
     expect_pending_defaults(src); // AC-047. Requested before any connection.
     if(trace) {
@@ -1278,8 +1792,9 @@ int main(int argc,char **argv) {
     obs_set_output_source(0,obs_scene_get_source(scene));
     if(errors) {
         PropertyUpdates failures(src);
-        for (int protocol : {7,6,5,4}) for (int fault=0;fault<3;fault++) {
-            int bad_fd=handshake(srv,fr::hello7);
+        for (int protocol : {8,7,6,5,4}) for (int fault=0;fault<3;fault++) {
+            int bad_fd=handshake(srv,fr::hello8);
+            if(protocol<8)bad_fd=downgrade(srv,bad_fd,fr::hello7);
             if(protocol<7)bad_fd=downgrade(srv,bad_fd,fr::hello6);
             if(protocol<6)bad_fd=downgrade(srv,bad_fd,fr::hello5);
             if(protocol==4)bad_fd=downgrade(srv,bad_fd,fr::hello4);
@@ -1344,6 +1859,7 @@ int main(int argc,char **argv) {
         trace_click(src,true);
     }
     if(control)fd=exercise_control(src,srv,fd);
+    if(v8)fd=exercise_reconnect(src,srv,fd);
     obs_properties_t *prior_session=nullptr;
     if(errors){
         inject(fd,packed,10,true);
@@ -1367,8 +1883,8 @@ int main(int argc,char **argv) {
         if(control)restored_report(fd);
     }
     // Only count frames after the connection has been re-established.
-    for (auto &flag : seen) flag = false;
-    good = visible = 0;
+    clear_frames();
+    clear_peaks();
     {
         PropertyUpdates updates(src);
         inject(fd,packed,count,false,arm_during_stream ? src : nullptr,&updates);
@@ -1404,7 +1920,12 @@ int main(int argc,char **argv) {
     auto diag=prop(props,"diagnostics");
     const auto rx_mode=prop(props,"rx_mode");
     std::printf("Peer: %s\nStats: %s\nDiagnostic: %s\n",sender.c_str(),rates.c_str(),diag.c_str());
-    controls &= sender==(v7 ? "Windows Sender 0.1.31 · Build 37 · Protocol 7" : v6 ? (build17 ? "Windows Sender 0.1.12 · Build 17 · Protocol 6" :
+    require_order(props);
+    // AC-177. An older sender keeps both buttons disabled with a reason. The
+    // final socket check proves that these clicks sent nothing.
+    if(v8)controls &= enabled(props,"reconnect_audio") && enabled(props,"reconnect_video");
+    else require(reconnect_off(props) && reconnect_rejected(src,props),"AC-177 older sender accepts reconnects");
+    controls &= sender==(v8 ? "Windows Sender 0.1.39 · Build 45 · Protocol 8" : v7 ?"Windows Sender 0.1.31 · Build 37 · Protocol 7" : v6 ? (build17 ? "Windows Sender 0.1.12 · Build 17 · Protocol 6" :
                                     "Windows Sender 0.1.13 · Build 18 · Protocol 6") : control ? (build7 ? "Windows Sender 0.1.2 · Build 7 · Protocol 5" :
                                      "Windows Sender 0.1.4 · Build 9 · Protocol 5") :
                           getenv("FR_LEGACY") ? "Windows Sender version unavailable · Protocol 3" :
@@ -1450,13 +1971,13 @@ int main(int argc,char **argv) {
         obs_data_release(draft);
         // Even a stale Start button must not send a test request to the old IP.
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"speed"),src);
-        controls &= switches_off(editing);
+        controls &= controls_off(editing) && reconnect_rejected(src,editing);
         controls &= !obs_property_button_clicked(obs_properties_get(editing,"rx_switch"),src);
         PropertyUpdates updates(src);
         usleep(2100000);
         controls &= updates.value()==0;
         controls &= obs_property_button_clicked(obs_properties_get(editing,"stats_refresh"),src);
-        controls &= switches_off(editing) &&
+        controls &= controls_off(editing) &&
             prop(editing,"media_stats").find("Received 0.0 fps · Media 0.00 Mbps")!=std::string::npos;
         obs_properties_destroy(editing);
         usleep(1150000);
@@ -1495,11 +2016,12 @@ int main(int argc,char **argv) {
                 mismatch?"visible":"unique",mismatch?visible.load():good.load(),count,bad.load(),closed);
     bool ok=closed && controls && !bad && (mismatch?visible>0:good>=int(count)*95/100);
     for(unsigned i=0;i<outputs;i++){
-        std::printf(" %d",peaks[i]);
+        const int peak=peaks[i];
+        std::printf(" %d",peak);
         if (wider && channels==2) {
-            if(i<2) ok &= peaks[i]>0;
-        } else if (mismatch) ok &= channels?peaks[i]>0:peaks[i]==0;
-        else ok &= std::abs(peaks[i]-(channels?200*int(i+1):0))<5;
+            if(i<2) ok &= peak>0;
+        } else if (mismatch) ok &= channels?peak>0:peak==0;
+        else ok &= std::abs(peak-(channels?200*int(i+1):0))<5;
     }
     std::puts("");
     return ok?0:11;

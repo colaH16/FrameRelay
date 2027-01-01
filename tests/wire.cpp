@@ -61,7 +61,7 @@ int main() {
     report.id=1;
     report.display[511]='x';
     CHECK(!fr::valid_report(report));
-    CHECK(!fr::protocol("FrameRelay/8\n") && !fr::protocol("FrameRelay/4\r\n"));
+    CHECK(!fr::protocol("FrameRelay/9\n") && !fr::protocol("FrameRelay/4\r\n"));
     // AC-024–026. Version 5 does not carry or overwrite capture preferences.
     CHECK(fr::protocol(fr::hello6)==6);
     CHECK(!fr::valid_control(fr::control_header(6),5));
@@ -91,10 +91,36 @@ int main() {
     CHECK(!fr::valid_report(report,6));
     // AC-130. The greeting is the only way to opt into the wider records.
     CHECK(fr::protocol(fr::hello7)==7);
-    for (int sender : {5,6,7})
-        for (int receiver : {5,6,7})
+    for (int sender : {5,6,7,8})
+        for (int receiver : {5,6,7,8})
             CHECK(fr::valid_control(fr::control_header(sender),receiver)==(sender==receiver));
-    CHECK(fr::request_size(8)==0 && fr::report_size(8)==0);
+    CHECK(fr::request_size(9)==0 && fr::report_size(9)==0);
+    CHECK(fr::protocol(fr::hello8)==8);
+    for (char op : {'U','V'}) {
+        fr::Request req{uint32_t(op),1,1,0,0};
+        CHECK(fr::valid_request(req,8));
+        for (int old : {3,4,5,6,7,9}) CHECK(!fr::valid_request(req,old));
+        for (auto member : {&fr::Request::mbps,&fr::Request::fps,&fr::Request::capture,
+                            &fr::Request::cursors,&fr::Request::id,&fr::Request::revision}) {
+            auto invalid=req;
+            invalid.*member ^= 1u;
+            CHECK(!fr::valid_request(invalid,8));
+        }
+    }
+    for (uint32_t code : {3u,4u,5u,6u,7u}) {
+        fr::Report state{code,1,1,8000,60,3440,1440,{},{},2,fr::DesktopFrames};
+        CHECK(!fr::valid_report(state,7));
+        state.audio_epoch=2;
+        for (uint32_t i=0; i<=5; ++i) {
+            state.audio_state=i;
+            CHECK(fr::valid_report(state,8)==(code<=6 && i<=4));
+        }
+        state.audio_state=1;
+        state.id=0;
+        CHECK(!fr::valid_report(state,8));
+        state.result=fr::Snapshot;
+        CHECK(fr::valid_report(state,8) && !fr::valid_report(state,7));
+    }
     CHECK(fr::valid_request({'R',1,0,0,0},7));
     CHECK(!fr::valid_request({'R',1,0,0,0,0,1},7));
     change.capture=2;

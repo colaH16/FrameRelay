@@ -9,12 +9,14 @@ inline constexpr char hello4[] = "FrameRelay/4\n";
 inline constexpr char hello5[] = "FrameRelay/5\n";
 inline constexpr char hello6[] = "FrameRelay/6\n";
 inline constexpr char hello7[] = "FrameRelay/7\n";
+inline constexpr char hello8[] = "FrameRelay/8\n";
+static_assert(sizeof(hello8) == sizeof(hello));
 static_assert(sizeof(hello7) == sizeof(hello));
 static_assert(sizeof(hello6) == sizeof(hello));
 static_assert(sizeof(hello5) == sizeof(hello));
 static_assert(sizeof(hello4) == sizeof(hello));
 constexpr int protocol(std::string_view request) {
-    return request == hello7 ? 7 : request == hello6 ? 6 : request == hello5 ? 5 : request == hello4 ? 4 : request == hello ? 3 : 0;
+    return request == hello8 ? 8 : request == hello7 ? 7 : request == hello6 ? 6 : request == hello5 ? 5 : request == hello4 ? 4 : request == hello ? 3 : 0;
 }
 
 // The fields are NUL-padded ASCII. No untrusted text reaches the OBS UI.

@@ -1,6 +1,9 @@
 #include "../windows/automatic.hpp"
 #include "../windows/client_box.hpp"
 #include "../windows/rates.hpp"
+#include "../windows/restart.hpp"
+#include <algorithm>
+#include <future>
 #include <iostream>
 #define CHECK(x) do { if (!(x)) { std::cerr << "Failed at line " << __LINE__ << ": " #x "\n"; return 1; } } while(false)
 
@@ -13,11 +16,17 @@ struct Fake {
     bool app=false, packed=false;
     int cursor=-1, first_cursor=-1;
     bool have_frame=false;
-    Fake() { ++desktops; }
+    static inline int alive=0, peak=0;
+    static void born() { peak=(std::max)(peak,++alive); }
+    Fake() { ++desktops; born(); }
     explicit Fake(void*) : app(true) {
         ++windows;
         if (fail) throw std::runtime_error("Private Title C:/secret/app.exe");
+        born();
     }
+    ~Fake() { --alive; }
+    Fake(const Fake&)=delete;
+    Fake& operator=(const Fake&)=delete;
     uint32_t width() const { return app && wrong_size ? 320 : 3440; }
     uint32_t height() const { return 1440; }
     bool hdr() const { return true; }
@@ -220,5 +229,130 @@ int main() {
     CHECK(!video.discard_cursor_change(false,true));
     automatic_capture=true;
     CHECK(poll(10260)==Result::Picture && video.opened==a && video.driver->first_cursor==1);
+
+    // AC-176. Manual reconnect. The worker is finished by hand, so every poll
+    // before that proves that the serving thread does not wait for the open.
+    CHECK(!video.can_restart()); // Without a worker there is no reconnect.
+    std::promise<Opening<Fake>> job;
+    std::unique_ptr<Fake> handed;
+    Target asked{};
+    int launches=0;
+    bool same_color=true;
+    video.launch=[&](std::unique_ptr<Fake> old,Target target) {
+        ++launches;
+        job=std::promise<Opening<Fake>>();
+        handed=std::move(old);
+        asked=target;
+        return job.get_future();
+    };
+    auto work=[&] {
+        job.set_value(open_driver<Fake>(std::move(handed),asked,3440,1440,same_color,true,
+            [&](Fake& driver) { driver.cursor=SenderRates::cursor_enabled(flags,bool(asked)) ? 1 : 0; }));
+    };
+    CHECK(video.can_restart());
+    const int desktops=Fake::desktops, windows=Fake::windows;
+    video.restart();
+    CHECK(video.image.empty() && !video.driver); // No old picture from here on.
+    CHECK(poll(10270)==Result::Pending && launches==1 && asked==a && handed);
+    CHECK(!video.can_restart() && Fake::windows==windows);
+    // Much longer than the 100 ms audio buffer.
+    for (uint64_t t=10280;t<11280;t+=100) CHECK(poll(t)==Result::Pending && launches==1);
+    Fake::peak=0;
+    work();
+    CHECK(Fake::alive==1 && Fake::peak==1); // The old driver was closed first.
+    CHECK(poll(11290)==Result::Picture && video.image[0]==2 && video.opened==a);
+    CHECK(video.driver->first_cursor==1 && video.driver->packed && !video.take_reopen_failure());
+    CHECK(Fake::windows==windows+1 && Fake::desktops==desktops);
+    video.recovered();
+
+    // A failed app open is reported once, never shows the desktop and is retried
+    // on the worker.
+    video.restart();
+    CHECK(poll(11300)==Result::Pending && launches==2);
+    Fake::fail=true;
+    work();
+    CHECK(poll(11310)==Result::Blocked && video.reason=="open" && video.image.empty());
+    CHECK(video.take_reopen_failure() && !video.take_reopen_failure());
+    CHECK(poll(12309)==Result::Blocked && launches==2 && Fake::alive==0);
+    Fake::fail=false;
+    CHECK(poll(12310)==Result::Pending && launches==3 && asked==a);
+
+    // Another target during the open. The late result is never used.
+    focus=b;
+    CHECK(poll(12320)==Result::Pending && video.opened==b && launches==3);
+    work();
+    CHECK(poll(12330)==Result::Pending && launches==4 && asked==b && handed && !video.driver);
+    work();
+    CHECK(poll(12340)==Result::Picture && video.opened==b && video.image[0]==2);
+    CHECK(Fake::desktops==desktops && Fake::alive==1);
+    video.recovered();
+
+    // The desktop must not end the connection while a reconnect is unfinished.
+    automatic_capture=false;
+    CHECK(poll(12400)==Result::Picture && video.image[0]==1 && launches==4);
+    video.restart();
+    CHECK(poll(12410)==Result::Pending && launches==5 && !asked);
+    Fake::frame_error=true;
+    work();
+    CHECK(poll(12420)==Result::Pending && video.reason.empty() && video.take_reopen_failure());
+    CHECK(poll(13419)==Result::Pending && launches==5);
+    Fake::frame_error=false;
+    CHECK(poll(13420)==Result::Pending && launches==6);
+    // A cursor setting changed during the open. Open again with the new one.
+    flags=2;
+    CHECK(!video.discard_cursor_change(false,true) && video.discard_cursor_change(true,false));
+    work();
+    CHECK(poll(13430)==Result::Pending && launches==7 && !video.driver);
+    work();
+    CHECK(poll(13440)==Result::Picture && video.image[0]==1 && video.driver->first_cursor==0);
+    Fake::frame_error=true; // Before the first picture was sent.
+    CHECK(poll(13450)==Result::Pending && video.take_reopen_failure() && video.image.empty());
+    Fake::frame_error=false;
+    CHECK(poll(14450)==Result::Pending && launches==8);
+    work();
+    CHECK(poll(14460)==Result::Picture);
+    video.recovered();
+    // Afterwards the ordinary desktop rule applies again.
+    Fake::frame_error=true;
+    bool thrown=false;
+    try { poll(14470); } catch (const CaptureError&) { thrown=true; }
+    CHECK(thrown && !video.driver && !video.take_reopen_failure());
+    Fake::frame_error=false;
+    CHECK(poll(14480)==Result::Picture && launches==8);
+
+    // The worker itself failed, for example before it could open anything.
+    video.restart();
+    CHECK(poll(14490)==Result::Pending && launches==9);
+    handed.reset();
+    job.set_exception(std::make_exception_ptr(std::runtime_error("worker")));
+    CHECK(poll(14500)==Result::Pending && video.take_reopen_failure());
+    // A new request does not wait for the retry pause.
+    CHECK(video.can_restart());
+    video.restart();
+    CHECK(poll(14510)==Result::Pending && launches==10);
+    // HDR changed on its own. The existing reconfiguration takes over.
+    same_color=false;
+    work();
+    CHECK(poll(14520)==Result::Reconfigure && !video.driver && video.image.empty());
+    auto nothing=[](Fake&) {};
+    CHECK(open_driver<Fake>(nullptr,{},1920,1080,true,false,nothing).reconfigure);
+    Fake::wrong_size=true;
+    const auto wrong=open_driver<Fake>(nullptr,a,3440,1440,true,false,nothing);
+    CHECK(!wrong.driver && !wrong.reconfigure && wrong.target==a &&
+          wrong.failure=="setup - Item size 320x1440, expected 3440x1440");
+    Fake::wrong_size=false;
+
+    // AC-177. One final answer per accepted request, within the sender's limit.
+    fr::Restart request;
+    CHECK(!request && !request.expired(UINT64_MAX));
+    request.begin(7,ms);
+    CHECK(request && !request.expired(ms+fr::restart_limit_ns-1) && request.expired(ms+fr::restart_limit_ns));
+    CHECK(request.finish()==7 && !request && !request.finish());
+    // Equal local numbers of two pumps are different generations to the peer.
+    fr::AudioEpoch epoch;
+    CHECK(epoch.update(0)==0 && epoch.update(1)==1 && epoch.update(1)==1);
+    CHECK(epoch.update(0)==1 && epoch.update(3)==2);
+    epoch.replaced();
+    CHECK(epoch.update(0)==2 && epoch.update(3)==3);
     std::cout<<"Auto capture checks passed\n";
 }

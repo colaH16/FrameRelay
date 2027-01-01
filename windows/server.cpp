@@ -30,6 +30,7 @@
 #include "control.hpp"
 #include "devices.hpp"
 #include "rates.hpp"
+#include "restart.hpp"
 #include "profile.hpp"
 #include "profile_writer.hpp"
 #include "qpc.hpp"
@@ -207,11 +208,18 @@ struct Session {
     uint32_t width=0,height=0;
     Lookup display{},playback{};
     uint64_t query_deadline=0;
+    bool query_display=false; // Otherwise only the playback device is queried.
     automatic::Selector selector{};
     bool app_capture=true;
     fr::CaptureState source=fr::Waiting;
     uint32_t cursors=SenderRates::default_cursors;
     uint32_t cursor_status=fr::CursorUnknown;
+    // AC-176/177. Protocol 8 only. Values of the last audio report.
+    uint32_t audio_state=0,audio_epoch=0;
+    fr::AudioEpoch epochs{};
+    fr::Request command{}; // One reconnect request, taken right after poll().
+    fr::Restart audio_restart{},video_restart{};
+    automatic::Target restart_target{}; // Of video_restart.
 
     void report(fr::Result result,uint32_t id,fr::Report data={}) {
         check_route(local,peer);
@@ -224,9 +232,13 @@ struct Session {
             data.capture=rates.app_capture ? 2 : 1;
             data.active=source;
         }
-        if (protocol==7) {
+        if (protocol>=7) {
             data.cursors=rates.cursors;
             data.cursor_status=cursor_status;
+        }
+        if (protocol>=8) {
+            data.audio_state=audio_state;
+            data.audio_epoch=audio_epoch;
         }
         const auto header=fr::control_header(protocol);
         send_all(fd,&header,sizeof(header));
@@ -240,26 +252,58 @@ struct Session {
         if (!changed && cursor_status==applied) return;
         source=next;
         cursor_status=applied;
-        if (protocol==7 || (protocol==6 && changed)) report(fr::Snapshot,0);
+        if (protocol>=7 || (protocol==6 && changed)) report(fr::Snapshot,0);
+    }
+
+    // AC-176. Call before the first media that depends on it. The peer plays
+    // sound only while the last report says ready, in the reported generation.
+    void audio_report(uint32_t state,uint32_t epoch) {
+        if (audio_state==state && audio_epoch==epoch) return;
+        audio_state=state;
+        audio_epoch=epoch;
+        if (protocol>=8) report(fr::Snapshot,0);
+    }
+
+    // AC-177. The single final answer of an accepted request, if one is open.
+    void finish(fr::Restart& restart,fr::Result result) {
+        if (restart) report(result,restart.finish());
+    }
+    void fail_restarts() {
+        finish(audio_restart,fr::RestartFailed);
+        finish(video_restart,fr::RestartFailed);
+    }
+    void expire_restarts() {
+        const auto t=now();
+        for (auto* restart : {&audio_restart,&video_restart})
+            if (restart->expired(t)) finish(*restart,fr::RestartUnconfirmed);
     }
 
     void refresh(uint32_t id) {
         report(fr::Snapshot,id);
+        query_display=true;
         if (!query_deadline) query_deadline=now()+5'000'000'000ULL;
+    }
+    // AC-175. The mix label follows a reopened device. An answer from before
+    // the change is discarded.
+    void refresh_playback() {
+        if (protocol<8) return;
+        playback={};
+        query_deadline=now()+5'000'000'000ULL;
     }
 
     void poll_devices() {
         if (!query_deadline) return;
         if (stop.stop_requested()) throw Disconnect{};
         const bool expired=now()>=query_deadline;
-        display.poll(display_job,display_info,expired);
+        if (query_display) display.poll(display_job,display_info,expired);
         playback.poll(playback_job,audio_info,expired);
-        if (display.result.empty() || playback.result.empty()) return;
+        if ((query_display && display.result.empty()) || playback.result.empty()) return;
         fr::Report info{};
-        fr::device_text(info.display,std::move(display.result));
+        if (query_display) fr::device_text(info.display,std::move(display.result));
         fr::device_text(info.playback,std::move(playback.result));
         display={}; playback={};
         query_deadline=0;
+        query_display=false;
         report(fr::Snapshot,0,info);
     }
 
@@ -268,16 +312,25 @@ struct Session {
         poll_devices();
         const auto q=reader.read(fd,protocol,timeout);
         if (!q.op) return false;
-        if (q.op=='B') throw SpeedRequested{};
+        if (q.op=='B') {
+            // The raw test stream leaves no room for a later answer.
+            fail_restarts();
+            throw SpeedRequested{};
+        }
         if (q.op=='R') {
             refresh(q.id);
             return false;
         }
         const auto expected=current_rates();
+        if (q.op=='U' || q.op=='V') {
+            if (q.revision==expected.revision) command=q;
+            else report(fr::RestartFailed,q.id);
+            return false;
+        }
         check_route(local,peer);
         const bool restart=fr::restart_capture(width,height,expected.fps,expected.mbps,q.fps,q.mbps);
         const bool requested=fr::requested_capture(q,expected.app_capture);
-        const auto flags=protocol==7 ? q.cursors : expected.cursors;
+        const auto flags=protocol>=7 ? q.cursors : expected.cursors;
         const bool saved=q.revision==expected.revision &&
             fr::choose(width,height,q.fps,q.mbps)!=fr::None &&
             same_display(width,height) && !stop.stop_requested() &&
@@ -332,6 +385,9 @@ bool capture_loop(Session& session) {
     const uint32_t mbps=rates.mbps, fps=rates.fps;
     session.app_capture=rates.app_capture;
     session.cursors=rates.cursors;
+    // The audio of an earlier pass has ended. Its generation is not reused.
+    session.audio_state=static_cast<uint32_t>(audio_recovery::State::Opening);
+    session.epochs.replaced();
     session.capture_state(fr::Waiting);
     if (session.protocol>=5 && (session.width!=w || session.height!=h)) {
         session.width=w; session.height=h;
@@ -350,13 +406,28 @@ bool capture_loop(Session& session) {
             send_all(s,&msg,sizeof(msg));
             send_all(s,reason.data(),int(reason.size()));
             const auto repeat=now()+2'000'000'000;
-            while (!stop.stop_requested() && now()<repeat)
+            while (!stop.stop_requested() && now()<repeat) {
                 if (session.poll(200)) return true;
+                // AC-177. Nothing is captured here, so there is nothing to reopen.
+                if (const auto q=std::exchange(session.command,{}); q.op)
+                    session.report(fr::RestartFailed,q.id);
+            }
             if (!same_display(w,h)) throw Disconnect{};
         }
         return false;
     }
     automatic::Video<Capture> video(std::move(display),kind==fr::Packed);
+    // AC-176. The worker gets values only, with the settings of this moment. The
+    // future inside video joins it on every way out, before COM is released.
+    video.launch=[&](std::unique_ptr<Capture> old,automatic::Target target) {
+        const bool cursor=SenderRates::cursor_enabled(session.cursors,bool(target));
+        return std::async(std::launch::async,
+            [old=std::move(old),target,cursor,w,h,hdr=video.hdr,packed=video.packed]() mutable {
+                const Com com;
+                return automatic::open_driver<Capture>(std::move(old),target,w,h,hdr,packed,
+                    [cursor](Capture& capture) { capture.set_cursor(cursor); });
+            });
+    };
     const auto probe=fr::trial::probe;
     const bool synthetic=probe!=fr::trial::Probe::off;
     TcpSampler sampler;
@@ -364,21 +435,41 @@ bool capture_loop(Session& session) {
     mode+=video.hdr?" HDR PQ":" SDR Rec.709";
     // AC-009. Audio failure is local to the endpoint. Network and packet
     // errors must still interrupt the entire stream.
-    std::unique_ptr<Audio> audio;
-    auto channels=[&]() -> uint32_t { return audio ? audio->channels() : 0; };
-    auto media_profile=[&]{ return fr::profile(video.hdr,channels()); };
-    std::string sound, last_status;
+    // AC-174/176. The pump opens, reads and reopens the endpoint on its own
+    // worker. Only this thread sends, so the sequence and the clock continue.
+    using Sound=audio_recovery::State;
+    AudioPump pump;
+    uint32_t audio_channels=0;
+    auto media_profile=[&]{ return fr::profile(video.hdr,audio_channels); };
+    std::string sound="Audio opening", last_status;
     auto announce=[&](std::string message) {
         if (last_status!=message) status(last_status=std::move(message));
     };
-    auto mute=[&](const std::exception& error) {
-        audio.reset();
-        sound=std::string("No audio: ")+error.what();
+    // Report a new state or generation before any media that belongs to it.
+    auto note_audio=[&](audio_recovery::Status snapshot) {
+        auto [local_epoch,state,count]=snapshot;
+        const auto before=session.audio_state;
+        const auto known=session.audio_epoch;
+        const auto epoch=session.epochs.update(local_epoch);
+        const auto ready=static_cast<uint32_t>(Sound::Ready);
+        if (state!=ready) count=0;
+        if (state!=before || count!=audio_channels) {
+            audio_channels=count;
+            switch (static_cast<Sound>(state)) {
+            case Sound::Ready:
+                sound=std::string(count==8 ? "7.1" : count==6 ? "5.1" : "Stereo")+" 48 kHz";
+                break;
+            case Sound::Opening: sound="Audio opening"; break;
+            case Sound::Unavailable: sound="No audio: no default playback device"; break;
+            case Sound::Unsupported:
+                sound="No audio: a 48 kHz float mix in stereo, 5.1 or 7.1 surround is required";
+                break;
+            default: sound="No audio: playback capture failed. Retrying"; break;
+            }
+        }
+        session.audio_report(state,epoch);
+        if (audio_recovery::refresh_mix(known,epoch,before,state)) session.refresh_playback();
     };
-    try {
-        audio=std::make_unique<Audio>();
-        sound=std::string(channels()==8?"7.1":channels()==6?"5.1":"Stereo")+" 48 kHz";
-    } catch (const std::runtime_error& e) { mute(e); }
     Timer timer;
     std::vector<float> pcm;
     auto& selector=session.selector;
@@ -464,21 +555,64 @@ bool capture_loop(Session& session) {
     };
     auto drain_audio=[&]{
         const auto begin=recorder ? now() : 0;
-        uint64_t stamp;
-        for (int i=0;i<16 && audio;++i) {
+        uint64_t stamp=0;
+        uint32_t count=0;
+        for (int i=0;i<16;++i) {
             const auto read=recorder ? now() : 0;
-            bool available=false;
-            try { available=audio->next(pcm,stamp); }
-            catch (const std::runtime_error& e) { mute(e); }
+            uint32_t local_epoch=0;
+            const bool available=pump.next(pcm,stamp,count,&local_epoch);
             finish(Phase::audio_read,read,sample.audio_read);
-            if (!available) break;
+            if (!available) {
+                note_audio(pump.status());
+                // AC-177. The state is that of the reopened stream or newer. The
+                // pump goes on retrying after this answer.
+                if (session.audio_state>static_cast<uint32_t>(Sound::Ready))
+                    session.finish(session.audio_restart,fr::RestartFailed);
+                break;
+            }
+            // The stream may have ended since. This packet was still captured
+            // from a ready one, so describe that and not the present.
+            note_audio({local_epoch,static_cast<uint32_t>(Sound::Ready),count});
             const auto write=recorder ? now() : 0;
             send_packet(s,{fr::signature,fr::Audio,uint32_t(pcm.size()*sizeof(float)),0,0,
-                        uint32_t(pcm.size()/channels()),stamp,audio_seq++,0,media_profile()},pcm.data(),
+                        uint32_t(pcm.size()/count),stamp,audio_seq++,0,media_profile()},pcm.data(),
                         sampler,recorder ? &sample.audio_tcp : nullptr);
             finish(Phase::audio_send,write,sample.audio_send);
+            // AC-177. AudioPump::restart() dropped everything older.
+            session.finish(session.audio_restart,fr::Restarted);
         }
         if (recorder) sample.audio.add(now()-begin);
+    };
+    // AC-176/177. Accept before the work starts, or refuse without touching it.
+    auto restart_audio=[&](uint32_t id) {
+        if (session.audio_restart) {
+            session.report(fr::RestartFailed,id);
+            return;
+        }
+        session.report(fr::RestartAccepted,id);
+        session.audio_restart.begin(id,now());
+        pump.restart();
+        note_audio(pump.status());
+    };
+    // Only for the target that is being captured. A pending change of target
+    // must not be confirmed by the capture of another one.
+    auto restart_video=[&](uint32_t id) {
+        // The worker cannot inherit a live frame trace's thread-local tick.
+        // Reject before touching the current capture or its diagnostics.
+        if (synthetic || fr::perf::tracing_ticks() || session.video_restart ||
+            !video.can_restart() || !select_source() ||
+            selector.leave_at || selector.target!=video.opened || !same_display(w,h)) {
+            session.report(fr::RestartFailed,id);
+            return false;
+        }
+        session.report(fr::RestartAccepted,id);
+        session.video_restart.begin(id,now());
+        session.restart_target=video.opened;
+        // The window refers to the capture, which another thread will close.
+        if (early_window) early_window->close(perf::EarlyWindowEnd::capture_closed);
+        video.restart();
+        session.capture_state(fr::Waiting);
+        return true;
     };
     uint64_t sentId=0;
     // AC-076. Completes a trace row on every exit from a tick.
@@ -500,14 +634,24 @@ bool capture_loop(Session& session) {
         if (recorder && perf::tracing_ticks()) timesBefore=perf::FrameTimes::of(sample);
         const auto controlStart=recorder ? now() : 0;
         const auto old_cursors=session.cursors;
-        if (session.poll()) return true;
+        const bool old_capture=session.app_capture;
+        if (session.poll()) {
+            session.fail_restarts(); // Everything below is rebuilt.
+            return true;
+        }
         // Do not repeat an image or reuse a pending GPU copy carrying the old
         // cursor setting. Only the affected driver is rebuilt. The selector,
         // socket, audio, video clock and sequence numbers remain live.
         const auto changed_cursors=old_cursors ^ session.cursors;
         if (changed_cursors && video.discard_cursor_change((changed_cursors & 1u)!=0,
-                                                            (changed_cursors & 2u)!=0))
+                                                            (changed_cursors & 2u)!=0)) {
             chance={};
+            session.finish(session.video_restart,fr::RestartFailed);
+        }
+        if (old_capture!=session.app_capture) session.finish(session.video_restart,fr::RestartFailed);
+        if (const auto q=std::exchange(session.command,{}); q.op=='U') restart_audio(q.id);
+        else if (q.op=='V' && restart_video(q.id)) chance={};
+        session.expire_restarts();
         if (recorder && !perf::enabled() && !perf::tracing_packets() && !perf::tracing_ticks())
             recorder.reset();
         finish(Phase::control,controlStart,sample.control);
@@ -558,6 +702,7 @@ bool capture_loop(Session& session) {
             check_route(local,peer);
             last_check=t;
             if (!same_display(w,h)) {
+                session.fail_restarts();
                 conclude(FrameOutcome::reset);
                 return true;
             }
@@ -574,6 +719,7 @@ bool capture_loop(Session& session) {
         auto source_mode=perf::Mode::Waiting;
         uint64_t sent_bytes=0;
         if (result==automatic::Result::Reconfigure) {
+            session.fail_restarts();
             conclude(FrameOutcome::reconfigure);
             return true;
         }
@@ -646,6 +792,11 @@ bool capture_loop(Session& session) {
                 }
             }
         }
+        // AC-177. A failed attempt or another target ends the request. The
+        // capture itself keeps following the normal rules without it.
+        if (video.take_reopen_failure() ||
+            (session.video_restart && video.opened!=session.restart_target))
+            session.finish(session.video_restart,fr::RestartFailed);
         enter(result==automatic::Result::Picture ? FrameStage::source_check : FrameStage::report);
         if (result==automatic::Result::Blocked) {
             source_mode=perf::Mode::Blocked;
@@ -696,6 +847,10 @@ bool capture_loop(Session& session) {
             session.capture_state(synthetic ? fr::Waiting :
                 (video.opened ? fr::AppFrames : fr::DesktopFrames),
                 synthetic ? fr::CursorUnknown : video.driver->cursor_status());
+            // AC-177. video.restart() dropped every older picture, so the one
+            // just sent comes from the new capture.
+            video.recovered();
+            session.finish(session.video_restart,fr::Restarted);
             notice_at=0;
             const char* label=synthetic ? (probe==fr::trial::Probe::wgc ?
                 "Synthetic WGC drain " : "Synthetic no capture ") :

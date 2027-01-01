@@ -29,7 +29,9 @@ public:
         if (n<=0) throw Disconnect{};
         if (!used) {
             if (bytes[0]=='B' && n==1) return {'B',0,0,0,0};
-            if (protocol<5 || (bytes[0]!='A' && bytes[0]!='R')) throw Disconnect{};
+            // AC-177. 'U' and 'V' reconnect one medium, from protocol 8 only.
+            const bool restart=protocol==8 && (bytes[0]=='U' || bytes[0]=='V');
+            if (protocol<5 || (bytes[0]!='A' && bytes[0]!='R' && !restart)) throw Disconnect{};
             deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
         }
         used+=n;

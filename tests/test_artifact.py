@@ -23,9 +23,10 @@ class TestReceipt(unittest.TestCase):
                          head_branch="main", head_sha=commit, id=5))
         self.pack()
 
-    def pack(self, name="FrameRelay.exe", extra=False):
+    def pack(self, name="FrameRelay.exe", extra=False, protocols="7/6/5/4/3"):
+        version, build = self.opts["version"], self.opts["build"]
         data = b"MZ".ljust(60, b"\0") + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
-        data += "FrameRelay  0.1.38  ·  Build 44  ·  Protocol 7/6/5/4/3".encode("utf-16le")
+        data += f"FrameRelay  {version}  ·  Build {build}  ·  Protocol {protocols}".encode("utf-16le")
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as archive:
             archive.writestr(name, data)
@@ -36,7 +37,17 @@ class TestReceipt(unittest.TestCase):
         self.item.update(digest="sha256:" + digest, size_in_bytes=len(self.raw))
         self.exe = hashlib.sha256(data).hexdigest()
         self.log = (f"sender\tRecord artifact identity\t2026-12-31Z FR-ARTIFACT {REPO} "
-                    f"{'a'*40} 5 2 6 0.1.38 44 {len(data)} {self.exe} {digest} symbols=unretained\n")
+                    f"{'a'*40} 5 2 6 {version} {build} {len(data)} {self.exe} {digest} symbols=unretained\n")
+
+    def test_protocol8(self):
+        self.opts.update(version="0.1.39", build=45)
+        self.item["name"] = "FrameRelay-Windows-x64-v0.1.39-build45-run9-attempt2"
+        self.pack()
+        with self.assertRaises(ValueError):
+            verify(self.raw, self.run, self.item, self.log, **self.opts)
+        self.pack(protocols="8/7/6/5/4/3")
+        receipt = verify(self.raw, self.run, self.item, self.log, **self.opts)
+        self.assertEqual(receipt["exe_sha256"], self.exe)
 
     def test_identity(self):
         args = [self.raw, self.run, self.item, self.log]

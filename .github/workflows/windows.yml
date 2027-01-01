@@ -44,7 +44,7 @@ jobs:
           # AC-010. Check the label compiled into the shipped binary.
           $binary = [System.IO.File]::ReadAllBytes((Resolve-Path 'build\Release\FrameRelay.exe').Path)
           $label = [Text.Encoding]::Unicode.GetString($binary)
-          if (!$label.Contains("FrameRelay  $env:APP_VERSION  ·  Build $env:APP_BUILD  ·  Protocol 7/6/5/4/3")) { throw 'Sender build label mismatch' }
+          if (!$label.Contains("FrameRelay  $env:APP_VERSION  ·  Build $env:APP_BUILD  ·  Protocol 8/7/6/5/4/3")) { throw 'Sender build label mismatch' }
           "sha=$((Get-FileHash build/Release/FrameRelay.exe -Algorithm SHA256).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "size=$($binary.Length)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

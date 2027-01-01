@@ -12,6 +12,10 @@ src="$(cd "$(dirname "$0")" && pwd)"
 # FR_CONTROL=1 uses protocol 7 and tests both cursor switches. With it,
 # FR_BUILD18=1 or FR_BUILD17=1 selects protocol 6, FR_BUILD9=1 or FR_BUILD7=1
 # selects protocol 5. Without FR_CONTROL, FR_LEGACY=1 selects 3 instead of 4.
+# FR_RECONNECT=1 FR_CONTROL=1 uses protocol 8 instead (AC-174..177). It repeats
+# the control checks, then tests both reconnect buttons, input audio changes,
+# failures, late answers, drafts and a second source. It waits out two
+# eight-second deadlines. Every other run expects both buttons to be disabled.
 # FR_PORTS=1 FR_CONTROL=1 also tests offline storage, concurrent sources and
 # live changes on loopback TCP ports 42110, 42111 and 52110 before media.
 # FR_TEST_FALLBACK=1 builds the plugin with the simulated faults and

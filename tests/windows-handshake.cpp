@@ -177,7 +177,19 @@ void expect_invalid(fr::RequestReader& reader, SOCKET server, int protocol)
 void commands()
 {
     const fr::Request refresh{'R',1,0,0,0}, apply{'A',2,1,8000,60};
-    for (int protocol : {3,4,5,6,7}) {
+    for (int protocol : {7,8}) {
+        loopback([&](SOCKET client, SOCKET server) {
+            fr::RequestReader reader;
+            for (fr::Request q : {fr::Request{'U',1,1,0,0}, fr::Request{'V',2,1,0,0}}) {
+                write_all(client,reinterpret_cast<const char*>(&q),sizeof(q));
+                if (protocol==7) { expect_invalid(reader,server,protocol); return; }
+                require(read_command(reader,server,protocol).op==q.op,"wrong reconnect action");
+            }
+            write_all(client,reinterpret_cast<const char*>(&refresh),sizeof(refresh));
+            expect_invalid(reader,server,protocol);
+        });
+    }
+    for (int protocol : {3,4,5,6,7,8}) {
         loopback([&](SOCKET client, SOCKET server) {
             fr::RequestReader reader;
             write_all(client,"B",1);
@@ -332,7 +344,9 @@ int main()
         verify("FrameRelay/6\n", 0, false);
         verify(fr::hello7, 7);
         verify(fr::hello7, 0, false);
-        verify("FrameRelay/8\n", 0);
+        verify(fr::hello8, 8);
+        verify(fr::hello8, 0, false);
+        verify("FrameRelay/9\n", 0);
         verify("FrameRelay/4", 0);
         verify("FrameRelay/3\n", 0, false);
         verify("FrameRelay/4\n", 0, false);

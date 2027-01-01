@@ -28,7 +28,7 @@ if ($Pixels -and (!$fixed -or $Seconds -ne 10 -or $GoodputMbps -or $ReserveMbps 
 # Never pass a disabled request to an older sender placed beside this script.
 if ($query) { throw 'query_disabled. oneVPL support is unconfirmed. No process was started.' }
 $exe = Join-Path $PSScriptRoot 'FrameRelay.exe'
-if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Place this script beside the build 44 sender.' }
+if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Place this script beside the matching Windows sender.' }
 $arguments = @('--compression-test', $Mode.ToLowerInvariant(), $Color.ToLowerInvariant(), $Seconds, $Adapter)
 if ($fixed) { $arguments += @('--mft',$Candidate) }
 if ($Pixels) { $arguments += '--pixels' }

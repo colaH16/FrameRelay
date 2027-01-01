@@ -46,7 +46,8 @@ def verify(raw, run, artifact, log, *, commit, run_id, attempt, artifact_id, ver
         data = archive.read(entry)
     require(data.startswith(b"MZ") and len(data) >= 64, "No DOS header")
     pe = struct.unpack_from("<I", data, 60)[0]
-    label = f"FrameRelay  {version}  ·  Build {build}  ·  Protocol 7/6/5/4/3"
+    protocols = "8/7/6/5/4/3" if build >= 45 else "7/6/5/4/3"
+    label = f"FrameRelay  {version}  ·  Build {build}  ·  Protocol {protocols}"
     require(data[pe:pe + 6] == b"PE\0\0\x64\x86" and label.encode("utf-16le") in data,
             "Wrong architecture or sender label")
     exe = hashlib.sha256(data).hexdigest()

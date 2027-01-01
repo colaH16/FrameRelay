@@ -100,6 +100,16 @@ int receive_buffer(int fd)
     return !getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &value, &len) && len == sizeof value ? value : -1;
 }
 
+// AC-176. A video restart on a silent PC leaves no media at all for up to the
+// sender's limit. Allow for it only while a request is pending. Best effort:
+// on failure the normal five-second protection simply stays in place.
+constexpr int read_timeout = 5, restart_read_timeout = 10;
+void set_read_timeout(int fd, int seconds)
+{
+    timeval timeout{seconds, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+}
+
 constexpr int large_receive_buffer = 8 * 1024 * 1024;
 
 // Must run before connect, which negotiates the TCP window scale. Returns an
@@ -127,7 +137,7 @@ std::string enlarge_receive_buffer(int fd)
 const char *dial(int fd, Endpoint ep, unsigned index)
 {
     int one = 1;
-    timeval timeout{5, 0};
+    timeval timeout{read_timeout, 0};
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) ||
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) ||
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ||
@@ -185,7 +195,7 @@ Reply identify(int fd, int protocol, std::string &label, bool &selection_only)
     std::string_view version, build;
     if (!fr::parse_identity(msg, version, build)) return Reply::Invalid;
     // Protocol 5 is unchanged. Build 7 still enforces a rolling limit.
-    // Protocol 6 and 7 senders follow the same format-selection rule.
+    // Protocol 6 and later senders follow the same format-selection rule.
     selection_only = protocol >= 5 && (build == "local" ? version != "0.1.2" :
                                         build.size() > 1 || build[0] >= '8');
     label = "Windows Sender " + std::string(version) + " · Build " + std::string(build) + " · Protocol " + std::to_string(protocol);
@@ -209,6 +219,18 @@ const char *audio_description(uint32_t channels)
     case 6: return "5.1, 48 kHz";
     case 8: return "7.1, 48 kHz";
     default: return "No audio (unavailable or unsupported)";
+    }
+}
+
+// AC-174. Why a protocol 8 sender currently has no audio to send.
+const char *audio_reason(uint32_t state)
+{
+    switch (state) {
+    case fr::Remote::Opening: return "Windows is opening its default playback device.";
+    case fr::Remote::Unavailable: return "Windows has no default playback device. Retrying automatically.";
+    case fr::Remote::Unsupported: return "Windows mix not supported. Use 48 kHz stereo, 5.1 or 7.1. Retrying automatically.";
+    case fr::Remote::CaptureError: return "Windows audio capture failed. Retrying automatically.";
+    default: return "";
     }
 }
 
@@ -288,6 +310,8 @@ struct EditGuard {
     bool capture = false; // Draft only. Committed with the explicit save button.
     uint32_t cursors = 0;
     bool editing = false, initialized = false, enabled = false, endpoint_edit = false;
+    bool reconnect_available = false;
+    std::string reconnect_text{};
 
     void hold(bool pending)
     {
@@ -311,6 +335,13 @@ struct EditGuard {
             obs_property_set_enabled(obs_properties_get(props, "speed"), enabled && !dirty);
             if (dirty) obs_property_set_enabled(confirm, false);
         }
+        // AC-175/177. A result would rebuild this form, so finish edits first.
+        for (auto key : {"reconnect_audio", "reconnect_video"})
+            if (auto *p = obs_properties_get(props, key))
+                obs_property_set_enabled(p, reconnect_available && !dirty);
+        if (auto *p = obs_properties_get(props, "reconnect_status"))
+            obs_property_set_description(p, reconnect_available && dirty ?
+                "Save or discard your edits before reconnecting audio or video." : reconnect_text.c_str());
         if (auto *p = obs_properties_get(props, "rx_start"))
             obs_property_set_enabled(p, !dirty && trace_available);
         if (auto *p = obs_properties_get(props, "rx_switch"))
@@ -449,6 +480,29 @@ class Receiver {
     bool testing_locked() const
     {
         return phase == Phase::Requested || phase == Phase::Running;
+    }
+
+    // Media must be flowing, so the sender has a capture loop to act on.
+    bool reconnect_available_locked() const
+    {
+        return remote.protocol >= 8 && remote.current.revision && !remote.pending.id &&
+               phase == Phase::Receiving && shown && active && socket_fd >= 0 &&
+               !edits->pending.load() && !delivery.failed;
+    }
+
+    std::string reconnect_text_locked() const
+    {
+        if (remote.restarting()) return remote.restart_result;
+        std::string hint;
+        if (sender_label.empty()) hint = "Reconnect is available after Windows connects.";
+        else if (remote.protocol < 8)
+            hint = "Separate audio and video reconnect needs Windows Sender build 45 or later.";
+        else if (testing_locked()) hint = "Reconnect is unavailable during the speed test.";
+        else if (remote.pending.id) hint = "Waiting for the Windows settings request to finish.";
+        else if (edits->pending.load()) hint = "Save or discard your edits before reconnecting audio or video.";
+        else if (!reconnect_available_locked()) hint = "Reconnect is available while media is being received.";
+        else hint = "Each button restarts only that capture on Windows. It can leave a short gap, including in recordings.";
+        return remote.restart_result.empty() ? hint : remote.restart_result + "\n" + hint;
     }
 
     bool speed_available_locked() const
@@ -600,12 +654,21 @@ class Receiver {
         fr::rx::MediaBuffer<uint16_t> p010;
         uint32_t fps = 0;
         uint32_t last_profile = UINT32_MAX;
+        // AC-176. The reader changes these only after draining the delivery
+        // worker, so both sides see one audio generation at a time.
+        bool audio_open = true;
+        uint32_t audio_epoch = 0;
+        uint64_t last_audio = 0, audio_floor = 0;
         bool first = true;
         // Only one execution context owns OBS delivery and conversion at a time.
         // In B, every control/format boundary waits for prior deliveries.
         auto deliver = [&](const fr::Header &header, fr::rx::MediaBuffer<uint8_t> &data,
                            fr::rx::Row *row) -> const char * {
             if (delivery.cancel) return "Inactive";
+            // AC-176. Drop sound that belongs to a closed device or overlaps
+            // the previous one. The packet stays in the trace, without OBS times.
+            if (header.type == fr::Audio && (!audio_open || header.timestamp < audio_floor))
+                return nullptr;
             const bool hdr = fr::is_hdr(header.profile);
             const auto channels = fr::channel_count(header.profile);
             const bool picture = header.type == fr::Video || header.type == fr::Packed;
@@ -678,6 +741,8 @@ class Receiver {
                 if (row) row->obs_begin = fr::rx::now();
                 obs_source_output_audio(source, &audio);
                 if (row) row->obs_end = fr::rx::now();
+                last_audio = fr::next_audio_floor(header.timestamp, header.frames);
+                audio_floor = 0;
             }
             return nullptr;
         };
@@ -754,7 +819,7 @@ class Receiver {
                 fr::Report report{};
                 if (!read_all(fd, &report, fr::report_size(protocol))) return "Incomplete Windows report.";
                 if (pipe && !pipe->drain(row ? cursor.token() : 0)) return {};
-                bool restart = false;
+                bool restart = false, clear_picture = false;
                 {
                     std::lock_guard guard(lock);
                     if (generation != session) return {};
@@ -764,7 +829,13 @@ class Receiver {
                     const bool dimensions_changed = remote.current.width != report.width ||
                                                     remote.current.height != report.height;
                     const auto previous_devices = remote.devices;
+                    const auto previous_sound = remote.sound;
+                    const bool was_restarting = remote.restarting();
+                    clear_picture = remote.pending.op == 'V' && report.id == remote.pending.id &&
+                                    report.result == fr::RestartAccepted;
                     if (!remote.accept(report, restart)) return "Invalid Windows report.";
+                    if (was_restarting && !remote.restarting()) set_read_timeout(fd, read_timeout);
+                    if (previous_sound != remote.sound) refresh = true;
                     if (restart || previous_revision != report.revision || previous_mode != report.active)
                         cursor.boundary();
                     if (report.id || previous_revision != report.revision || previous_mode != report.active ||
@@ -776,6 +847,17 @@ class Receiver {
                         report_locked("Waiting for media with the new settings.");
                     }
                 }
+                if (protocol >= 8) {
+                    // Epoch 0 means that the sender has not reported a device yet.
+                    audio_open = !report.audio_epoch || report.audio_state == fr::Remote::Ready;
+                    if (audio_epoch != report.audio_epoch) {
+                        audio_epoch = report.audio_epoch;
+                        audio_floor = last_audio;
+                    }
+                }
+                // Empty the OBS picture cache on acceptance, after draining the
+                // previous driver. Keep the sender clock and audio stream live.
+                if (clear_picture) obs_source_output_video(source, nullptr);
                 if (restart) {
                     fps = 0;
                     last_profile = UINT32_MAX;
@@ -902,7 +984,8 @@ class Receiver {
         }
 
         constexpr size_t length = sizeof(fr::hello)-1;
-        const char *greeting = protocol == 7 ? fr::hello7 : protocol == 6 ? fr::hello6 :
+        const char *greeting = protocol == 8 ? fr::hello8 :
+                               protocol == 7 ? fr::hello7 : protocol == 6 ? fr::hello6 :
                                protocol == 5 ? fr::hello5 :
                                protocol == 4 ? fr::hello4 : fr::hello;
         if (send(fd, greeting, length, 0) != length)
@@ -985,7 +1068,7 @@ class Receiver {
             const auto session = generation;
             const auto target = ep;
             std::string result;
-            int protocol = 7; // Try 6, 5, 4 and 3 only on a legacy close.
+            int protocol = 8; // Try 7, 6, 5, 4 and 3 only on a legacy close.
             for (;;) {
                 const int fd = socket_fd = socket(AF_INET, SOCK_STREAM, 0);
                 guard.unlock();
@@ -1065,7 +1148,7 @@ public:
             reconnects = 0;
             last_error.clear();
             reset_locked();
-            remote.result.clear();
+            remote.forget_results();
             speed_result = "No speed test yet.";
         }
     }
@@ -1087,8 +1170,9 @@ public:
         reset_locked();
     }
 
-    void watch_edits(obs_properties_t *props, obs_property_t *local, obs_property_t *sender,
-                     obs_property_t *port)
+    // Before any other property. The Windows section now precedes the
+    // addresses, and both share this guard.
+    void guard_edits(obs_properties_t *props)
     {
         EditGuard *edit;
         {
@@ -1096,9 +1180,6 @@ public:
             edit = new EditGuard{edits, applied_local, applied_sender, applied_port};
         }
         obs_properties_set_param(props, edit, [](void *ptr) { delete static_cast<EditGuard *>(ptr); });
-        obs_property_set_modified_callback2(local, EditGuard::changed, edit);
-        obs_property_set_modified_callback2(sender, EditGuard::changed, edit);
-        obs_property_set_modified_callback2(port, EditGuard::changed, edit);
     }
 
     void tick()
@@ -1126,7 +1207,12 @@ public:
                 if (socket_fd >= 0) shutdown(socket_fd, SHUT_RDWR);
                 refresh = true;
             }
-            if (remote.pending.id && Clock::now() - remote.sent > 5s) {
+            // AC-177. An unanswered restart never costs the connection.
+            if (remote.expire_restart(Clock::now())) {
+                if (socket_fd >= 0) set_read_timeout(socket_fd, read_timeout);
+                refresh = true;
+            }
+            if (remote.pending.id && !remote.restarting() && Clock::now() - remote.sent > 5s) {
                 reset_locked();
                 last_error = "Windows settings reply timed out.";
             }
@@ -1305,6 +1391,44 @@ public:
         return true;
     }
 
+    // AC-175–177. One explicit, unsaved request on the existing connection.
+    bool reconnect_clicked(obs_properties_t *props, bool audio)
+    {
+        auto *state = static_cast<EditGuard *>(obs_properties_get_param(props));
+        if (!state || state->edits != edits) return false;
+        auto &edit = *state;
+        std::lock_guard guard(lock);
+        if (!edit.reconnect_available || edit.dirty || edit.session != remote.session ||
+            edit.protocol != remote.protocol || edit.saved.revision != remote.current.revision ||
+            edit.saved.width != remote.current.width || edit.saved.height != remote.current.height ||
+            !reconnect_available_locked()) return false;
+        // One request at a time. The next click needs a result or the time limit.
+        const auto now = Clock::now();
+        const auto q = remote.restart_request(audio);
+        if (!q.op) return false;
+        const auto bytes = fr::request_size(remote.protocol);
+        const auto sent = send(socket_fd, &q, bytes, MSG_DONTWAIT);
+        if (sent <= 0) {
+            // Nothing left this Mac. The reader handles a real disconnect.
+            remote.restart_result = std::string(audio ? "Audio" : "Video") +
+                                    " reconnect could not be sent. You can try again.";
+        } else if (sent != static_cast<ssize_t>(bytes)) {
+            // A partial record cannot be completed without blocking OBS.
+            remote.restart_sent(q, now);
+            reset_locked();
+            last_error = "Could not send the complete reconnect request.";
+        } else {
+            remote.restart_sent(q, now);
+            set_read_timeout(socket_fd, restart_read_timeout);
+        }
+        // Lock this dialog until tick rebuilds it from the new state.
+        edit.reconnect_available = edit.enabled = edit.trace_available = edit.switch_available = false;
+        edit.reconnect_text = remote.restart_result;
+        edit.protect_controls(props);
+        refresh = true;
+        return true;
+    }
+
     struct Display {
         std::string message = "Configure endpoints";
         std::string speed;
@@ -1331,6 +1455,9 @@ public:
         std::string buffers = "Large buffers · Requested";
         std::string priority = "Receiver priority · Raise requested";
         std::string mode = "Receiver · Requested Split · Active —";
+        bool can_reconnect = false;
+        std::string reconnect = "Reconnect is available after Windows connects.";
+        std::string audio_input = "Received audio · Unavailable";
     };
 
     uint64_t monitor_id() const { return instance; }
@@ -1466,8 +1593,11 @@ private:
                 out.cursor_status += (r.cursors & (desktop ? 1u : 2u)) ? "On (applied)" : "Off (applied)";
             else out.cursor_status += "Waiting for confirmation";
         }
+        out.can_reconnect = reconnect_available_locked();
+        out.reconnect = reconnect_text_locked();
         if (!remote.devices.empty()) out.devices = remote.devices;
         out.result = remote.pending.op == 'A' ? "Waiting for Windows to confirm the save…" :
+                     // A restart reports in its own label, never as a settings result.
                      remote.pending.op == 'R' ? "Refreshing Windows settings…" : remote.result;
         out.diagnostics = "Reconnects " + std::to_string(reconnects) +
             " · Last error: " + (last_error.empty() ? "none" : last_error);
@@ -1490,6 +1620,12 @@ private:
         else if (status.empty()) out.message = "Connecting";
         else if (out.receiving) {
             const auto channels = fr::channel_count(input_profile);
+            // AC-175. The media header, never the Windows mix or OBS output.
+            out.audio_input = std::string("Received audio · ") + audio_description(channels);
+            std::string reason;
+            if (!channels && remote.protocol >= 8 && remote.current.revision)
+                reason = audio_reason(remote.sound);
+            if (!reason.empty()) out.audio_input += ". " + reason;
             auto color = fr::is_hdr(input_profile) ? VIDEO_CS_2100_PQ : VIDEO_CS_709;
             std::string differences;
             if (output.color != color) differences += " color space,";
@@ -1500,6 +1636,7 @@ private:
                 differences.back() = '.';
                 out.message += ". OBS output differs in" + differences;
             }
+            if (!reason.empty()) out.message += (differences.empty() ? ". " : " ") + reason;
             out.warning = !channels || !differences.empty();
         }
         if (fr::valid_port(ep.port)) out.message += " · Configured TCP port " + std::to_string(ep.port);
@@ -1513,107 +1650,31 @@ obs_properties_t *properties(void *context)
     // Avoid connecting to a partially typed IPv4 address or port.
     obs_properties_set_flags(props, OBS_PROPERTIES_DEFER_UPDATE);
     auto state = context ? static_cast<Receiver *>(context)->display() : Receiver::Display{};
-    auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
-        return data && static_cast<Receiver *>(data)->trace_clicked(
-            std::string_view(obs_property_name(button)) == "rx_start");
+    auto wrapped = [props](const char *key, const std::string &text) {
+        auto *label = obs_properties_add_text(props, key, text.c_str(), OBS_TEXT_INFO);
+        obs_property_text_set_info_word_wrap(label, true);
+        return label;
     };
-    auto *trace = obs_properties_add_button2(props, state.recording ? "rx_stop" : "rx_start",
-        state.recording ? "Stop receiver diagnostics" : "Start receiver diagnostics (5 min)",
-        trace_button, context);
-    obs_property_set_enabled(trace, state.recording || state.can_trace);
-    auto trace_text = state.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay";
-    auto *trace_info = obs_properties_add_text(props, "rx_status", trace_text.c_str(), OBS_TEXT_INFO);
-    obs_property_text_set_info_word_wrap(trace_info, true);
-    auto *local = obs_properties_add_text(props, "local", "Local IPv4 (Mac)", OBS_TEXT_DEFAULT);
-    auto *sender = obs_properties_add_text(props, "sender", "Sender IPv4 (Windows)", OBS_TEXT_DEFAULT);
-    // AC-124. Keep the exact text until commit. A spin box would silently
-    // clamp invalid input and allow values between 49151 and the legacy port.
-    auto *port = obs_properties_add_text(props, "port", "Sender TCP port", OBS_TEXT_DEFAULT);
-    auto *notice = obs_properties_add_text(props, "port_notice",
-        "Enter 1024–49151 (default 42110). Use 52110 only for older builds. Windows may reserve it. "
-        "Set the same port on Windows separately. OK saves this source even offline. "
-        "Changing ports interrupts video and audio until reconnection. Invalid input stops the connection.",
-        OBS_TEXT_INFO);
-    obs_property_text_set_info_word_wrap(notice, true);
-    obs_property_text_set_info_type(notice, OBS_TEXT_INFO_WARNING);
-    if (context) static_cast<Receiver *>(context)->watch_edits(props, local, sender, port);
-    // Only refresh labels. Do not recreate EditGuard, reapply settings or
-    // issue a Windows request, even while the user is editing a draft.
-    auto *stats = obs_properties_add_button2(props, "stats_refresh", "Refresh statistics",
-        [](obs_properties_t *p, obs_property_t *, void *data) {
-            if (!data) return false;
-            auto latest = static_cast<Receiver *>(data)->display();
-            auto update = [p](const char *key, const std::string &text) {
-                if (auto *label = obs_properties_get(p, key))
-                    obs_property_set_description(label, text.c_str());
-            };
-            update("media_stats", latest.rates);
-            update("capture_mode", latest.capture_mode);
-            update("cursor_status", latest.cursor_status);
-            update("diagnostics", latest.diagnostics);
-            update("rx_mode", latest.mode);
-            update("speed_result", latest.speed);
-            update("rx_status", latest.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay");
-            return true;
-        }, context);
-    obs_property_set_enabled(stats, context != nullptr);
-    auto *info = obs_properties_add_text(props, "status", state.message.c_str(), OBS_TEXT_INFO);
-    obs_property_text_set_info_word_wrap(info, true);
+    // AC-175. Reception, reconnect, Windows settings, addresses and receiver
+    // options, then statistics, diagnostics and the speed test.
+    auto *info = wrapped("status", state.message);
     if (state.warning || (!state.receiving && !state.testing))
         obs_property_text_set_info_type(info, OBS_TEXT_INFO_WARNING);
-    for (const auto &[key, text] : {std::pair{"sender_version", state.sender.c_str()},
-                                    std::pair{"capture_mode", state.capture_mode.c_str()},
-                                    std::pair{"cursor_status", state.cursor_status.c_str()},
-                                    std::pair{"media_stats", state.rates.c_str()},
-                                    std::pair{"diagnostics", state.diagnostics.c_str()}}) {
-        auto *label = obs_properties_add_text(props, key, text, OBS_TEXT_INFO);
-        obs_property_text_set_info_word_wrap(label, true);
-    }
-    auto *mode = obs_properties_add_text(props, "rx_mode", state.mode.c_str(), OBS_TEXT_INFO);
-    obs_property_text_set_info_word_wrap(mode, true);
-    auto *mode_warning = obs_properties_add_text(props, "rx_warning",
-        "Changing receiver mode, priority or buffers reconnects immediately and leaves a gap in "
-        "video and audio, including in recordings. Sources start with Split, raised priority and "
-        "large buffers requested each time they are created or OBS starts. Your changes are not "
-        "saved. An option that fails is not retried until you change it. Large buffers can add "
-        "delay and memory use. Split is experimental.", OBS_TEXT_INFO);
-    obs_property_text_set_info_word_wrap(mode_warning, true);
-    obs_property_text_set_info_type(mode_warning, OBS_TEXT_INFO_WARNING);
-    auto *change = obs_properties_add_button2(props, "rx_switch",
-        state.split ? "Switch to Inline and reconnect" :
-                      "Switch to Split with raised priority and large buffers, and reconnect",
-        [](obs_properties_t *p, obs_property_t *, void *data) {
-            auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
-            return data && edit && edit->switch_available &&
-                static_cast<Receiver *>(data)->switch_mode(edit->requested_split);
-        }, context);
-    obs_property_set_enabled(change, state.can_switch);
-    if (state.split) {
-        auto *label = obs_properties_add_text(props, "rx_qos", state.priority.c_str(), OBS_TEXT_INFO);
-        obs_property_text_set_info_word_wrap(label, true);
-        auto *button = obs_properties_add_button2(props, "rx_qos_switch",
-            state.raise ? "Restore normal receiver priority and reconnect" :
-                          "Raise receiver priority and reconnect",
-            [](obs_properties_t *p, obs_property_t *, void *data) {
-                auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
-                return data && edit && edit->switch_available && edit->requested_split &&
-                       static_cast<Receiver *>(data)->switch_qos(edit->requested_qos);
-            }, context);
-        obs_property_set_enabled(button, state.can_switch);
-        label = obs_properties_add_text(props, "rx_large", state.buffers.c_str(), OBS_TEXT_INFO);
-        obs_property_text_set_info_word_wrap(label, true);
-        button = obs_properties_add_button2(props, "rx_large_switch",
-            state.large ? "Restore normal buffers and reconnect" :
-                          "Use large buffers and reconnect",
-            [](obs_properties_t *p, obs_property_t *, void *data) {
-                auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
-                return data && edit && edit->switch_available && edit->requested_split &&
-                       static_cast<Receiver *>(data)->switch_large(edit->requested_large);
-            }, context);
-        obs_property_set_enabled(button, state.can_switch);
-    }
+    auto reconnect = [](obs_properties_t *p, obs_property_t *button, void *data) {
+        return data && static_cast<Receiver *>(data)->reconnect_clicked(
+            p, std::string_view(obs_property_name(button)) == "reconnect_audio");
+    };
+    for (auto [key, text] : {std::pair{"reconnect_audio", "Reconnect audio"},
+                             std::pair{"reconnect_video", "Reconnect video"}})
+        obs_property_set_enabled(obs_properties_add_button2(props, key, text, reconnect, context),
+                                 state.can_reconnect);
+    wrapped("reconnect_status", state.reconnect);
     if (context) {
+        static_cast<Receiver *>(context)->guard_edits(props);
         auto &edit = *static_cast<EditGuard *>(obs_properties_get_param(props));
+        edit.reconnect_available = state.can_reconnect;
+        edit.reconnect_text = state.reconnect;
+        edit.protocol = state.protocol;
         edit.enabled = state.can_start;
         edit.trace_available = state.can_trace;
         edit.session = state.session;
@@ -1630,23 +1691,12 @@ obs_properties_t *properties(void *context)
                      " Mbps · " + std::to_string(edit.saved.fps) + " fps";
         if (state.protocol >= 6)
             rates += edit.saved.capture == 2 ? " · App capture for fullscreen On" : " · App capture for fullscreen Off";
-        auto *devices = obs_properties_add_text(props, "remote_devices", state.devices.c_str(), OBS_TEXT_INFO);
-        obs_property_text_set_info_word_wrap(devices, true);
-        obs_properties_add_text(props, "remote_rates", rates.c_str(), OBS_TEXT_INFO);
-        if (state.protocol >= 7) {
-            std::string saved = "System cursor saved on Windows · DXGI ";
-            saved += (edit.saved.cursors & 1u) ? "On" : "Off";
-            saved += (edit.saved.cursors & 2u) ? " · WGC On" : " · WGC Off";
-            auto *label = obs_properties_add_text(props, "cursor_saved", saved.c_str(), OBS_TEXT_INFO);
-            obs_property_text_set_info_word_wrap(label, true);
-        }
         auto read = [](obs_properties_t *p, obs_property_t *, void *data) {
             return static_cast<Receiver *>(data)->remote_clicked(p, false);
         };
         auto apply = [](obs_properties_t *p, obs_property_t *, void *data) {
             return static_cast<Receiver *>(data)->remote_clicked(p, true);
         };
-        obs_properties_add_button2(props, "remote_refresh", "Refresh Windows devices and settings", read, context);
         auto toggle = [](obs_properties_t *p, obs_property_t *, void *data) {
             return static_cast<Receiver *>(data)->toggle_editor(p);
         };
@@ -1694,9 +1744,112 @@ obs_properties_t *properties(void *context)
         obs_property_text_set_info_word_wrap(gap, true);
         obs_property_text_set_info_type(gap, OBS_TEXT_INFO_WARNING);
         obs_properties_add_button2(props, "remote_apply", "Save and apply to Windows", apply, context);
-    }
-    if (!state.result.empty())
+        if (!state.result.empty())
+            obs_properties_add_text(props, "remote_result", state.result.c_str(), OBS_TEXT_INFO);
+        obs_properties_add_button2(props, "remote_refresh", "Refresh Windows devices and settings", read, context);
+        // The received layout and the current Windows mix can differ.
+        wrapped("audio_input", state.audio_input);
+        wrapped("remote_devices", state.devices);
+        obs_properties_add_text(props, "remote_rates", rates.c_str(), OBS_TEXT_INFO);
+        if (state.protocol >= 7) {
+            std::string saved = "System cursor saved on Windows · DXGI ";
+            saved += (edit.saved.cursors & 1u) ? "On" : "Off";
+            saved += (edit.saved.cursors & 2u) ? " · WGC On" : " · WGC Off";
+            wrapped("cursor_saved", saved);
+        }
+    } else if (!state.result.empty()) {
         obs_properties_add_text(props, "remote_result", state.result.c_str(), OBS_TEXT_INFO);
+    }
+    wrapped("sender_version", state.sender);
+    wrapped("capture_mode", state.capture_mode);
+    wrapped("cursor_status", state.cursor_status);
+
+    auto *local = obs_properties_add_text(props, "local", "Local IPv4 (Mac)", OBS_TEXT_DEFAULT);
+    auto *sender = obs_properties_add_text(props, "sender", "Sender IPv4 (Windows)", OBS_TEXT_DEFAULT);
+    // AC-124. Keep the exact text until commit. A spin box would silently
+    // clamp invalid input and allow values between 49151 and the legacy port.
+    auto *port = obs_properties_add_text(props, "port", "Sender TCP port", OBS_TEXT_DEFAULT);
+    if (context)
+        for (auto *field : {local, sender, port})
+            obs_property_set_modified_callback2(field, EditGuard::changed, obs_properties_get_param(props));
+    auto *notice = wrapped("port_notice",
+        "Enter 1024–49151 (default 42110). Use 52110 only for older builds. Windows may reserve it. "
+        "Set the same port on Windows separately. OK saves this source even offline. "
+        "Changing ports interrupts video and audio until reconnection. Invalid input stops the connection.");
+    obs_property_text_set_info_type(notice, OBS_TEXT_INFO_WARNING);
+
+    wrapped("rx_mode", state.mode);
+    auto *mode_warning = wrapped("rx_warning",
+        "Changing receiver mode, priority or buffers reconnects immediately and leaves a gap in "
+        "video and audio, including in recordings. Sources start with Split, raised priority and "
+        "large buffers requested each time they are created or OBS starts. Your changes are not "
+        "saved. An option that fails is not retried until you change it. Large buffers can add "
+        "delay and memory use. Split is experimental.");
+    obs_property_text_set_info_type(mode_warning, OBS_TEXT_INFO_WARNING);
+    auto *change = obs_properties_add_button2(props, "rx_switch",
+        state.split ? "Switch to Inline and reconnect" :
+                      "Switch to Split with raised priority and large buffers, and reconnect",
+        [](obs_properties_t *p, obs_property_t *, void *data) {
+            auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
+            return data && edit && edit->switch_available &&
+                static_cast<Receiver *>(data)->switch_mode(edit->requested_split);
+        }, context);
+    obs_property_set_enabled(change, state.can_switch);
+    if (state.split) {
+        wrapped("rx_qos", state.priority);
+        auto *option = obs_properties_add_button2(props, "rx_qos_switch",
+            state.raise ? "Restore normal receiver priority and reconnect" :
+                          "Raise receiver priority and reconnect",
+            [](obs_properties_t *p, obs_property_t *, void *data) {
+                auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
+                return data && edit && edit->switch_available && edit->requested_split &&
+                       static_cast<Receiver *>(data)->switch_qos(edit->requested_qos);
+            }, context);
+        obs_property_set_enabled(option, state.can_switch);
+        wrapped("rx_large", state.buffers);
+        option = obs_properties_add_button2(props, "rx_large_switch",
+            state.large ? "Restore normal buffers and reconnect" :
+                          "Use large buffers and reconnect",
+            [](obs_properties_t *p, obs_property_t *, void *data) {
+                auto *edit = static_cast<EditGuard *>(obs_properties_get_param(p));
+                return data && edit && edit->switch_available && edit->requested_split &&
+                       static_cast<Receiver *>(data)->switch_large(edit->requested_large);
+            }, context);
+        obs_property_set_enabled(option, state.can_switch);
+    }
+
+    // Only refresh labels. Do not recreate EditGuard, reapply settings or
+    // issue a Windows request, even while the user is editing a draft.
+    auto *stats = obs_properties_add_button2(props, "stats_refresh", "Refresh statistics",
+        [](obs_properties_t *p, obs_property_t *, void *data) {
+            if (!data) return false;
+            auto latest = static_cast<Receiver *>(data)->display();
+            auto update = [p](const char *key, const std::string &text) {
+                if (auto *label = obs_properties_get(p, key))
+                    obs_property_set_description(label, text.c_str());
+            };
+            update("media_stats", latest.rates);
+            update("audio_input", latest.audio_input);
+            update("capture_mode", latest.capture_mode);
+            update("cursor_status", latest.cursor_status);
+            update("diagnostics", latest.diagnostics);
+            update("rx_mode", latest.mode);
+            update("speed_result", latest.speed);
+            update("rx_status", latest.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay");
+            return true;
+        }, context);
+    obs_property_set_enabled(stats, context != nullptr);
+    wrapped("media_stats", state.rates);
+    wrapped("diagnostics", state.diagnostics);
+    auto trace_button = [](obs_properties_t *, obs_property_t *button, void *data) {
+        return data && static_cast<Receiver *>(data)->trace_clicked(
+            std::string_view(obs_property_name(button)) == "rx_start");
+    };
+    auto *trace = obs_properties_add_button2(props, state.recording ? "rx_stop" : "rx_start",
+        state.recording ? "Stop receiver diagnostics" : "Start receiver diagnostics (5 min)",
+        trace_button, context);
+    obs_property_set_enabled(trace, state.recording || state.can_trace);
+    wrapped("rx_status", state.trace_status + " · Local TSV in ~/Library/Logs/FrameRelay");
     auto *warning = obs_properties_add_text(props, "speed_warning",
         "The 180-second speed test interrupts video and audio, including in recordings. "
         "The test uses all available bandwidth.", OBS_TEXT_INFO);

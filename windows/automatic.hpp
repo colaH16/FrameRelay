@@ -3,14 +3,76 @@
 #include "capture_error.hpp"
 #include "geometry.hpp"
 #include "readback_retry.hpp"
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace automatic {
 enum class Result { Pending, Picture, Blocked, Reconfigure };
+
+// AC-028. Only fixed stage names and CaptureError::diagnostic().
+inline std::string describe(const char* stage,const std::exception& error) {
+    std::string text=stage;
+    if (const auto* capture=dynamic_cast<const CaptureError*>(&error))
+        text+=" - "+capture->diagnostic();
+    return text;
+}
+
+// AC-176. Outcome of one open on a worker. Without a driver, either the format
+// differs (reconfigure) or failure names the stage.
+template<class Driver>
+struct Opening {
+    std::unique_ptr<Driver> driver;
+    std::vector<uint8_t> image;
+    Target target{};
+    bool reconfigure=false;
+    std::string failure;
+};
+
+// AC-176. All slow driver work of a manual reconnect, for one fixed target and
+// never for another one. Runs on a worker and must not refer to connection
+// state. The old driver goes first: one display cannot be duplicated twice, and
+// its pictures and GPU work end with it.
+template<class Driver,class Setup>
+Opening<Driver> open_driver(std::unique_ptr<Driver> old,Target wanted,uint32_t width,uint32_t height,
+                            bool hdr,bool packed,Setup setup) {
+    Opening<Driver> result;
+    result.target=wanted;
+    const char* stage="close";
+    try {
+        old.reset();
+        stage="open";
+        auto next=wanted ? std::make_unique<Driver>(reinterpret_cast<void*>(wanted.handle))
+                         : std::make_unique<Driver>();
+        stage="setup";
+        const bool resized=next->width()!=width || next->height()!=height;
+        if (next->hdr()!=hdr || (!wanted && resized)) {
+            result.reconfigure=true;
+            return result;
+        }
+        if (resized) throw CaptureError("Item size",next->width(),next->height(),width,height);
+        setup(*next);
+        next->set_packed420(packed);
+        stage="first frame";
+        // Creates the session and the GPU resources. Keep a picture if there is
+        // one already, since a static screen may not produce another.
+        next->next(result.image);
+        result.driver=std::move(next);
+    } catch (const std::exception& error) {
+        result.image.clear();
+        result.failure=describe(stage,error);
+    } catch (...) {
+        result.image.clear();
+        result.failure=stage;
+    }
+    return result;
+}
 
 // AC-022/023. The driver object owns its GPU queue. Destroy both it and
 // the CPU image on a change, even if the new source never produces pixels.
@@ -31,32 +93,69 @@ struct Video {
     // timer holds that same target. Cleared whenever the target changes.
     std::string failure;
 
+    // AC-176. Starts open_driver() on a worker. Needed for restart() only. It
+    // takes over the previous driver, which is closed there as well.
+    std::function<std::future<Opening<Driver>>(std::unique_ptr<Driver>,Target)> launch;
+
     Video(std::unique_ptr<Driver> initial,bool use420)
         : driver(std::move(initial)), width(driver->width()), height(driver->height()),
           hdr(driver->hdr()), packed(use420) {}
 
     void discard() {
+        // An open in progress cannot be interrupted. Its result is dropped.
+        if (opening.valid()) abandoned=true;
         driver.reset();
+        spare.reset();
         image.clear();
         started=0;
     }
 
+    // At most one open at a time, including one that was given up.
+    bool can_restart() const { return launch && !opening.valid(); }
+
+    // AC-176. Gives up the pictures and the driver of the current target at once.
+    // The following polls open the same target on a worker and never block on it.
+    // Until recovered(), failures are retried here, also for the desktop, where
+    // they would otherwise end the connection.
+    void restart() {
+        spare=std::move(driver);
+        image.clear();
+        started=0;
+        retry={};
+        reason.clear();
+        failure.clear();
+        recovering=true;
+        reopen_failed=false;
+    }
+    // Call after a picture was sent completely.
+    void recovered() noexcept { recovering=false; }
+    // Whether an attempt failed since restart(). Reported once.
+    bool take_reopen_failure() noexcept { return std::exchange(reopen_failed,false); }
+
     // A setting change for the inactive source is deferred to its next open.
     // Drop both CPU and GPU images before any more work on the active source.
     bool discard_cursor_change(bool desktop_changed,bool app_changed) {
-        if (!driver || !(opened ? app_changed : desktop_changed)) return false;
+        if ((!driver && !opening.valid()) || !(opened ? app_changed : desktop_changed)) return false;
         discard();
         return true;
     }
 
-    // Drops every captured pixel and holds this app target for the retry pause.
+    // Drops every captured pixel and holds this target for the retry pause.
     void block(const char* stage,const std::exception& error,Target wanted,uint64_t ns) {
+        hold(describe(stage,error),wanted,ns);
+    }
+    void hold(std::string why,Target wanted,uint64_t ns) {
         discard();
-        failure=stage;
-        if (const auto* capture=dynamic_cast<const CaptureError*>(&error))
-            failure+=" - "+capture->diagnostic();
+        failure=std::move(why);
         reason=failure;
         retry.pause(wanted,ns);
+        reopen_failed=recovering;
+    }
+    // The blocked state and its notice are for app targets only.
+    Result held(Target wanted) {
+        if (wanted) return Result::Blocked;
+        reason.clear();
+        return Result::Pending;
     }
 
     // AC-080. Delayed mode only, directly before retry_readback(). Waits at most
@@ -140,10 +239,44 @@ struct Video {
             retry={};
             failure.clear();
         }
+        bool adopted=false;
+        if (opening.valid()) {
+            if (opening.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
+                reason.clear();
+                return Result::Pending;
+            }
+            auto done=collect();
+            if (std::exchange(abandoned,false) || done.target!=wanted) {
+                // The target or its settings changed meanwhile. Start over and
+                // let that worker close this driver.
+                spare=std::move(done.driver);
+            } else if (done.reconfigure) {
+                reason.clear();
+                return Result::Reconfigure;
+            } else if (!done.driver) {
+                hold(std::move(done.failure),wanted,ns);
+                return held(wanted);
+            } else {
+                driver=std::move(done.driver);
+                image=std::move(done.image);
+                started=ns;
+                adopted=true;
+            }
+        }
         if (retry.waiting(wanted,ns)) {
             // AC-028. failure belongs to retry.failed, which equals wanted here.
             if (reason!=failure) reason=failure;
-            return Result::Blocked;
+            return held(wanted);
+        }
+        if (recovering && !driver) {
+            try {
+                opening=launch(std::move(spare),wanted);
+            } catch (const std::exception& error) {
+                block("open",error,wanted,ns);
+                return held(wanted);
+            }
+            reason.clear();
+            return Result::Pending;
         }
         const char* stage="open";
         try {
@@ -167,7 +300,7 @@ struct Video {
                     reason.clear();
                     return Result::Pending;
                 }
-            } else if (check_mode) {
+            } else if (check_mode || adopted) {
                 stage="source check";
                 if (!driver->source_current())
                     throw std::runtime_error("Capture source changed.");
@@ -179,13 +312,13 @@ struct Video {
                 throw std::runtime_error("Waiting for the first frame.");
             }
         } catch (const std::exception& error) {
-            if (!wanted) {
+            if (!wanted && !recovering) {
                 discard();
                 reason.clear();
                 throw;
             }
             block(stage,error,wanted,ns);
-            return Result::Blocked;
+            return held(wanted);
         }
         // AC-028. clear() on an empty string does not allocate.
         reason.clear();
@@ -193,6 +326,22 @@ struct Video {
     }
     std::string notice() const {
         return "App capture paused - "+reason+". Retrying.";
+    }
+
+private:
+    std::unique_ptr<Driver> spare; // Closed by the next worker.
+    bool recovering=false, reopen_failed=false;
+    bool abandoned=false;          // The open in progress is no longer wanted.
+    std::future<Opening<Driver>> opening;
+
+    Opening<Driver> collect() {
+        try { return opening.get(); }
+        catch (...) {
+            Opening<Driver> failed;
+            failed.target=opened;
+            failed.failure="open";
+            return failed;
+        }
     }
 };
 } // namespace automatic
